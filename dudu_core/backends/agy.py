@@ -1,0 +1,157 @@
+"""Antigravity (agy) 底座适配（主理与部门默认 --dangerously-skip-permissions + permissions.deny 护栏；一次性任务会话强制 --sandbox）。"""
+import json
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+
+from ..config import get_setting, knowledge_dir, projects_dir
+from ..paths import socket_path
+from ..permissions import absolute, agy_settings_payload, filter_safe_tool_paths, is_under, protected_paths, resolved
+from . import EMPTY_REPLY_TEXT, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
+
+_PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
+
+NO_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
+EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+DEFAULT_MODELS = {
+    "claude": {"low": "claude-opus-5-5-low", "medium": "claude-opus-5-5-medium", "high": "claude-opus-5-5-high"},
+    "gemini": {"medium": "gemini-4-carbon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"},
+}
+NON_EXEC_TOOLS = frozenset({"todo_list", "todo", "update_steps"})
+
+
+def resolve_binary(cfg=None):
+    return resolve_cli_binary("DUDU_AGY", "paths.agy", "agy", (Path.home() / ".local/bin/agy",), cfg=cfg)
+
+
+def resolve_model(backend, model=None, effort="high", cfg=None):
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    if effort in (table := DEFAULT_MODELS.get(backend, DEFAULT_MODELS["claude"])):
+        return table[effort]
+    return resolve_cli_model(None, "agy.gemini_model" if backend == "gemini" else "agy.claude_model",
+                             "gemini-4-neon-high" if backend == "gemini" else "claude-opus-5-5-high", cfg=cfg)
+
+
+def agy_result(frame):
+    if not isinstance(frame, dict):
+        return None
+    if frame.get("event") == "result":
+        frame = frame.get("result")
+    elif "event" in frame:
+        return None
+    return frame if isinstance(frame, dict) and ("status" in frame or "response" in frame) else None
+
+
+def agy_terminal(frame):
+    res = agy_result(frame)
+    return res is not None and "status" in res and "conversation_id" in res
+
+
+def agy_tool_activity(clock=None):
+    running = {}
+    def observe(frame):
+        step = frame.get("step_update") if isinstance(frame, dict) and frame.get("event") == "step_update" else None
+        if isinstance(step, dict) and step.get("step_type") == "tool" and type(step.get("step_index")) is int:
+            tc = step.get("tool_call") if isinstance(step.get("tool_call"), dict) else {}
+            fn = step.get("function") if isinstance(step.get("function"), dict) else {}
+            name = next((v.strip() for v in (step.get("tool_name"), step.get("name"), step.get("tool"), tc.get("name"), fn.get("name")) if isinstance(v, str) and v.strip()), "")
+            if name.lower() not in NON_EXEC_TOOLS:
+                if step.get("state") == "ACTIVE":
+                    running.setdefault(step["step_index"], {"since": float((clock or time.monotonic)()), "tool": name or "tool"})
+                elif step.get("state") in ("DONE", "ERROR", "CANCELED", "INTERRUPTED"):
+                    running.pop(step["step_index"], None)
+        return bool(running)
+    observe.running = running
+    return observe
+
+
+def parse_output(stdout, stderr, returncode, *, session=None, model=""):
+    parsed = None
+    if raw := (stdout or "").strip():
+        try:
+            parsed = agy_result(json.loads(raw))
+        except ValueError:
+            pass
+    if parsed is None:
+        for f in stream_objects(stdout or ""):
+            if cand := agy_result(f):
+                parsed = cand
+    actual_s = (parsed.get("conversation_id") if isinstance(parsed, dict) else None) or next(
+        (f["conversation_id"].strip() for f in stream_objects(stdout or "") if isinstance(f.get("conversation_id"), str) and f["conversation_id"].strip()), session,
+    )
+    usage = extract_usage(parsed.get("usage") if isinstance(parsed, dict) else None)
+    if returncode == 0 and isinstance(parsed, dict) and parsed.get("status") == "SUCCESS":
+        resp = parsed.get("response")
+        if isinstance(resp, str) and resp.strip():
+            return ok_result(resp.strip(), session=actual_s, model=model, usage=usage)
+        denied = parsed.get("denied_actions")
+        has_denied = isinstance(denied, list) and len(denied) > 0
+        if has_denied or _PERMISSION_DENIED_RE.search(stderr or ""):
+            actions = list(dict.fromkeys(
+                str(x.get("action") or x.get("display_name") or "").strip() if isinstance(x, dict) else str(x or "").strip()
+                for x in (denied if isinstance(denied, list) else ())
+            ))
+            actions = [a for a in actions if a]
+            return fail_result(
+                f"工具权限被沙箱拦截（{', '.join(actions) or 'permission'}）",
+                kind="permission_denied", session=actual_s, model=model, usage=usage, code=returncode,
+            )
+        return ok_result(EMPTY_REPLY_TEXT, session=actual_s, model=model, usage=usage)
+    combined = "\n".join(p for p in (stderr or "", stdout or "") if p)
+    diag = "\n".join((stderr or "", str((parsed or {}).get("error") or ""))) if parsed is not None else combined
+    kind, reason = classify_error(diag or combined, returncode)
+    return fail_result(reason, kind=kind, session=actual_s, model=model, usage=usage, code=returncode)
+
+
+def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(), settings_path=None, use_sandbox=False):
+    inc_eff = bool(effort) and model not in NO_EFFORT_MODELS and not model.startswith("gemini-pro-orchestrator") and not model.endswith(EFFORT_SUFFIXES)
+    dir_args = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in add_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
+    return [
+        binary, "--model", model, *(["--effort", effort] if inc_eff else []),
+        "--sandbox" if use_sandbox else "--dangerously-skip-permissions",
+        *(["--settings", str(settings_path)] if settings_path else []),
+        "--output-format", "stream-json", "--input-format", "text", "--print-timeout", "0s",
+        *dir_args, *(["-r", session] if session else []), f"-p={prompt}",
+    ]
+
+
+def run(prompt, *, backend="claude", model=None, effort="high", session=None, cwd=None, cfg=None,
+        idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
+        task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
+        state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
+        cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None):
+    rmodel, binary = resolve_model(backend, model=model, effort=effort, cfg=cfg), resolve_binary(cfg)
+    if not binary:
+        return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
+    w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    s_reads = filter_safe_tool_paths(tool_read_dirs, write_protected=w_den, read_protected=r_den)
+    s_states = filter_safe_tool_paths(tool_state_dirs, write_protected=w_den, read_protected=r_den)
+    raw_dirs = ([*(writable_roots or ()), *([cwd] if cwd else ()), *s_reads, *s_states]
+                if task_session else [*([cwd] if cwd else ()), *add_dirs, knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states])
+    dirs = [d for d in raw_dirs if d and not is_under(resolved(d), r_den)]
+
+    payload = agy_settings_payload(cfg, state_base=state_base, config_override=config_override)
+    if task_session:
+        safe_w = filter_safe_tool_paths(writable_roots or (), write_protected=w_den, read_protected=r_den)
+        if repo:
+            repo_abs = set(absolute([repo]))
+            safe_w = [p for p in safe_w if not is_under(p, repo_abs)]
+            payload["permissions"]["deny"] = list(dict.fromkeys([*payload["permissions"]["deny"], *(f"{op}({rp})" for rp in repo_abs for op in ("write_file", "edit_file"))]))
+        if safe_w:
+            payload["permissions"]["allow"] = list(dict.fromkeys(
+                f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")
+            ))
+    use_sb = True if task_session else bool(get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg) or get_setting("agy.sandbox", False, config=cfg))
+    merged = {"DUDU_SOCKET": str(socket_path(state_base)), **(extra_env or {})}
+    env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
+    with tempfile.TemporaryDirectory(prefix="dudu-agy-cfg-") as cdir:
+        sp = Path(cdir) / "settings.json"
+        sp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.chmod(sp, 0o600)
+        argv = build_argv(binary, prompt, model=rmodel, effort=effort, session=session, add_dirs=dirs, settings_path=sp, use_sandbox=use_sb)
+        return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
+                            parse_fn=parse_output, session=session, model=rmodel, clock=clock, stop_event=stop_event,
+                            cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)

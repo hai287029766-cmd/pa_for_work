@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.dudu.core</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@NODE@</string>
+		<string>@ROOT@/tools/launcher.mjs</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@ROOT@</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>@HOME@</string>
+		<key>USER</key>
+		<string>@USER@</string>
+		<key>PATH</key>
+		<string>@RUNTIME_PATH@</string>
+		<key>PYTHONPATH</key>
+		<string>@ROOT@</string>
+		<key>PYTHONDONTWRITEBYTECODE</key>
+		<string>1</string>
+		<key>DUDU_CONFIG</key>
+		<string>@CONFIG@</string>
+		<key>DUDU_STATE</key>
+		<string>@STATE@</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StandardOutPath</key>
+	<string>@STATE@/logs/dudu-core.log</string>
+	<key>StandardErrorPath</key>
+	<string>@STATE@/logs/dudu-core.error.log</string>
+</dict>
+</plist>

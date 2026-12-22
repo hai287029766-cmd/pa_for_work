@@ -1,0 +1,27 @@
+{
+  "send-bot-attachment": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/send_bot_attachment.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "以当前机器人身份向指定原话题受控发送本地 TXT 文件与 PNG 原图（目录白名单、话题限制、30 天防重与送达核验；纳入 R9 长期授权）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": true,
+    "params": [
+      "reply-to",
+      "chat-id",
+      "kind",
+      "file"
+    ],
+    "path_params": [
+      "file"
+    ],
+    "free_params": [
+      "idempotency-key",
+      "thread-id"
+    ],
+    "timeout_seconds": 60
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "_comment": "pa_for_work (dudu-core) 示例配置。推荐先运行 python3 tools/install.py --init --name MyPA 自动生成 ~/.config/dudu-core/config.json，再按需参考本模板补充可选字段。以 _ 开头的键加载时会自动忽略。",
+  "assistant": {
+    "name": "MyPA"
+  },
+  "feishu": {
+    "profile": "dudu",
+    "team_chat_id": "",
+    "auto_pin_roster": true,
+    "notify_dispatch": false,
+    "dm_quote_reply": true
+  },
+  "paths": {
+    "knowledge": "~/dudu-workspace",
+    "projects": "~/Projects",
+    "projects_registry": "~/.config/dudu-core/projects",
+    "lark_cli": "",
+    "agy": "",
+    "codex": "",
+    "node": ""
+  },
+  "lead": {
+    "name": "主理",
+    "backend": "claude",
+    "duty": "负责所有项目的分派、跟进与向用户汇报。",
+    "fallback": ["gemini", "codex"]
+  },
+  "_comment_backends": "推荐分工：主理优先 claude（降级链 gemini -> codex，也可随时 /切换 gemini）；内容/设计优先 gemini；研发/写码/跑数用 codex；普通群交际花用 deepseek 1214。",
+  "agy": {
+    "claude_model": "claude-opus-5-5-high",
+    "gemini_model": "gemini-4-neon-high",
+    "sandbox_lead": false,
+    "sandbox_departments": false
+  },
+  "codex": {
+    "model": "gpt-6.3-astra",
+    "effort": "medium",
+    "network": true
+  },
+  "board": {
+    "port": 61980,
+    "enabled": true
+  },
+  "_optional_dsh_deepseek": {
+    "model": "deepseek-v4.1-flash-1214",
+    "base_url": "",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "api_key_file": ""
+  },
+  "_optional_amap": {
+    "api_key_file": "~/.config/dudu-core/amap.key",
+    "api_key_env": "AMAP_API_KEY"
+  },
+  "_optional_location": {
+    "mode": "blurred",
+    "helper_bin": "~/.local/state/dudu-core/bin/dudu-locate"
+  },
+  "_optional_mcp_servers": {
+    "12306": {
+      "transport": "stdio",
+      "command": ["npx", "-y", "12306-mcp"],
+      "timeout_seconds": 45
+    },
+    "_comment_variflight": "填入飞常准 API Key 后改为 variflight 即可启用航班 MCP",
+    "_variflight_template": {
+      "transport": "http",
+      "url": "https://ai.variflight.com/servers/aviation/mcp",
+      "api_key_file": "~/.config/dudu-core/variflight.key",
+      "auth_header": "X-VARIFLIGHT-KEY",
+      "auth_prefix": "",
+      "timeout_seconds": 30
+    }
+  },
+  "_optional_feishu_docs": {
+    "profile": "your-lark-cli-profile",
+    "identity": "bot",
+    "max_chars": 8000
+  },
+  "_optional_bot_attachment": {
+    "allowed_dirs": ["~/dudu-workspace"],
+    "allowed_chat_ids": [],
+    "allowed_thread_ids": [],
+    "allowed_reply_to_ids": [],
+    "allow_dm": true,
+    "require_thread_in_group": true,
+    "max_txt_bytes": 10485760,
+    "max_png_bytes": 10485760,
+    "verify_delivery": true
+  },
+  "_optional_memecub": {
+    "api_key_file": "~/.config/dudu-core/memecub.key",
+    "api_key_env": "MEMECUB_API_KEY",
+    "base_url": "https://memecub.com"
+  },
+  "_optional_social_groups": {
+    "oc_example_group_id": {
+      "name": "示例讨论群",
+      "role": "交际花",
+      "context_messages": 15,
+      "fast_reply": true,
+      "hide_signature": true,
+      "react_ok": true,
+      "read_only": true,
+      "read_paths": ["~/company-docs"],
+      "fun_guide": "~/fun-guide.md",
+      "allowed_tools": ["web-search", "meme-search", "gitlab-read", "meego-query", "feishu-doc-read", "life-lbs", "mcp-bridge", "mr-dashboard", "meego-dashboard", "web-read"],
+      "allowed_mcp_servers": ["12306"],
+      "allowed_wiki_spaces": ["your_wiki_space_id"],
+      "web_read_domains": ["ci.example.com"],
+      "watch_owner_mentions": false,
+      "allow_bot_senders": false,
+      "meme_mode": "low"
+    }
+  },
+  "_optional_gitlab_m4b": {
+    "host": "https://gitlab.example.com",
+    "pat_file": "~/.config/gitlab/pat",
+    "owner_usernames": ["your-username"],
+    "design_preview_host": "",
+    "design_repos": ["org/design-docs"],
+    "review_bots": ["review-bot"]
+  },
+  "_optional_meego_m4b": {
+    "use_proxy": false
+  },
+  "_optional_dm_escrow": {
+    "enabled": false,
+    "role": "私聊托管",
+    "read_profile": "default",
+    "send_profile": "your-feishu-profile",
+    "send_identity": "user",
+    "owner_name": "YourName",
+    "default_window_minutes": 120,
+    "max_window_minutes": 720,
+    "reply_cooldown_seconds": 300,
+    "max_auto_replies_per_chat": 2,
+    "max_receipts": 20,
+    "read_paths": ["~/Projects/example-repo"],
+    "contacts": {
+      "oc_example_vip_chat": {
+        "name": "Leader A",
+        "aliases": ["Leader"],
+        "open_id": "ou_example_vip",
+        "tier": "VIP",
+        "role_hint": "直属上级",
+        "note": "永不自动回复，仅发主人确认草稿"
+      },
+      "oc_example_peer_chat": {
+        "name": "Peer B",
+        "aliases": [],
+        "open_id": "ou_example_peer",
+        "tier": "L3_AUTO",
+        "role_hint": "研发同事",
+        "note": "仅回复轻量事务性寒暄，其余仅登记摘要"
+      }
+    }
+  }
+}

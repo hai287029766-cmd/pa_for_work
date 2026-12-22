@@ -1,0 +1,91 @@
+{
+  "triage-gitlab": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/triage_gitlab.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "GitLab 待办与提及分诊（需 GitLab PAT 与 DeepSeek/飞书凭据，由内核沙箱外代跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "timeout_seconds": 120
+  },
+  "triage-meego": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/triage_meego.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "Meego 待办与工单评论分诊（需 meegle 登录态与 DeepSeek/飞书凭据，由内核沙箱外代跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "timeout_seconds": 120
+  },
+  "mr-dashboard": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/mr_dashboard.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "GitLab MR 纯展示总览卡（供私聊 /mr [天数] [--text] 调用，内核沙箱外代跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "timeout_seconds": 90
+  },
+  "meego-dashboard": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/meego_dashboard.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "Meego 事项纯展示总览卡（供私聊 /meego [--text] 调用，内核沙箱外代跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "timeout_seconds": 90
+  },
+  "gitlab-reply": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/reply_outward.py",
+      "gitlab-reply"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "向 GitLab MR 外发回帖（纳入 R9 按仓库长期授权与 G2 参数白名单防绕过）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": true,
+    "params": [],
+    "path_params": [
+      "repo"
+    ],
+    "free_params": [
+      "iid",
+      "body"
+    ],
+    "timeout_seconds": 60
+  },
+  "meego-reply": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/reply_outward.py",
+      "meego-reply"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "向 Meego 工单外发回帖（纳入 R9 按空间长期授权与 G2 参数白名单防绕过）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": true,
+    "params": [
+      "space"
+    ],
+    "free_params": [
+      "work-item-id",
+      "body"
+    ],
+    "timeout_seconds": 60
+  }
+}

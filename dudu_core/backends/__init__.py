@@ -1,0 +1,402 @@
+"""底座公共能力：统一文件落盘运行与崩溃接管（G8）、卡住检测、进程组鉴权（S1）、错误分类、用量提取与协议残留清理（G9）。"""
+import html
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from ..config import get_setting
+from ..paths import BIN_DIR
+
+EMPTY_REPLY_TEXT = "（本轮无文字结论）"
+_ACTIVE_LOCK, _ACTIVE_PGIDS = threading.Lock(), {}
+
+# G9：仅剥离已闭合协议块，不加 |\Z 避免未闭合标签截断其后全部正文
+_RECEIPT_BLOCK = re.compile(r"(?m)^[ \t]*```agent-receipt[ \t]*\r?\n.*?^[ \t]*```[ \t]*(?=\r?$)", re.S)
+_XML_TOOL_BLOCK = re.compile(r"<\s*(?P<tag>invoke|tool_calls?|tool_results?|tool_use|function_calls?|function_results?)\b.*?<\s*/\s*(?P=tag)\s*>", re.I | re.S)
+_XML_ORPHAN_TAG = re.compile(r"<\s*/?\s*(?:invoke|tool_calls?|tool_results?|tool_use|function_calls?|function_results?|parameter)\b[^>]*>", re.I)
+_SPECIAL_TOKEN_BLOCK = re.compile(r"<\s*\|\s*(?:DSML|tool_call|tool_response)\s*\|.*?<\s*\|\s*(?:im_end|end_of_turn)\s*\|\s*>|<\s*\|\s*(?:im_start|im_end|DSML|tool_call|tool_response)\s*\|\s*>", re.I | re.S)
+_JSON_TOOL_LINE = re.compile(r"(?m)^[ \t]*\{[^\n]*(?:\"tool_calls\"|\"function_call\"|\"tool_use_id\"|\"tool_call_id\"|\"type\"\s*:\s*\"(?:function_call|tool_call|tool_result|tool_use)\"|\"role\"\s*:\s*\"tool\")[^\n]*\}[ \t]*\r?\n?", re.I)
+
+
+def empty_usage():
+    return {"input_tokens": None, "output_tokens": None, "cache_tokens": None, "thinking_tokens": None, "context_ratio": None}
+
+
+def extract_usage(raw):
+    if not isinstance(raw, dict):
+        return empty_usage()
+    pick = lambda *ks: next((raw[k] for k in ks if type(raw.get(k)) is int and raw[k] >= 0), None)
+    inp, out = pick("input_tokens", "prompt_tokens", "inputTokens"), pick("output_tokens", "completion_tokens", "outputTokens")
+    cache = pick("cache_read_tokens", "cached_input_tokens", "cached_tokens", "cache_tokens", "cacheReadTokens")
+    think = pick("thinking_tokens", "reasoning_output_tokens", "reasoning_tokens", "thinkingTokens", "reasoningTokens")
+    ratio = raw.get("context_usage_ratio")
+    if not (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1.5):
+        win = pick("context_window")
+        ratio = min(1.0, (inp + (cache or 0)) / win) if (win and win > 0 and inp is not None) else None
+    return {"input_tokens": inp, "output_tokens": out, "cache_tokens": cache, "thinking_tokens": think, "context_ratio": ratio}
+
+
+def ok_result(text, *, session=None, model="", usage=None):
+    return {"ok": True, "text": text, "session": session, "model": model, "usage": usage or empty_usage(), "error_kind": None, "error_reason": None, "returncode": 0}
+
+
+def fail_result(reason, *, kind="unavailable", session=None, model="", usage=None, code=1):
+    return {"ok": False, "text": "", "session": session, "model": model, "usage": usage or empty_usage(), "error_kind": kind, "error_reason": reason, "returncode": code}
+
+
+def clean_protocol_residue(text):
+    if not isinstance(text, str):
+        return ""
+    cleaned = _JSON_TOOL_LINE.sub("", _SPECIAL_TOKEN_BLOCK.sub("", _XML_ORPHAN_TAG.sub("", _XML_TOOL_BLOCK.sub("", _RECEIPT_BLOCK.sub("", text)))))
+    if "&lt;" in cleaned and ("tool_call" in cleaned or "function_call" in cleaned or "DSML" in cleaned):
+        cleaned = _SPECIAL_TOKEN_BLOCK.sub("", _XML_ORPHAN_TAG.sub("", _XML_TOOL_BLOCK.sub("", html.unescape(cleaned))))
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def resolve_cli_binary(env_var, cfg_key, bin_name, fallback_paths=(), *, cfg=None):
+    for raw in ((os.environ.get(env_var) or "").strip(), str(get_setting(cfg_key, "", config=cfg) or "").strip()):
+        if raw:
+            p = Path(raw).expanduser()
+            return str(p) if p.is_file() else None
+    if found := shutil.which(bin_name):
+        return found
+    return next((str(p) for fb in fallback_paths if (p := Path(fb).expanduser()).is_file()), None)
+
+
+def resolve_cli_model(model, cfg_key, default, *, cfg=None):
+    return model.strip() if (isinstance(model, str) and model.strip()) else str(get_setting(cfg_key, default, config=cfg) or default).strip()
+
+
+def child_env(*, proxy="", extra=None, include_dudu_bin=True):
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("CLAUDE", "ANTHROPIC", "ANTIGRAVITY_"))
+        and k not in {"OPENAI_API_KEY", "DUDU_ROLE", "DUDU_TOKEN", "DUDU_AUTH_FILE", "DUDU_TASK_ID", "DUDU_TASK_LEAF", "DUDU_CONFIG"}
+    }
+    if eff_proxy := (proxy or env.get("HTTPS_PROXY") or env.get("HTTP_PROXY") or "").strip():
+        env.update(HTTP_PROXY=eff_proxy, HTTPS_PROXY=eff_proxy)
+        env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    bin_s = str(BIN_DIR)
+    parts = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p and p != bin_s]
+    env["PATH"] = os.pathsep.join([bin_s, *parts] if include_dudu_bin else parts)
+    if extra:
+        env.update({k: str(v) for k, v in extra.items() if v is not None})
+    return env
+
+
+def classify_error(message, code=1):
+    msg = str(message or "")
+    if code == 124:
+        return "stall", "卡住超时"
+    if re.search(r"no conversation found|session.{0,80}(?:corrupt|not found|invalid|does not exist)|会话损坏|会话失效", msg, re.I):
+        return "session_expired", "会话失效"
+    if re.search(r"\b(?:disk|storage|filesystem|file system|inode|context|prompt length|token length)\b|disk_quota|context_length|context_window|file quota|retry quota|磁盘|存储空间|上下文", msg, re.I):
+        return "unavailable", "本地或上下文限制"
+    for reason, pat in (
+        ("认证失败", r"^(?:401|403)$|\bHTTP(?:/[\d.]+)?\s+(?:401|403)\b|\b(?:unauthenticated|unauthorized)\b|authentication[ _-](?:failed|error|required)|not (?:logged|signed) in|(?:invalid|incorrect)[ _-]?api[ _-]?key|(?:api[ _-]?key|token)(?: is)? (?:expired|invalid)|鉴权失败|认证失败|未登录|密钥无效"),
+        ("余额不足", r"^402$|\bHTTP(?:/[\d.]+)?\s+402\b|insufficient[ _-]?(?:balance|credits?|funds)|payment required|(?:credit )?balance (?:is )?too low|余额不足"),
+        ("额度不足", r"\binsufficient[ _-]quota\b|\bquota[ _-](?:exceeded|exhausted|depleted)\b|exceeded your (?:current )?quota|\bquota limit reached\b|\bresource_exhausted\b|usage[ _-]limit[ _-](?:reached|exceeded)|hit your usage limit|out of credits|billing[ _-]hard[ _-]limit|(?:额度|配额)(?:不足|已?[用耗]尽|已达上限)|用量已达上限"),
+        ("限流", r"^(?:429|rate[ _-]limit)$|\b(?:HTTP(?:/[\d.]+)?|API Error)\s+429\b|\b429\s+rate[ _-]limit\b|rate[ _-]limit(?:ed|[ _-](?:exceeded|reached|error))\b|too many requests|限流|请求过于频繁"),
+        ("服务过载", r"overloaded|\b529\b"),
+        ("上游流连接中断", r"unexpected eof|read sse stream|connection reset|econnreset|broken pipe|tls handshake timeout|stream (?:closed|ended|aborted|disconnected)"),
+        ("上游错误", r"upstream|server error|\b5\d\d\b"),
+    ):
+        if re.search(pat, msg, re.I):
+            return "unavailable", reason
+    return "unavailable", "进程异常退出"
+
+
+def stream_objects(raw_text):
+    if isinstance(raw_text, (bytes, bytearray)):
+        raw_text = raw_text.decode("utf-8", "replace")
+    for line in (raw_text or "").splitlines():
+        if line.strip():
+            try:
+                val = json.loads(line)
+            except ValueError:
+                continue
+            for item in (val if isinstance(val, list) else [val]):
+                if isinstance(item, dict):
+                    yield item
+
+
+def _resolve_exec(args):
+    if not args:
+        return args
+    try:
+        if not stat.S_ISREG(os.stat(str(args[0])).st_mode):
+            return args
+        with open(str(args[0]), "rb") as fh:
+            head = fh.read(128)
+    except OSError:
+        return args
+    if not head.startswith(b"#!"):
+        return args
+    first = head.splitlines()[0][2:].strip().decode("utf-8", "ignore").split()
+    if first in (["/usr/bin/python3"], ["/usr/local/bin/python3"], ["/usr/bin/env", "python3"]):
+        return [sys.executable, *args]
+    return ["/bin/sh", *args] if first == ["/bin/sh"] else args
+
+
+def pid_exists(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OverflowError):
+        return False
+
+
+def process_info(pid):
+    if not isinstance(pid, int) or pid <= 1:
+        return None
+    try:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANG"}
+        env["LC_ALL"] = "C"
+        res = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "lstart=", "-o", "command="], capture_output=True, text=True, timeout=2, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    line = res.stdout.strip()
+    if res.returncode != 0 or not line:
+        return None
+    parts = line.split(maxsplit=6)
+    if len(parts) < 7:
+        return {}
+    return None if "Z" in parts[0] else {"stat": parts[0], "lstart": " ".join(parts[1:6]), "command": parts[6].strip()}
+
+
+def process_alive(pid, *, expected_lstart=None, expected_command=None):
+    if not pid_exists(pid) or (info := process_info(pid)) is None:
+        return False
+    if not info:
+        return True
+    return not ((expected_lstart and info.get("lstart") and info["lstart"] != expected_lstart) or (expected_command and info.get("command") and info["command"] != expected_command))
+
+
+def _walk_ancestors_pgids(pid, *, stop_at_pid=None):
+    cur, visited = pid, set()
+    while cur > 1 and cur not in visited and len(visited) < 16:
+        if stop_at_pid and cur == stop_at_pid and cur != pid:
+            break
+        visited.add(cur)
+        try:
+            parts = subprocess.check_output(["/bin/ps", "-o", "ppid=,pgid=", "-p", str(cur)], text=True, timeout=1).split()
+            if len(parts) < 2:
+                break
+            yield cur, int(parts[1])
+            cur = int(parts[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+
+
+def pid_belongs_to_pgid(peer_pid, expected_pgid):
+    if not isinstance(peer_pid, int) or peer_pid <= 0 or not isinstance(expected_pgid, int) or expected_pgid <= 0:
+        return False
+    try:
+        if os.getpgid(peer_pid) == expected_pgid:
+            return True
+    except OSError:
+        return False
+    return any(cur == expected_pgid or cpgid == expected_pgid for cur, cpgid in _walk_ancestors_pgids(peer_pid, stop_at_pid=os.getpid()))
+
+
+def active_role_for_pid(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    with _ACTIVE_LOCK:
+        snap = dict(_ACTIVE_PGIDS)
+    if not snap:
+        return None
+    try:
+        if (pgid := os.getpgid(pid)) in snap:
+            return snap[pgid]
+    except OSError:
+        pass
+    for cur, cpgid in _walk_ancestors_pgids(pid, stop_at_pid=os.getpid()):
+        if cur in snap:
+            return snap[cur]
+        if cpgid in snap:
+            return snap[cpgid]
+    return None
+
+
+def kill_pgid(pgid, sig=signal.SIGTERM):
+    if isinstance(pgid, int) and pgid > 1:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def kill_active_matching(*, run_id=None, letter_id=None, task_id=None):
+    with _ACTIVE_LOCK:
+        targets = [g for g, m in _ACTIVE_PGIDS.items() if (run_id and m.get("run_id") == run_id) or (letter_id and m.get("letter_id") == letter_id) or (task_id and m.get("task_id") == task_id)]
+    for g in targets:
+        kill_pgid(g, signal.SIGTERM)
+    return bool(targets)
+
+
+def kill_all_active():
+    with _ACTIVE_LOCK:
+        pgids = list(_ACTIVE_PGIDS)
+    for g in pgids:
+        kill_pgid(g, signal.SIGTERM)
+
+
+def _read_text(path):
+    return path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
+
+
+def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, terminal, frame_activity, clock, stop_event, cancel_event, process_meta):
+    is_owned = proc is not None
+    with _ACTIVE_LOCK:
+        _ACTIVE_PGIDS[group_id] = dict(process_meta or {})
+    incomplete, ended, tool_active, terminal_seen = bytearray(), None, False, False
+    idle_until = (float(clock()) + float(idle)) if idle else math.inf
+    out_pos, err_pos, kill_on_exit = 0, 0, is_owned
+
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                kill_on_exit = True
+                kill_pgid(group_id, signal.SIGTERM)
+                return _read_text(out_path), _read_text(err_path), -signal.SIGKILL, terminal_seen
+            if stop_event is not None and stop_event.is_set():
+                if is_owned:
+                    kill_pgid(group_id, signal.SIGTERM)
+                return _read_text(out_path), _read_text(err_path), -signal.SIGTERM, terminal_seen
+
+            out_c = err_c = b""
+            if out_path.is_file():
+                with out_path.open("rb") as fh:
+                    fh.seek(out_pos)
+                    out_c = fh.read(65536)
+                    out_pos += len(out_c)
+            if err_path.is_file():
+                with err_path.open("rb") as fh:
+                    fh.seek(err_pos)
+                    err_c = fh.read(65536)
+                    err_pos += len(err_c)
+
+            if out_c or err_c:
+                if idle:
+                    idle_until = float(clock()) + float(idle)
+                if out_c and ended is None:
+                    incomplete.extend(out_c)
+                    lines = incomplete.split(b"\n")
+                    incomplete[:] = lines.pop()
+                    for line in lines:
+                        for frame in stream_objects(line):
+                            if frame_activity is not None:
+                                was = tool_active
+                                tool_active = bool(frame_activity(frame))
+                                if was and not tool_active and idle:
+                                    idle_until = float(clock()) + float(idle)
+                            if terminal(frame):
+                                ended, terminal_seen = float(clock()) + float(grace), True
+                continue
+
+            if is_owned:
+                if (rc := proc.poll()) is not None:
+                    return _read_text(out_path), _read_text(err_path), rc, terminal_seen
+            elif not pid_exists(pid):
+                out_t, err_t = _read_text(out_path), _read_text(err_path)
+                terminal_seen = terminal_seen or any(terminal(f) for f in stream_objects(out_t))
+                return out_t, err_t, (0 if terminal_seen else 1), terminal_seen
+
+            rem = (ended if ended is not None else (math.inf if tool_active else idle_until)) - float(clock())
+            if rem <= 0:
+                kill_on_exit = True
+                return _read_text(out_path), _read_text(err_path), (0 if ended is not None else 124), terminal_seen
+            step = 0.02 if is_owned else 0.05
+            time.sleep(step if math.isinf(rem) else max(0.0, min(rem, step)))
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_PGIDS.pop(group_id, None)
+        if kill_on_exit:
+            kill_pgid(group_id, signal.SIGTERM)
+            if is_owned:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(0.15)
+            kill_pgid(group_id, signal.SIGKILL)
+
+
+def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda _: False,
+              frame_activity=None, input_text=None, clock=time.monotonic, stop_event=None,
+              cancel_event=None, stdout_log=None, stderr_log=None, process_meta=None, on_spawn=None):
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="dudu-rg-") if stdout_log is None else None
+    try:
+        out_p = Path(stdout_log) if stdout_log is not None else (Path(tmp_ctx.name) / "stdout.log")
+        err_p = Path(stderr_log) if stderr_log else out_p.with_name("stderr.log")
+        out_p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stdin_f = None
+        if input_text is not None:
+            stdin_f = tempfile.TemporaryFile()
+            stdin_f.write(input_text.encode("utf-8") if isinstance(input_text, str) else bytes(input_text))
+            stdin_f.seek(0)
+        with out_p.open("wb") as ow, err_p.open("wb") as ew:
+            try:
+                proc = subprocess.Popen(_resolve_exec(args), cwd=str(cwd) if cwd else None, env=env,
+                                        stdin=stdin_f if stdin_f is not None else subprocess.DEVNULL, stdout=ow, stderr=ew, start_new_session=True)
+            finally:
+                if stdin_f is not None:
+                    stdin_f.close()
+        pid = int(proc.pid)
+        if callable(on_spawn):
+            try:
+                on_spawn(pid, pid, {})
+                if info := (process_info(pid) or {}):
+                    on_spawn(pid, pid, info)
+            except Exception:
+                pass
+        out_t, err_t, code, _ = _monitor_logs(
+            pid=pid, group_id=pid, proc=proc, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
+            terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta,
+        )
+        return out_t, err_t, code
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def wait_existing_process(pid, *, pgid=None, expected_lstart=None, expected_command=None, stdout_log, stderr_log=None,
+                          idle=None, grace=1.0, terminal=lambda _: False, frame_activity=None,
+                          clock=time.monotonic, stop_event=None, cancel_event=None, process_meta=None):
+    out_p, err_p = Path(stdout_log), Path(stderr_log) if stderr_log else Path(stdout_log).with_name("stderr.log")
+    if not process_alive(pid, expected_lstart=expected_lstart, expected_command=expected_command):
+        out_t, err_t = _read_text(out_p), _read_text(err_p)
+        seen = any(terminal(f) for f in stream_objects(out_t))
+        return out_t, err_t, (0 if seen else 1), seen
+    return _monitor_logs(pid=int(pid), group_id=int(pgid or pid), proc=None, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
+                         terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta)
+
+
+def exec_backend(argv, *, env, cwd, idle, terminal, frame_activity, parse_fn, session, model,
+                 input_text=None, clock=time.monotonic, stop_event=None, cancel_event=None,
+                 stdout_log=None, process_meta=None, on_spawn=None):
+    try:
+        stdout, stderr, code = run_group(argv, env=env, cwd=cwd, idle=idle, terminal=terminal, frame_activity=frame_activity,
+                                         input_text=input_text, clock=clock, stop_event=stop_event, cancel_event=cancel_event,
+                                         stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)
+    except FileNotFoundError:
+        return fail_result("CLI 不存在", session=session, model=model, code=127)
+    except OSError as exc:
+        return fail_result(f"进程启动失败：{type(exc).__name__}", session=session, model=model, code=126)
+    return parse_fn(stdout, stderr, code, session=session, model=model)

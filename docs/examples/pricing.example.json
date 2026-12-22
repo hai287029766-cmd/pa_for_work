@@ -1,0 +1,18 @@
+{
+  "pricing": {
+    "currency": "USD",
+    "subscriptions": ["claude", "gemini"],
+    "models": {
+      "gpt-6.2-sol": {
+        "input": 2.5,
+        "output": 10.0,
+        "cache": 0.25
+      },
+      "deepseek-v4-pro": {
+        "input": 0.5,
+        "output": 2.0,
+        "cache": 0.1
+      }
+    }
+  }
+}

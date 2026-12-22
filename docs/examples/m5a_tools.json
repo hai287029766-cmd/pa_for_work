@@ -1,0 +1,35 @@
+{
+  "send-as-user": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/send_as_user.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "以本人身份发飞书消息（通讯录精准解析、30 天幂等去重、缺权限引导；纳入 R9 按收件人或类别长期授权）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": true,
+    "params": [
+      "to",
+      "chat-id",
+      "category"
+    ],
+    "free_params": [
+      "text",
+      "idempotency-key"
+    ],
+    "timeout_seconds": 60
+  },
+  "web-read": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/web_reader.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "需登录网页读取（独立 web-profile 隔离、遇登录页私聊扫码提醒并自动续读、30 天快照清理）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "timeout_seconds": 360
+  }
+}

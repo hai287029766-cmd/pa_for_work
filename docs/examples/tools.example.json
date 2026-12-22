@@ -1,0 +1,125 @@
+{
+  "code-review-check": {
+    "command": [
+      "/usr/bin/python3",
+      "~/Projects/my-tools/code_review_check.py"
+    ],
+    "cwd": "~/Projects/my-tools",
+    "description": "示例只读本地校验工具（可运行在沙箱内）",
+    "sandbox_ok": true,
+    "needs_credentials": false,
+    "outward": false,
+    "tool_dirs": [
+      "~/Projects/my-tools"
+    ],
+    "state_dirs": [
+      "~/.local/state/my-tools"
+    ]
+  },
+  "release-check": {
+    "command": [
+      "/usr/bin/python3",
+      "~/Projects/my-tools/release_check.py"
+    ],
+    "cwd": "~/Projects/my-tools",
+    "description": "示例环境诊断脚本（需本机凭据，由内核沙箱外代跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false,
+    "tool_dirs": [
+      "~/Projects/my-tools"
+    ],
+    "state_dirs": [
+      "~/.local/state/my-tools"
+    ]
+  },
+  "life-lbs": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/life_lbs.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "脱敏定位与高德生活服务（附近门店/美食/天气/路线/节假日/短剧推荐）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "mcp-bridge": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/mcp_bridge.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "通用只读 MCP 桥接（如 12306-mcp 火车票查询、航班/生活服务 MCP）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "meego-query": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/meego_query.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "Meego 实时只读查询（按负责人/空间/类型统计未完成缺陷与详情）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "feishu-doc-read": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/feishu_doc_read.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "飞书文档/Wiki/电子表格只读读取（仅按明确链接读取，不搜云盘）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "meme-search": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/meme_search.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "Memecub 表情包只读搜索",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "gitlab-read": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/gitlab_read.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "GitLab MR/仓库文件与设计预览页免扫码只读读取",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "dm-escrow-submit": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/dm_escrow.py",
+      "submit"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "L3 私聊托管受控回执提交与硬护栏校验代发（仅限已登记待查单）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  },
+  "lark-auth": {
+    "command": [
+      "/usr/bin/python3",
+      "plugins/lark_auth.py"
+    ],
+    "cwd": "~/Projects/pa_for_work",
+    "description": "飞书 CLI 增量权限扫码授权（自动校验应用后台权限、向本人私聊推二维码并在扫码后当轮续跑）",
+    "sandbox_ok": false,
+    "needs_credentials": true,
+    "outward": false
+  }
+}

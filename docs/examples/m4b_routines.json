@@ -1,0 +1,36 @@
+{
+  "routines": [
+    {
+      "id": "triage-gitlab",
+      "to": "主理",
+      "enabled": false,
+      "schedule": {
+        "every_minutes": 10
+      },
+      "task": "每 10 分钟执行 GitLab 分诊插件，筛选未处理待办并用 DeepSeek 摘要推私聊。",
+      "command": [
+        "/usr/bin/python3",
+        "plugins/triage_gitlab.py"
+      ],
+      "cwd": "~/Projects/pa_for_work",
+      "wake": "never",
+      "timeout_seconds": 120
+    },
+    {
+      "id": "triage-meego",
+      "to": "主理",
+      "enabled": false,
+      "schedule": {
+        "every_minutes": 10
+      },
+      "task": "每 10 分钟执行 Meego 分诊插件，筛选未处理待办与评论并用 DeepSeek 摘要推私聊。",
+      "command": [
+        "/usr/bin/python3",
+        "plugins/triage_meego.py"
+      ],
+      "cwd": "~/Projects/pa_for_work",
+      "wake": "never",
+      "timeout_seconds": 120
+    }
+  ]
+}
