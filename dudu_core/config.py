@@ -63,6 +63,7 @@ DEFAULT_CONFIG = {
     },
     "memecub": {"api_key_env": "MEMECUB_API_KEY", "api_key_file": "", "base_url": "https://memecub.com"},
     "web_read": {"allow_private_network": False},
+    "voice": {"mirror_fast_status": False},
     "task_fallback": ["codex", "gemini", "claude"],
     "routines": {"echo_commands": False},
     "dm_escrow": {
@@ -326,6 +327,7 @@ _VALIDATION_RULES = (
     ("codex.network", _BOOL, "codex.network 必须为布尔值（true/false）"),
     ("codex.model", _STR, "codex.model 必须为字符串"),
     ("codex.effort", lambda v: v in ("", "low", "medium", "high", "xhigh"), "codex.effort 无效（可选：low、medium、high、xhigh 或空字符串）"),
+    ("voice.mirror_fast_status", _BOOL, "voice.mirror_fast_status 必须为布尔值（true/false）"),
     ("dsh.model", _STR, "dsh.model 必须为字符串"),
     ("dsh.base_url", _STR, "dsh.base_url 必须为字符串"),
     ("dsh.api_key_env", _STR, "dsh.api_key_env 必须为字符串"),

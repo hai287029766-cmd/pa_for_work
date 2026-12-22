@@ -4,6 +4,7 @@ import hmac
 import html
 import json
 import logging
+import math
 import os
 import secrets
 import threading
@@ -24,20 +25,18 @@ from .projects import parse_project_card
 from .usage import UNREPORTED, list_usage
 
 _PRICING_RESERVED = frozenset({"currency", "subscriptions", "models"})
-_PAGE_CSS = (
-    'body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;margin:0;background:#f5f7fa;color:#1f2937}'
-    'header{background:#111827;color:#fff;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}'
-    'header h1{font-size:17px;margin:0}nav a{color:#cbd5e1;text-decoration:none;margin-right:14px;font-size:14px;padding:4px 8px;border-radius:4px}'
-    'nav a:hover{background:#374151;color:#fff}main{max-width:1280px;margin:18px auto;padding:0 16px}'
-    '.bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:14px}'
-    '.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px}'
-    '.kpi{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:12px 14px}.kpi .label{font-size:12px;color:#6b7280}.kpi .val{font-size:18px;font-weight:600;margin-top:4px}'
-    'table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;margin-bottom:18px;font-size:13px}'
-    'th,td{padding:9px 11px;border-bottom:1px solid #eef0f3;text-align:left;vertical-align:top}th{background:#f9fafb;font-weight:600;color:#374151}h2{font-size:15px;margin:20px 0 10px}'
-    '.badge{display:inline-block;padding:2px 7px;border-radius:10px;font-size:12px;font-weight:500}.b-ok{background:#dcfce7;color:#166534}.b-run{background:#dbeafe;color:#1e40af}'
-    '.b-warn{background:#fef9c3;color:#854d0e;border:1px solid #fde047}.b-alert{background:#fee2e2;color:#991b1b}'
-    '.muted{color:#6b7280;font-size:12px}select{padding:5px 8px;border:1px solid #d1d5db;border-radius:5px;font-size:13px}ul.compact{margin:4px 0 0 16px;padding:0}ul.compact li{margin:2px 0}'
-)
+_BOARD_UI_PATH = Path(__file__).with_name("board_ui.html")
+_BOARD_UI_LOCK = threading.Lock()
+_BOARD_UI_CACHE = {"mtime_ns": None, "html": ""}
+
+
+def _load_board_ui_html():
+    st_mtime = _BOARD_UI_PATH.stat().st_mtime_ns
+    with _BOARD_UI_LOCK:
+        if _BOARD_UI_CACHE["mtime_ns"] != st_mtime or not _BOARD_UI_CACHE["html"]:
+            _BOARD_UI_CACHE["html"] = _BOARD_UI_PATH.read_text(encoding="utf-8")
+            _BOARD_UI_CACHE["mtime_ns"] = st_mtime
+        return _BOARD_UI_CACHE["html"]
 
 
 def fmt_time(ts, full=False):
@@ -213,9 +212,28 @@ def record_health_event(state_base, *, role, kind, message, level="alert", proje
     return rec
 
 
+def _safe_health_ts(ts_val):
+    if isinstance(ts_val, bool):
+        return None
+    try:
+        ts = float(ts_val)
+    except (TypeError, ValueError):
+        return None
+    return ts if math.isfinite(ts) else None
+
+
 def list_health_events(state_base, *, role=None, limit=50):
-    rows = sorted((r for r in read_jsonl(health_log_path(state_base)) if not role or r.get("role") == role), key=lambda r: float(r.get("time") or 0.0), reverse=True)
+    rows = sorted(
+        (r for r in read_jsonl(health_log_path(state_base)) if not role or r.get("role") == role),
+        key=lambda r: (_safe_health_ts(r.get("time")) or 0.0),
+        reverse=True,
+    )
     return rows[:limit] if limit else rows
+
+
+def _is_within_24h(ts_val, now):
+    ts = _safe_health_ts(ts_val)
+    return ts is not None and (now - ts) < 86400
 
 
 class BoardBuilder:
@@ -237,7 +255,7 @@ class BoardBuilder:
         proj_warn = {}
         for ev in health_all:
             if (pid := ev.get("project")) and pid not in proj_warn and ev.get("kind") in ("card_not_updated", "card_updated"):
-                proj_warn[pid] = ev.get("kind") == "card_not_updated"
+                proj_warn[pid] = ev.get("kind") == "card_not_updated" and _is_within_24h(ev.get("time"), now)
 
         agents = []
         for role in self.roles.list_roles():
@@ -246,6 +264,9 @@ class BoardBuilder:
             finished = self.mailbox.recent_finished(rname, limit=5)
             active_tasks = [
                 {"id": t["id"], "title": t.get("title") or _one_line(t.get("text"), 32), "backend": t["backend"],
+                 "model": t.get("model") or "",
+                 "effort": resolve_effective_effort(t["backend"], t.get("model") or "", t.get("effort") or "", cfg=cfg),
+                 "backend_spec": format_backend_spec(t["backend"], t.get("model") or "", t.get("effort") or "", cfg=cfg),
                  "status": t["status"], "project": t.get("project"),
                  "elapsed_text": fmt_duration(now - float(t.get("started_at") or t.get("created") or now))}
                 for t in self.tasks.list_tasks(statuses=("running", "queued"), owner_role=rname)
@@ -263,17 +284,22 @@ class BoardBuilder:
 
             rh = [ev for ev in health_all if ev.get("role") == rname]
             lcard = next((ev for ev in rh if ev.get("kind") in ("card_not_updated", "card_updated")), None)
-            cwarn = bool(lcard and lcard.get("kind") == "card_not_updated")
-            now_box.update(card_warning=cwarn, card_warning_text=lcard["message"] if cwarn else "")
+            cwarn = bool(lcard and lcard.get("kind") == "card_not_updated" and _is_within_24h(lcard.get("time"), now))
+            now_box.update(
+                card_warning=cwarn,
+                card_warning_text=lcard["message"] if cwarn else "",
+                card_warning_project=(lcard.get("project") if cwarn else None),
+            )
             lissue = next((ev for ev in rh if ev.get("level") in ("warning", "alert")), None)
-            hst = "warning" if cwarn else ("alert" if lissue and lissue.get("level") == "alert" and (now - float(lissue.get("time") or 0.0)) < 86400 else "ok")
+            hst = "warning" if cwarn else ("alert" if lissue and lissue.get("level") == "alert" and _is_within_24h(lissue.get("time"), now) else "ok")
             folder = Path(role["files"])
             agents.append({
                 "profile": {
                     "name": rname, "lead": bool(role.get("lead")), "duty": role["duty"],
                     "projects": [{"id": p["id"], "name": p["name"]} for p in self.projects.projects_for_role(rname, role.get("projects"))],
-                    "backend": role["backend"], "model": role.get("model") or "", "effort": role.get("effort") or "high",
-                    "backend_spec": format_backend_spec(role["backend"], role.get("model") or "", role.get("effort") or "high", cfg=cfg),
+                    "backend": role["backend"], "model": role.get("model") or "",
+                    "effort": resolve_effective_effort(role["backend"], role.get("model") or "", role.get("effort") or "", cfg=cfg),
+                    "backend_spec": format_backend_spec(role["backend"], role.get("model") or "", role.get("effort") or "", cfg=cfg),
                     "fallback": list(role.get("fallback") or []), "created_at": role.get("created_at"), "created_text": fmt_time(role.get("created_at")),
                     "files": {"dir": str(folder), "role": str(folder / "ROLE.md"), "memory": str(folder / "MEMORY.md"), "handoff": str(folder / "HANDOFF.md")},
                     "skills": self.skills.resolve_for_role(role.get("skills")),
@@ -322,9 +348,28 @@ class BoardBuilder:
             agents = [ag for ag in agents if ag["profile"]["lead"] or ({p["id"].casefold() for p in ag["profile"]["projects"]} & tset)
                       or ({p["name"].casefold() for p in ag["profile"]["projects"]} & tset) or (str(ag["now"].get("project") or "").casefold() in tset)]
 
+        raw_rg = (cfg.get("board") or {}).get("role_groups") if isinstance(cfg.get("board"), dict) else None
+        extra_rg = []
+        seen_rg = {"other", "__proto__", "constructor", "prototype"}
+        if isinstance(raw_rg, list):
+            for item in raw_rg:
+                if not isinstance(item, dict):
+                    continue
+                raw_id, raw_name, groles = item.get("id"), item.get("name"), item.get("roles")
+                if not isinstance(raw_id, str) or not isinstance(raw_name, str) or not isinstance(groles, list):
+                    continue
+                gid, gname = raw_id.strip(), raw_name.strip()
+                if not gid or not gname or gid in seen_rg:
+                    continue
+                clean_roles = [r.strip() for r in groles if isinstance(r, str) and r.strip()]
+                seen_rg.add(gid)
+                raw_num = item.get("num")
+                gnum = raw_num.strip() if isinstance(raw_num, str) and raw_num.strip() else f"{len(extra_rg) + 1:02d}"
+                extra_rg.append({"id": gid, "num": gnum, "name": gname, "roles": clean_roles})
         return {
             "generated_at": now, "generated_text": fmt_time(now, full=True), "project_filter": clean_f,
             "assistant_name": assistant_name(cfg),
+            **({"role_groups": extra_rg} if extra_rg else {}),
             "agents": agents, "projects": proj_views, "overview": ov_entries, "overview_text": self.projects.format_overview(), "usage": usage_sum,
             "recent_tools": [{"call_id": tc.get("call_id"), "time_text": fmt_time(tc.get("time")), "tool": tc.get("tool"),
                               "mode": tc.get("mode"), "role": tc.get("role"), "task_id": tc.get("task_id"),
@@ -347,14 +392,27 @@ def _agent_status_brief(agent):
     return base
 
 
+def resolve_effective_effort(backend, model="", effort="", *, cfg=None):
+    b = str(backend or "").strip().lower()
+    if b in ("claude", "gemini"):
+        eff_in = str(effort or "").strip().lower() or "high"
+        m = agy_backend.resolve_model(b, model=model, effort=eff_in, cfg=cfg)
+        low = m.lower()
+        return next((suf[1:] for suf in ("-xhigh", "-high", "-medium", "-low") if low.endswith(suf)), None) or eff_in
+    if b == "codex":
+        return codex_backend.resolve_effort(effort=effort, cfg=cfg)
+    if b == "deepseek":
+        cand = str(effort or "").strip().lower()
+        return cand if cand in ("low", "high", "max") else "high"
+    return str(effort or "").strip().lower()
+
+
 def format_model_tail(backend, model="", effort="", *, cfg=None):
     b = str(backend or "").strip().lower()
     if b in ("claude", "gemini"):
-        m = agy_backend.resolve_model(b, model=model, effort=effort or "high", cfg=cfg)
-        low = m.lower()
-        eff = next((suf[1:] for suf in ("-xhigh", "-high", "-medium", "-low") if low.endswith(suf)), None)
-        if not eff:
-            eff = str(effort or "").strip().lower()
+        eff_in = str(effort or "").strip().lower() or "high"
+        m = agy_backend.resolve_model(b, model=model, effort=eff_in, cfg=cfg)
+        eff = resolve_effective_effort(b, model=m, effort=eff_in, cfg=cfg)
         return f"{m}（{eff}）" if eff else m
     if b == "codex":
         m = codex_backend.resolve_model(model=model, cfg=cfg)
@@ -368,11 +426,9 @@ def format_model_tail(backend, model="", effort="", *, cfg=None):
 def format_backend_spec(backend, model="", effort="", *, cfg=None):
     b = str(backend or "").strip().lower()
     if b in ("claude", "gemini"):
-        m = agy_backend.resolve_model(b, model=model, effort=effort or "high", cfg=cfg)
-        low = m.lower()
-        eff = next((suf[1:] for suf in ("-xhigh", "-high", "-medium", "-low") if low.endswith(suf)), None)
-        if not eff:
-            eff = str(effort or "").strip().lower()
+        eff_in = str(effort or "").strip().lower() or "high"
+        m = agy_backend.resolve_model(b, model=model, effort=eff_in, cfg=cfg)
+        eff = resolve_effective_effort(b, model=m, effort=eff_in, cfg=cfg)
         return f"{b}（{m}｜强度：{eff}）" if eff else f"{b}（{m}）"
     if b == "codex":
         m = codex_backend.resolve_model(model=model, cfg=cfg)
@@ -406,7 +462,7 @@ def format_status_text(roles, mailbox, tasks, *, now=None, cfg=None):
     for role in roles.list_roles():
         running, queued = mailbox.role_snapshot(role["name"])
         rcnt = mailbox.running_count(role["name"]) if hasattr(mailbox, "running_count") else (1 if running else 0)
-        spec = format_backend_spec(role.get("backend"), role.get("model") or "", role.get("effort") or "high", cfg=cfg_eff)
+        spec = format_backend_spec(role.get("backend"), role.get("model") or "", role.get("effort") or "", cfg=cfg_eff)
         if running is not None:
             proj = f"｜项目：{running['project']}" if running.get("project") else ""
             dur = fmt_duration(ts - float(running.get("started_at") or running.get("created") or ts))
@@ -420,7 +476,7 @@ def format_status_text(roles, mailbox, tasks, *, now=None, cfg=None):
         lines.append(f"任务会话｜运行中 {len(rt)} 个｜排队 {len(qt)} 个")
         for label, items, ts_key in (("运行中", rt, "started_at"), ("排队中", qt, "created")):
             for t in items[:8]:
-                tspec = format_backend_spec(t.get("backend"), t.get("model") or "", t.get("effort") or "high", cfg=cfg_eff)
+                tspec = format_backend_spec(t.get("backend"), t.get("model") or "", t.get("effort") or "", cfg=cfg_eff)
                 proj = f"｜项目：{t['project']}" if t.get("project") else ""
                 dur = fmt_duration(ts - float(t.get(ts_key) or t.get("created") or ts))
                 act = "跑" if label == "运行中" else "等"
@@ -449,8 +505,10 @@ def format_roster_text(roles, projects=None, *, assistant_label=""):
                     names.append(lbl)
         return "、".join(names) or "无"
 
+    cfg_eff = roles._cfg() if hasattr(roles, "_cfg") else load_config()
+
     def _rline(r):
-        return f"- {r['name']}｜底座：{_backend_label(r)}｜项目：{_proj_names(r)}｜职责：{r['duty']}"
+        return f"- {r['name']}｜底座：{_backend_label(r, cfg=cfg_eff)}｜项目：{_proj_names(r)}｜职责：{r['duty']}"
 
     sample = depts[0]["name"] if depts else "研发部"
     aname = str(assistant_label or "").strip() or assistant_name()
@@ -488,7 +546,7 @@ def format_agent_detail(agent):
         f"挂靠项目：{projs_txt}", f"底座与模型：{spec}｜备用链：{' → '.join(p['fallback']) or '无'}",
         f"创建时间：{p['created_text']}", f"三份文件：{p['files']['role']} | {p['files']['memory']} | {p['files']['handoff']}",
         f"引用技能：{skills_txt}", "", f"现在：{_agent_status_brief(agent)}",
-        *(f"  - 任务会话 {t['id']}（{t['backend']}｜{t['status']}｜{t['elapsed_text']}）：{t['title']}" for t in n["active_tasks"]),
+        *(f"  - 任务会话 {t['id']}（{t.get('backend_spec') or t['backend']}｜{t['status']}｜{t['elapsed_text']}）：{t['title']}" for t in n["active_tasks"]),
         f"排队：{q['count']} 封", *(f"  - {it['id']}｜来自 {it['from']}｜已等 {it['waited_text']}｜{it['title']}" for it in q["items"][:5]),
         "最近 5 次交付：",
         *([f"  - {d['time_text']}｜[{d['project']}]｜{'成功' if d['ok'] else '失败'}{'（未更新项目卡）' if d.get('card_updated') is False else ''}｜{d['summary']}" for d in agent["recent"]] or ["  - 暂无"]),
@@ -512,7 +570,7 @@ def build_board_card(snapshot, *, url=""):
             line += f"\n  最近交付：{r0['time_text']} [{r0['project']}] {r0['summary']}"
         for t in (n.get("active_tasks") or [])[:3]:
             tp = f"｜{t['project']}" if t.get("project") else ""
-            line += f"\n  - 任务 {t['id']}（{t['backend']}｜{t['status']}｜{t['elapsed_text']}{tp}）：{t['title']}"
+            line += f"\n  - 任务 {t['id']}（{t.get('backend_spec') or t['backend']}｜{t['status']}｜{t['elapsed_text']}{tp}）：{t['title']}"
         alines.append(line)
     if not alines:
         alines = ["暂无角色"]
@@ -586,119 +644,19 @@ def build_outward_approval_card(apr, *, project_label="", dir_targets=None):
             "header": {"title": {"tag": "plain_text", "content": f"【待审批｜{topic}｜{caller}】对外工具执行确认：{apr['tool']}"}, "template": "orange"}, "elements": elements}
 
 
-def render_board_html(snapshot, *, token):
-    u, o, pf = snapshot["usage"], snapshot["usage"]["overall"], snapshot.get("project_filter") or ""
-    opts = ['<option value="">全部项目</option>'] + [
-        f'<option value="{_esc(p["id"])}"{" selected" if pf in (p["id"], p["name"]) else ""}>{_esc(p["name"])}（{_esc(p["id"])}）</option>'
-        for p in snapshot["projects"]
-    ]
-    agent_rows = []
-    for ag in snapshot["agents"]:
-        p, n, q, au, h = ag["profile"], ag["now"], ag["queue"], ag["usage"], ag["health"]
-        st_cls = "b-ok" if n["state"] == "idle" else ("b-run" if n["state"] == "running" else "b-warn")
-        st_html = f'<span class="badge {st_cls}">{_esc(n["state_label"])}</span>'
-        if n["title"]:
-            st_html += f'<div>{_esc(n["title"])} <span class="muted">({_esc(n["elapsed_text"])})</span></div>'
-        if n["active_tasks"]:
-            st_html += f'<div class="muted">任务会话：{len(n["active_tasks"])} 个</div>'
-        if n["card_warning"]:
-            st_html += f'<div><span class="badge b-warn">项目卡未更新</span> <span class="muted">{_esc(n["card_warning_text"])}</span></div>'
-        q_html = f"<strong>{q['count']}</strong> 封" + (
-            "<ul class='compact'>" + "".join(f"<li>{_esc(it['title'])} <span class='muted'>({_esc(it['from'])} · {_esc(it['waited_text'])})</span></li>" for it in q["items"][:5]) + "</ul>"
-            if q["items"] else ""
+def render_board_html(snapshot=None, *, token=""):
+    del token  # 令牌仅经 URL 查询参数与 X-Dudu-Token 请求头传递，严禁写入 HTML 源码。
+    page_html = _load_board_ui_html()
+    aname = (str(snapshot.get("assistant_name") or "").strip() if isinstance(snapshot, dict) else "") or assistant_name()
+    if aname != "Dudu":
+        esc_name = _esc(aname)
+        page_html = page_html.replace("<title>Dudu 指挥台</title>", f"<title>{esc_name} 指挥台</title>", 1)
+        page_html = page_html.replace(
+            '<span class="brand-title" id="brand-title">Dudu 指挥台</span>',
+            f'<span class="brand-title" id="brand-title">{esc_name} 指挥台</span>',
+            1,
         )
-        rec_items = [
-            f"<li><span class='muted'>{_esc(r['time_text'])}</span> [{_esc(r['project'])}] {'成功' if r['ok'] else '失败'}"
-            + (" <span class='badge b-warn'>未更新卡</span>" if r.get("card_updated") is False else "")
-            + f"：{_esc(r['summary'])}</li>"
-            for r in ag["recent"]
-        ]
-        rec_html = ("<ul class='compact'>" + "".join(rec_items) + "</ul>") if rec_items else "暂无"
-        h_cls = "b-ok" if h["status"] == "ok" else ("b-warn" if h["status"] == "warning" else "b-alert")
-        t_html = ("<div class='muted'>工具：" + "、".join(_esc(f"{t['tool']}({t['status']})") for t in ag["recent_tools"][:3]) + "</div>") if ag["recent_tools"] else ""
-        ag_projs = "、".join(f"{x['name']}({x['id']})" for x in p["projects"]) or "无"
-        ag_skills = "、".join(s["name"] for s in p["skills"]) or "无"
-        agent_rows.append(
-            f"<tr><td><strong>{_esc(p['name'])}</strong> <span class='muted'>（{'主理' if p['lead'] else '部门'}）</span><br>{_esc(p['duty'])}"
-            f"<br><span class='muted'>底座：{_esc(p.get('backend_spec') or _backend_label(p))}｜备用：{_esc(' → '.join(p['fallback']) or '无')}</span>"
-            f"<br><span class='muted'>项目：{_esc(ag_projs)}｜技能：{_esc(ag_skills)}</span>"
-            f"<br><span class='muted'>文件：{_esc(p['files']['dir'])}</span></td><td>{st_html}</td><td>{q_html}</td><td>{rec_html}</td>"
-            f"<td>今日：{_esc(_bucket_brief(au['today']))}<br>7天：{_esc(_bucket_brief(au['7d']))}<br>30天：{_esc(_bucket_brief(au['30d']))}</td>"
-            f"<td><span class='badge {h_cls}'>{_esc(h['status'])}</span><div class='muted'>{_esc(h['last_event'])}</div>{t_html}</td></tr>"
-        )
-
-    proj_rows = [
-        f"<tr><td><strong>{_esc(p['name'])}</strong> <span class='muted'>({_esc(p['id'])})</span>"
-        + (" <span class='badge b-warn'>项目卡未更新</span>" if p["card_warning"] else "")
-        + f"<br><span class='muted'>{_esc(p['card_path'])}</span></td>"
-        + ("<td><span class='badge b-ok'>已建卡</span>" if p["card_exists"] else "<td><span class='muted'>未建卡</span>")
-        + f" <span class='muted'>{_esc(p['status'])}/{_esc(p['source'])}</span></td>"
-        + f"<td>{_esc(p['progress'])}</td><td>{_esc(p['blocker'])}</td><td>{_esc('、'.join(p['departments']) or '无')}</td><td>{_esc(p['updated_text'])}</td>"
-        + f"<td>7天：{_esc(_bucket_brief(p['usage']['7d']))}<br>30天：{_esc(_bucket_brief(p['usage']['30d']))}</td></tr>"
-        for p in snapshot["projects"]
-    ]
-
-    def _u_cell(b):
-        tb = b.get("tokens_breakdown_text") or b.get("tokens_text") or "0"
-        return f"{_esc(b['tokens_text'])} / <strong>{_esc(_bucket_cost_part(b))}</strong><div class='muted'>{_esc(tb)}</div>"
-
-    def _u_tbl(title, mp):
-        trs = "".join(
-            f"<tr><td><strong>{_esc(k)}</strong></td><td>{_u_cell(b['today'])}</td>"
-            f"<td>{_u_cell(b['7d'])}</td><td>{_u_cell(b['30d'])}</td></tr>"
-            for k, b in mp.items()
-        ) or '<tr><td colspan="4" class="muted">暂无用量记录</td></tr>'
-        return f"<h3>{_esc(title)}</h3><table><thead><tr><th>维度</th><th>今日</th><th>近 7 天</th><th>近 30 天</th></tr></thead><tbody>{trs}</tbody></table>"
-
-    tool_rows = "".join(
-        f"<tr><td>{_esc(tc['time_text'])}</td><td>{_esc(tc['tool'])}</td><td>{_esc(tc['mode'])}</td>"
-        f"<td>{_esc(tc['role'])}{(' (' + _esc(tc['task_id']) + ')') if tc.get('task_id') else ''}</td>"
-        f"<td>{_esc(tc['status'])}</td><td>{_esc(tc.get('duration_ms', ''))} ms</td></tr>"
-        for tc in snapshot["recent_tools"]
-    ) or '<tr><td colspan="6" class="muted">暂无工具调用记录</td></tr>'
-
-    rules, pending = snapshot.get("standing_approvals") or [], snapshot.get("pending_approvals") or []
-    rule_rows = "".join(
-        f"<tr><td><strong>#{_esc(r['id'])}</strong><br>"
-        + ("<span class='badge b-alert'>已撤销</span>" if r.get("revoked") else "<span class='badge b-ok'>有效</span>")
-        + f"</td><td>{_esc(r.get('scope') or '')}</td><td><code>{_esc(format_match_brief(r.get('match')))}</code></td>"
-        + ("<td><span class='badge b-warn'>每次告知</span></td>" if r.get("irreversible_notify") else "<td><span class='muted'>否</span></td>")
-        + f"<td>{_esc(r.get('created_text') or fmt_time(r.get('created')))}</td><td>{r.get('used_count', 0)}"
-        + (f"<div class='muted'>最近：{_esc(fmt_time(r['last_used_at']))}</div>" if r.get("last_used_at") else "")
-        + f"</td><td><code>{_esc((r.get('evidence') or {}).get('message_id') or '—')}</code>"
-        + (f"<div class='muted'>{_esc((r.get('evidence') or {}).get('excerpt'))}</div>" if (r.get("evidence") or {}).get("excerpt") else "")
-        + "</td></tr>"
-        for r in rules
-    ) or '<tr><td colspan="7" class="muted">暂无长期授权记录</td></tr>'
-
-    pending_rows = "".join(
-        f"<tr><td><code>{_esc(p['id'])}</code></td><td>{_esc(p.get('tool') or '')}</td><td>{_esc(p.get('caller_role') or '')}</td>"
-        f"<td><code>{_esc(p.get('args_summary') or ' '.join(p.get('args') or []))}</code></td><td>{_esc(fmt_time(p.get('created_at')))}</td></tr>"
-        for p in pending
-    ) or '<tr><td colspan="5" class="muted">暂无待本人确认的对外动作</td></tr>'
-
-    ag_body = "".join(agent_rows) or '<tr><td colspan="6" class="muted">无匹配角色</td></tr>'
-    pr_body = "".join(proj_rows) or '<tr><td colspan="7" class="muted">暂无项目</td></tr>'
-    aname = str(snapshot.get("assistant_name") or "").strip() or assistant_name()
-    return (
-        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
-        f"<title>{_esc(aname)} Agent 管理看板</title><style>{_PAGE_CSS}</style></head><body>"
-        f"<header><h1>{_esc(aname)} Agent 管理看板（只读）</h1>"
-        "<nav><a href='#agents'>员工卡</a><a href='#projects'>项目</a><a href='#usage'>用量与成本</a><a href='#approvals'>授权清单</a></nav></header>"
-        f"<main><div class='bar'><form method='get' action='/'><input type='hidden' name='token' value='{_esc(token)}'>按项目筛选：<select name='project' onchange='this.form.submit()'>{''.join(opts)}</select></form>"
-        f"<div class='muted'>更新时间：{_esc(snapshot['generated_text'])}（每 5 秒自动刷新）</div></div>"
-        f"<div class='cards'><div class='kpi'><div class='label'>角色数</div><div class='val'>{len(snapshot['agents'])}</div></div>"
-        f"<div class='kpi'><div class='label'>今日用量 / 金额</div><div class='val'>{_esc(o['today']['tokens_text'])} / {_esc(_bucket_cost_part(o['today']))}</div><div class='muted'>{_esc(o['today'].get('tokens_breakdown_text') or '')}</div></div>"
-        f"<div class='kpi'><div class='label'>近 7 天用量 / 金额</div><div class='val'>{_esc(o['7d']['tokens_text'])} / {_esc(_bucket_cost_part(o['7d']))}</div><div class='muted'>{_esc(o['7d'].get('tokens_breakdown_text') or '')}</div></div>"
-        f"<div class='kpi'><div class='label'>有效授权 / 待确认</div><div class='val'>{snapshot.get('active_approvals_count', 0)} / {len(pending)}</div></div></div>"
-        f"<h2 id='agents'>员工卡</h2><table><thead><tr><th>画像</th><th>现在</th><th>排队</th><th>最近 5 次交付</th><th>用量与成本</th><th>健康与工具</th></tr></thead><tbody>{ag_body}</tbody></table>"
-        f"<h2 id='projects'>项目总览（共 {len(snapshot['projects'])} 个）</h2><table><thead><tr><th>项目</th><th>状态</th><th>当前进度</th><th>卡点</th><th>相关部门</th><th>最近更新</th><th>花费</th></tr></thead><tbody>{pr_body}</tbody></table>"
-        f"<h2 id='usage'>用量与成本</h2>{_u_tbl('按角色拆分（含派出任务会话）', u['by_role'])}{_u_tbl('按项目拆分', u['by_project'])}{_u_tbl('按底座 / 模型拆分', u['by_model'])}"
-        f"<h3>近期工具调用记录</h3><table><thead><tr><th>时间</th><th>工具</th><th>方式</th><th>调用方</th><th>结果</th><th>耗时</th></tr></thead><tbody>{tool_rows}</tbody></table>"
-        f"<h2 id='approvals'>授权清单（approvals.json）</h2><table><thead><tr><th>编号 / 状态</th><th>授权范围</th><th>匹配条件</th><th>不可逆告知</th><th>创建时间</th><th>已用次数</th><th>依据</th></tr></thead><tbody>{rule_rows}</tbody></table>"
-        f"<h3>待确认对外动作</h3><table><thead><tr><th>申请编号</th><th>工具</th><th>调用方</th><th>参数摘要</th><th>发起时间</th></tr></thead><tbody>{pending_rows}</tbody></table>"
-        "</main></body></html>"
-    )
+    return page_html
 
 
 class _BoardHTTPServer(ThreadingHTTPServer):
@@ -741,12 +699,17 @@ class _BoardHandler(BaseHTTPRequestHandler):
         if not self._authorized(query):
             self._send(HTTPStatus.UNAUTHORIZED, "text/plain; charset=utf-8", "未授权：请使用 dudu board --url 获取带令牌链接。\n")
             return
-        pf = (query.get("project") or [""])[0].strip()
-        snap = self.server.builder.snapshot(project_filter=pf or None)
         if parsed.path == "/api/board":
+            pf = (query.get("project") or [""])[0].strip()
+            snap = self.server.builder.snapshot(project_filter=pf or None)
             self._send(HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(snap, ensure_ascii=False))
         elif parsed.path in ("/", "/index.html", "/projects", "/usage", "/approvals"):
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", render_board_html(snap, token=self.server.token))
+            cfg = load_config(getattr(self.server.builder, "config_override", None))
+            self._send(
+                HTTPStatus.OK,
+                "text/html; charset=utf-8",
+                render_board_html({"assistant_name": assistant_name(cfg)}, token=self.server.token),
+            )
         else:
             self._send(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", "Not Found\n")
 

@@ -511,6 +511,7 @@ class TestM4bPlugins(IsolatedDuduTestCase):
         """MR 总览卡与 Meego 总览卡均输出纯展示飞书卡片（严禁含 action 按钮），并支持纯文字与 JSON 模式。"""
         base_ref = {}
         now_ts = time.time()
+        iso = lambda dt_sec: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - dt_sec))
 
         def gl_handler(req):
             p, q = req["path"], req["query"]
@@ -520,32 +521,32 @@ class TestM4bPlugins(IsolatedDuduTestCase):
                 scope = (q.get("scope") or ["created_by_me"])[0]
                 if state == "opened" and scope == "created_by_me":
                     return 200, [
-                        {"iid": 12, "title": "协议规范更新", "state": "opened", "updated_at": "2026-12-16T10:00:00Z",
+                        {"iid": 12, "title": "协议规范更新", "state": "opened", "updated_at": iso(2 * 86400),
                          "references": {"full": "org/design!12"}, "web_url": f"{base}/org/design/-/merge_requests/12",
                          "detailed_merge_status": "mergeable"},
-                        {"iid": 13, "title": "修复空指针异常", "state": "opened", "updated_at": "2026-12-16T09:00:00Z",
+                        {"iid": 13, "title": "修复空指针异常", "state": "opened", "updated_at": iso(2 * 86400 + 3600),
                          "references": {"full": "org/design!13"}, "web_url": f"{base}/org/design/-/merge_requests/13",
                          "detailed_merge_status": "mergeable"},
-                        {"iid": 14, "title": "后台守护重构", "state": "opened", "updated_at": "2026-12-16T08:00:00Z",
+                        {"iid": 14, "title": "后台守护重构", "state": "opened", "updated_at": iso(2 * 86400 + 7200),
                          "references": {"full": "org/core!14"}, "web_url": f"{base}/org/core/-/merge_requests/14",
                          "detailed_merge_status": "mergeable"},
                     ], {}
                 if state == "all":
                     return 200, [
-                        {"iid": 10, "title": "已完成重构", "state": "merged", "merged_at": "2026-12-15T12:00:00Z",
-                         "updated_at": "2026-12-15T12:00:00Z", "references": {"full": "org/design!10"},
+                        {"iid": 10, "title": "已完成重构", "state": "merged", "merged_at": iso(3 * 86400),
+                         "updated_at": iso(3 * 86400), "references": {"full": "org/design!10"},
                          "web_url": f"{base}/org/design/-/merge_requests/10"},
                     ], {}
                 return 200, [], {}
             if p.endswith("/merge_requests/12/notes"):
                 return 200, [
                     {"id": 1, "system": False, "author": {"name": "review-bot", "username": "review-bot"},
-                     "body": "评审完成：共发现 0 项致命、0 项严重问题，可以合并。", "created_at": "2026-12-16T10:05:00Z"},
+                     "body": "评审完成：共发现 0 项致命、0 项严重问题，可以合并。", "created_at": iso(2 * 86400 - 300)},
                 ], {}
             if p.endswith("/merge_requests/13/notes"):
                 return 200, [
                     {"id": 2, "system": False, "author": {"name": "review-bot", "username": "review-bot"},
-                     "body": "发现 1 项致命、2 项严重问题，建议修改后再合并。", "created_at": "2026-12-16T09:05:00Z"},
+                     "body": "发现 1 项致命、2 项严重问题，建议修改后再合并。", "created_at": iso(2 * 86400 + 3300)},
                 ], {}
             if p.endswith("/merge_requests/14/notes"):
                 return 200, [], {}
@@ -594,7 +595,7 @@ class TestM4bPlugins(IsolatedDuduTestCase):
             "comments": {
                 "perception:2001": [
                     {"comment_id": "c1", "creator": {"user_key": "u2", "name_cn": "李同事"},
-                     "content": "@测试用户 麻烦复测验证一下延迟", "created_at": "2026-12-16T11:00:00Z"},
+                     "content": "@测试用户 麻烦复测验证一下延迟", "created_at": iso(2 * 86400)},
                 ],
             },
         }, ensure_ascii=False), encoding="utf-8")

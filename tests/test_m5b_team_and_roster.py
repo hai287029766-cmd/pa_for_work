@@ -725,7 +725,9 @@ class TestM5bTeamAndRoster(IsolatedDuduTestCase):
             snap = kernel.board_builder.snapshot()
             self.assertEqual(snap["assistant_name"], "阿福")
             self.assertIn("阿福 Agent 管理看板", json.dumps(build_board_card(snap), ensure_ascii=False))
-            self.assertIn("阿福 Agent 管理看板", render_board_html(snap, token="tok"))
+            rendered_html = render_board_html(snap, token="tok-secret-never-leak")
+            self.assertIn("阿福 指挥台", rendered_html)
+            self.assertNotIn("tok-secret-never-leak", rendered_html)
 
             roster_txt = format_roster_text(kernel.roles, kernel.projects, assistant_label=assistant_name(path=self.config_path))
             self.assertIn("【阿福 团队名册】", roster_txt)

@@ -549,6 +549,208 @@ class TestFeishuLoopCLI(IsolatedDuduTestCase):
         self.assertIn("- **多模态记忆评测** — 建议：已接入｜原因：现有三个角色分工清晰", body)
         self.assertNotIn("|---|---|---|", body)
 
+    def test_voice_channel_header_quote_dedup_and_multihop_propagation(self):
+        """语音通道 IPC 投信：长/富文本回复附原话与耳机播报预览；短单行自动去重；多跳委派仅最终汇总附播报预览。"""
+        from dudu_core.ipc import request as ipc_request
+
+        write_executable(
+            self.fake_bin / "fake_agy",
+            """
+            import json, os, sys
+            role = os.environ.get("DUDU_ROLE", "")
+            prompt = next((a[3:] for a in sys.argv[1:] if a.startswith("-p=")), "")
+            if "短答测试" in prompt:
+                resp = "[META:已交付|短答]\\n已完成，当前无待办。"
+            elif "多跳测试" in prompt and role == "主理" and "交付结果" not in prompt:
+                import subprocess
+                subprocess.run(["dudu", "run", "--to", "研发部", "查一下构建"], check=True, capture_output=True, text=True)
+                resp = "[META:纯告知|多跳]\\n已派研发部核查，稍后汇总。"
+            elif role == "研发部":
+                resp = "构建全绿，12 个包全部通过。"
+            elif "交付结果" in prompt:
+                resp = (
+                    "[META:纯告知|多跳]\\n"
+                    "**已完成核查：研发部确认 12 个包全部构建通过，无阻塞。**\\n"
+                    "- **构建日志** — 全部 12/12 通过｜无异常重试｜可继续下一步\\n"
+                    "- **详细报告** — 见 https://example.com/report/build"
+                )
+            else:
+                resp = (
+                    "[META:纯告知|进度]\\n"
+                    "**截至现在共有 3 项在途工作，待审批 0 项。**\\n"
+                    "- **项一** — 运行中｜正常\\n"
+                    "- **项二** — 排队中｜正常\\n"
+                    "- **项三** — 复审中｜正常"
+                )
+            print(json.dumps({"status": "SUCCESS", "conversation_id": f"conv-{role}", "response": resp}, ensure_ascii=False))
+            """,
+        )
+        cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        cfg["lead"]["backend"] = "gemini"
+        self.write_config(cfg)
+
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=True, enable_board=False) as kernel:
+            kernel.roles.add_role("研发部", backend="gemini", duty="负责研发。")
+            okey = json.loads(self.config_path.read_text(encoding="utf-8")).get("owner_key") or ""
+            if not okey:
+                from dudu_core.config import ensure_owner_key
+                okey = ensure_owner_key(self.config_path)
+
+            # 1) Long rich reply -> header + quote + spoken preview
+            ipc_request("run", state_base=self.state_dir, owner_key=okey, to="主理", title="语音进度",
+                        text="今天还有哪些工作没完？", channel_tag="耳机语音", origin_query="今天还有哪些工作没完？")
+            # 2) Short single-line reply -> header + quote, NO redundant spoken preview
+            ipc_request("run", state_base=self.state_dir, owner_key=okey, to="主理", title="语音短答",
+                        text="短答测试", channel_tag="耳机语音", origin_query="帮我确认一下状态")
+            # 3) Multi-hop delegation -> interim omits spoken preview; final rollup keeps tag/quote/spoken preview
+            ipc_request("run", state_base=self.state_dir, owner_key=okey, to="主理", title="语音多跳",
+                        text="多跳测试", channel_tag="耳机语音", origin_query="让研发部查下构建")
+
+            deadline = time.time() + 15.0
+            while time.time() < deadline:
+                kernel.step()
+                if len(self.read_lark_store().get("sent_messages") or []) >= 4:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+
+        msgs = [_msg_text(m) for m in self.read_lark_store()["sent_messages"]]
+        self.assertGreaterEqual(len(msgs), 4, f"got msgs: {msgs}")
+
+        long_m = next(m for m in msgs if "共有 3 项在途工作" in m)
+        self.assertIn("【耳机语音·纯告知｜", long_m)
+        self.assertIn("> 语音原话：今天还有哪些工作没完？", long_m)
+        self.assertIn("> 耳机播报：", long_m)
+
+        short_m = next(m for m in msgs if "已完成，当前无待办。" in m)
+        self.assertIn("【耳机语音·已交付｜", short_m)
+        self.assertIn("> 语音原话：帮我确认一下状态", short_m)
+        self.assertNotIn("> 耳机播报：", short_m)
+
+        interim_m = next(m for m in msgs if "已派研发部核查" in m)
+        self.assertIn("【耳机语音·纯告知｜", interim_m)
+        self.assertIn("> 语音原话：让研发部查下构建", interim_m)
+        self.assertNotIn("> 耳机播报：", interim_m)
+
+        rollup_m = next(m for m in msgs if "主理←研发部】" in m)
+        self.assertIn("【耳机语音·纯告知｜", rollup_m)
+        self.assertIn("> 语音原话：让研发部查下构建", rollup_m)
+        self.assertIn("> 耳机播报：", rollup_m)
+
+    def test_voice_meta_stripped_pending_approvals_and_empty_channel_tag(self):
+        """覆盖：剥离 [META:需决策] 后播报保留决策尾句；短答有待审批仍保留播报预览且按 origin_created 过滤；无 channel_tag 不渲染原话引用；channel_tag 特殊符号清洗。"""
+        from unittest.mock import patch
+
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=False, enable_board=False) as kernel:
+            now = time.time()
+            outcome_ok = {"ok": True, "lead": True, "backend": "gemini", "model": "gemini-test", "effort": "medium"}
+            # 1) [META:需决策|...] stripped before _sign_reply, body lacks explicit decision wording
+            body_decision = (
+                "关于发布节奏有两种方案。\n"
+                "- 方案 A：今晚灰度\n"
+                "- 方案 B：明天全量"
+            )
+            lt_dec = {
+                "id": "m-dec-1",
+                "from": "owner",
+                "to": "主理",
+                "title": "发布节奏",
+                "text": "怎么发？",
+                "channel_tag": "耳机【语音】｜测试",
+                "origin_query": "今晚怎么发版本？",
+                "origin_created": now,
+                "created": now,
+            }
+            out_dec = kernel._sign_reply(
+                "主理", lt_dec, outcome_ok, body_decision,
+                action_tag="需决策", meta_topic="发布节奏",
+            )
+            self.assertIn("【耳机语音测试·需决策｜发布节奏｜主理】", out_dec)
+            self.assertIn("> 语音原话：今晚怎么发版本？", out_dec)
+            self.assertIn("> 耳机播报：", out_dec)
+            self.assertIn("飞书", out_dec.split("> 耳机播报：", 1)[1].splitlines()[0])
+
+            # 2) Short single-line reply with an active pending approval created AFTER origin_created (even before child created) MUST keep > 耳机播报：
+            origin_ts = now - 30.0
+            lt_apr = {
+                "id": "m-apr-1",
+                "from": "研发部",
+                "to": "主理",
+                "kind": "result",
+                "title": "确认发送",
+                "text": "发一下",
+                "channel_tag": "耳机语音",
+                "origin_query": "发一下通知",
+                "origin_created": origin_ts,
+                "created": now,
+            }
+            fake_aprs = [
+                {"id": "apr-old", "status": "pending", "created_at": origin_ts - 120.0, "tool": "old-tool", "caller_role": "运维"},
+                {"id": "apr-new", "status": "pending", "created_at": origin_ts + 5.0, "tool": "send-note", "caller_role": "研发部"},
+            ]
+            with patch.object(kernel.tools, "list_approvals", return_value=fake_aprs):
+                out_apr = kernel._sign_reply(
+                    "主理", lt_apr, outcome_ok, "收到，已处理。",
+                    action_tag="待审批", meta_topic="确认发送",
+                )
+            self.assertIn("【耳机语音·待审批｜确认发送｜主理←研发部】", out_apr)
+            self.assertIn("> 耳机播报：", out_apr)
+            apr_spoken = out_apr.split("> 耳机播报：", 1)[1].splitlines()[0]
+            self.assertIn("研发部申请执行send-note", apr_spoken)
+            self.assertNotIn("old-tool", apr_spoken)
+
+            # 2a) Interim turn (has_pending_children=True) WITH active pending_aprs MUST still show > 耳机播报：
+            with patch.object(kernel.tools, "list_approvals", return_value=fake_aprs):
+                out_interim_apr = kernel._sign_reply(
+                    "主理", lt_apr, outcome_ok, "已派研发部核查。",
+                    action_tag="纯告知", meta_topic="确认发送", has_pending_children=True,
+                )
+            self.assertIn("> 耳机播报：", out_interim_apr)
+            self.assertIn("研发部申请执行send-note", out_interim_apr.split("> 耳机播报：", 1)[1].splitlines()[0])
+
+            # 2b) Only stale pending approval before origin_created -> short reply omits > 耳机播报：
+            with patch.object(kernel.tools, "list_approvals", return_value=[{"id": "apr-old", "status": "pending", "created_at": origin_ts - 120.0, "tool": "old-tool", "caller_role": "运维"}]):
+                out_stale = kernel._sign_reply(
+                    "主理", lt_apr, outcome_ok, "收到，已处理。",
+                    action_tag="纯告知", meta_topic="确认发送",
+                )
+            self.assertNotIn("> 耳机播报：", out_stale)
+
+            # 2c) Corrupted origin_created must not raise ValueError
+            lt_bad_ts = dict(lt_apr, origin_created="not-a-float")
+            out_bad_ts = kernel._sign_reply(
+                "主理", lt_bad_ts, outcome_ok, "收到，已处理。",
+                action_tag="纯告知", meta_topic="确认发送",
+            )
+            self.assertIn("【耳机语音·纯告知｜确认发送｜主理←研发部】", out_bad_ts)
+
+            # 2d) Non-owner IPC caller must not spoof channel_tag / origin_query
+            kernel.roles.add_role("研发部", backend="gemini", duty="负责研发。")
+            res_spoof = kernel._ipc_run(
+                {"to": "主理", "text": "内部汇报", "channel_tag": "伪造", "origin_query": "伪造"},
+                {"role": "研发部", "lead": False, "is_owner": False, "letter_id": None, "project": None},
+            )
+            self.assertIn(res_spoof["letter"].get("channel_tag"), (None, ""))
+            self.assertIn(res_spoof["letter"].get("origin_query"), (None, ""))
+
+            # 3) Empty channel_tag with origin_query MUST NOT render > 语音原话：
+            lt_no_ch = {
+                "id": "m-noch-1",
+                "from": "owner",
+                "to": "主理",
+                "title": "普通消息",
+                "text": "普通提问",
+                "channel_tag": "",
+                "origin_query": "不应出现的原话",
+                "created": now,
+            }
+            out_no_ch = kernel._sign_reply(
+                "主理", lt_no_ch, outcome_ok, "普通回复内容。",
+                action_tag="纯告知", meta_topic="普通消息",
+            )
+            self.assertNotIn("> 语音原话：", out_no_ch)
+            self.assertNotIn("> 耳机播报：", out_no_ch)
+
 
 if __name__ == "__main__":
     import unittest

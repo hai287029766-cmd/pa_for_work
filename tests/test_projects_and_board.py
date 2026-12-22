@@ -293,29 +293,52 @@ class TestProjectsAndBoard(IsolatedDuduTestCase):
             code_post, _ = _http_request(board_url, method="POST")
             self.assertEqual(code_post, 405)
 
-            # 带令牌访问首页、项目页、用量页、API（含按项目筛选）
-            c_home, body_home, _ = _http_get(board_url)
-            self.assertEqual(c_home, 200)
-            self.assertIn("研发部", body_home)
-            self.assertIn("$3.10", body_home)
-            self.assertIn('<meta http-equiv="refresh" content="5">', body_home)
+            # 带令牌访问首页、index.html、项目页、用量页、授权页（返回 v3 SPA 壳且不泄露 token、不重复扫盘）
+            orig_snapshot = kernel.board_builder.snapshot
+            snap_calls = []
 
-            c_proj, body_proj, _ = _http_get(f"{base_url}projects?token={token_val}")
-            self.assertEqual(c_proj, 200)
-            self.assertIn("项目一", body_proj)
+            def _counting_snapshot(*, project_filter=None):
+                snap_calls.append(project_filter)
+                return orig_snapshot(project_filter=project_filter)
 
-            c_usage, body_usage, _ = _http_get(f"{base_url}usage?token={token_val}")
-            self.assertEqual(c_usage, 200)
-            self.assertIn("订阅内", body_usage)
-            self.assertIn("60.0k", body_usage)
+            kernel.board_builder.snapshot = _counting_snapshot
+            try:
+                for route in ("", "index.html", "projects", "usage", "approvals"):
+                    code_r, body_r, hdrs_r = _http_get(f"{base_url}{route}?token={token_val}")
+                    self.assertEqual(code_r, 200, msg=f"route={route}")
+                    self.assertEqual(hdrs_r.get("Cache-Control"), "no-store")
+                    self.assertIn("Dudu 指挥台", body_r)
+                    self.assertIn('id="kpi-strip"', body_r)
+                    self.assertIn('id="team-groups-root"', body_r)
+                    self.assertIn('id="detail-drawer"', body_r)
+                    self.assertIn("--hero-bg", body_r)
+                    self.assertIn("--bg-sunken", body_r)
+                    self.assertIn("ROLE_GROUPS", body_r)
+                    self.assertNotIn('<meta http-equiv="refresh"', body_r)
+                    self.assertNotIn(token_val, body_r)
+                self.assertEqual(snap_calls, [])
 
-            c_api, body_api, _ = _http_get(f"{base_url}api/board?project=p1", headers={"X-Dudu-Token": token_val})
-            self.assertEqual(c_api, 200)
-            api_data = json.loads(body_api)
-            names = [a["profile"]["name"] for a in api_data["agents"]]
-            self.assertIn("主理", names)
-            self.assertIn("研发部", names)
-            self.assertNotIn("分析部", names)
+                c_api_full, body_api_full, _ = _http_get(f"{base_url}api/board", headers={"X-Dudu-Token": token_val})
+                self.assertEqual(c_api_full, 200)
+                self.assertIn("研发部", body_api_full)
+                self.assertIn("$3.10", body_api_full)
+                self.assertIn("项目一", body_api_full)
+                self.assertIn("订阅内", body_api_full)
+                self.assertIn("60.0k", body_api_full)
+
+                c_api_bearer, _, _ = _http_get(f"{base_url}api/board", headers={"Authorization": f"Bearer {token_val}"})
+                self.assertEqual(c_api_bearer, 200)
+
+                c_api, body_api, _ = _http_get(f"{base_url}api/board?project=p1", headers={"X-Dudu-Token": token_val})
+                self.assertEqual(c_api, 200)
+                api_data = json.loads(body_api)
+                names = [a["profile"]["name"] for a in api_data["agents"]]
+                self.assertIn("主理", names)
+                self.assertIn("研发部", names)
+                self.assertNotIn("分析部", names)
+                self.assertEqual(snap_calls, [None, None, "p1"])
+            finally:
+                kernel.board_builder.snapshot = orig_snapshot
 
             # 3) 验证私聊 /看板 发出纯展示 interactive 卡片（不含按钮），以及 /看板 <角色名> 查看员工卡详情
             kernel.route_inbound({
@@ -396,9 +419,64 @@ class TestProjectsAndBoard(IsolatedDuduTestCase):
             self.assertIn("入 500.0k / 缓 2.00M / 出 100.0k / 思 40.0k", card_str)
             self.assertIn("入 $1.00 / 缓 $1.00 / 出 $1.00 / 思 $0.2000", card_str)
 
-            html_str = render_board_html(snap, token="tok")
-            self.assertIn("入 500.0k / 缓 2.00M / 出 100.0k / 思 40.0k", html_str)
-            self.assertIn("入 $1.00 / 缓 $1.00 / 出 $1.00 / 思 $0.2000", html_str)
+            import re
+            import dudu_core.board as board_mod
+
+            ui_path = Path(board_mod.__file__).with_name("board_ui.html")
+            self.assertTrue(ui_path.is_file())
+            html_str = render_board_html(snap, token="tok-secret-check")
+            self.assertNotIn("tok-secret-check", html_str)
+            self.assertEqual(re.findall(r"https?://[^\s\"'<>)]+", html_str), [])
+            self.assertEqual(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", html_str), [])
+            api_json = json.dumps(snap, ensure_ascii=False)
+            self.assertIn("入 500.0k / 缓 2.00M / 出 100.0k / 思 40.0k", api_json)
+            self.assertIn("入 $1.00 / 缓 $1.00 / 出 $1.00 / 思 $0.2000", api_json)
+
+    def test_card_warning_fades_out_after_24h(self):
+        from dudu_core.board import record_health_event
+
+        now = time.time()
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, wall_clock=lambda: now) as kernel:
+            kernel.roles.add_role("策略产品", backend="codex", duty="策略。", projects=["p_old", "p_new"])
+            kernel.projects.add_project("p_old", name="旧项目")
+            kernel.projects.add_project("p_new", name="新项目")
+            record_health_event(
+                self.state_dir, role="策略产品", project="p_old", kind="card_not_updated",
+                level="warning", message="完成信件 m-old 后未更新项目卡（PROJECT.md）", timestamp=now - 86401,
+            )
+            snap_old = kernel.board_builder.snapshot()
+            ag_old = next(a for a in snap_old["agents"] if a["profile"]["name"] == "策略产品")
+            p_old = next(p for p in snap_old["projects"] if p["id"] == "p_old")
+            self.assertFalse(ag_old["now"]["card_warning"])
+            self.assertFalse(p_old["card_warning"])
+
+            record_health_event(
+                self.state_dir, role="策略产品", project="p_new", kind="card_not_updated",
+                level="warning", message="完成信件 m-new 后未更新项目卡（PROJECT.md）", timestamp=now - 60,
+            )
+            snap_new = kernel.board_builder.snapshot()
+            ag_new = next(a for a in snap_new["agents"] if a["profile"]["name"] == "策略产品")
+            p_new = next(p for p in snap_new["projects"] if p["id"] == "p_new")
+            self.assertTrue(ag_new["now"]["card_warning"])
+            self.assertTrue(p_new["card_warning"])
+            self.assertEqual(ag_new["now"]["card_warning_project"], "p_new")
+
+            # Non-numeric / inf / bool timestamps must fail-closed outside 24h window and not crash sorting
+            kernel.roles.add_role("坏时间角色", backend="codex", duty="测试。", projects=["p_old"])
+            for bad_ts in ("bad-time", float("inf"), True):
+                record_health_event(
+                    self.state_dir, role="坏时间角色", project="p_old", kind="card_not_updated",
+                    level="warning", message="bad ts", timestamp=now + 10,
+                )
+                hp = kernel.base / "health.jsonl"
+                rows = [json.loads(ln) for ln in hp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                rows[-1]["time"] = bad_ts
+                hp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+                snap_bad = kernel.board_builder.snapshot()
+                ag_bad = next(a for a in snap_bad["agents"] if a["profile"]["name"] == "坏时间角色")
+                p_bad = next(p for p in snap_bad["projects"] if p["id"] == "p_old")
+                self.assertFalse(ag_bad["now"]["card_warning"])
+                self.assertFalse(p_bad["card_warning"])
 
 
 if __name__ == "__main__":

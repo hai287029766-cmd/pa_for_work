@@ -12,6 +12,7 @@ from . import (
 DESKTOP_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
 DEFAULT_MODEL = "gpt-6.3-astra"
 DEFAULT_EFFORT = "medium"
+VALID_EFFORTS = ("low", "medium", "high", "xhigh")
 CODEX_TOOL_ITEM_TYPES = frozenset({
     "command_execution", "mcp_tool_call", "web_search", "file_change", "collab_tool_call", "tool_call",
 })
@@ -33,12 +34,12 @@ def resolve_model(model=None, cfg=None):
 
 def resolve_effort(effort=None, cfg=None):
     cand = str(effort or "").strip().lower()
-    if cand in ("low", "xhigh"):
+    if cand in VALID_EFFORTS:
         return cand
     cfg_eff = str(get_setting("codex.effort", DEFAULT_EFFORT, config=cfg) or "").strip().lower()
-    if cfg_eff in ("low", "medium", "high", "xhigh"):
+    if cfg_eff in VALID_EFFORTS:
         return cfg_eff
-    return cand if cand in ("low", "medium", "high", "xhigh") else DEFAULT_EFFORT
+    return DEFAULT_EFFORT
 
 
 def codex_tool_activity(clock=None):
@@ -104,7 +105,7 @@ def _shell_env_subset(env, *, task_session=False):
 
 
 def build_argv(binary, prompt, *, model, effort=DEFAULT_EFFORT, session=None, sandbox_configs=()):
-    eff = effort if effort in ("low", "medium", "high", "xhigh") else DEFAULT_EFFORT
+    eff = effort if effort in VALID_EFFORTS else DEFAULT_EFFORT
     cfg_args = [arg for item in sandbox_configs for arg in ("-c", item)] + ["-c", f'model_reasoning_effort="{eff}"']
     return [
         binary, "exec", *(["resume"] if session else []),
@@ -113,7 +114,7 @@ def build_argv(binary, prompt, *, model, effort=DEFAULT_EFFORT, session=None, sa
     ]
 
 
-def run(prompt, *, backend="codex", model=None, effort="high", session=None, cwd=None, cfg=None,
+def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=None, cfg=None,
         idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, network=None, tool_read_dirs=(), tool_state_dirs=(),
         read_only=False, state_base=None, config_override=None, clock=time.monotonic, stop_event=None,

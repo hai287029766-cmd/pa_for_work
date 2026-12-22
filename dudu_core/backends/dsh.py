@@ -182,7 +182,8 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
                 else ([*(writable_roots or ()), *([cwd] if cwd else ())] if task_session else [*add_dirs, cwd, knowledge_dir(cfg), projects_dir(cfg)]))
     dirs = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in raw_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     base_url = _resolve_base_url(cfg)
-    eff = effort if effort in ("low", "high", "max") else "high"
+    cand_eff = str(effort or "").strip().lower()
+    eff = cand_eff if cand_eff in ("low", "high", "max") else "high"
     explicit_model = bool((isinstance(model, str) and model.strip()) or str(get_setting("dsh.model", "", config=cfg) or "").strip())
 
     with tempfile.TemporaryDirectory(prefix="dudu-dsh-") as tmp_raw:

@@ -437,10 +437,18 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 with urllib.request.urlopen(f"{host_port}/approvals?token={token}", timeout=3) as resp:
                     html_body = resp.read().decode("utf-8")
                     self.assertEqual(resp.status, 200)
-                    self.assertIn("授权清单", html_body)
-                    self.assertIn("合并 org/design 仓库 MR", html_body)
-                    self.assertIn("org/design/core", html_body)
-                    self.assertIn("om_owner_real_99", html_body)
+                    self.assertIn("Dudu 指挥台", html_body)
+                    self.assertIn("授权与工具", html_body)
+                    self.assertIn("approvals.json", html_body)
+                    self.assertNotIn(token, html_body)
+
+                api_req = urllib.request.Request(f"{host_port}/api/board", headers={"X-Dudu-Token": token})
+                with urllib.request.urlopen(api_req, timeout=3) as api_resp:
+                    api_body = api_resp.read().decode("utf-8")
+                    self.assertEqual(api_resp.status, 200)
+                    self.assertIn("合并 org/design 仓库 MR", api_body)
+                    self.assertIn("org/design/core", api_body)
+                    self.assertIn("om_owner_real_99", api_body)
 
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(f"{host_port}/approvals", timeout=3)
@@ -449,6 +457,50 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 os.environ.pop("DUDU_ROLE", None)
                 os.environ.pop("DUDU_TOKEN", None)
                 kernel.tokens.revoke(lead_tok)
+
+    def test_pending_approval_auto_expires_after_24h(self):
+        from dudu_core.tools_reg import PENDING_APPROVAL_TTL_SECONDS, ToolStore
+
+        clock = [100000.0]
+        ts = ToolStore(self.state_dir, clock=lambda: clock[0])
+        ts.add_tool("demo-out", command=["/bin/echo"], description="演示对外工具", outward=True)
+        res = ts.plan_call("demo-out", ["hello"], caller_role="主理")
+        apr_id = res["approval"]["id"]
+
+        clock[0] += PENDING_APPROVAL_TTL_SECONDS - 1.0
+        self.assertEqual(len(ts.list_approvals(statuses=("pending",))), 1)
+        self.assertEqual(ts.get_approval(apr_id)["status"], "pending")
+
+        clock[0] += 2.0
+        self.assertEqual(ts.list_approvals(statuses=("pending",)), [])
+        self.assertEqual(ts.get_approval(apr_id)["status"], "expired")
+        rec, changed = ts.decide_approval(apr_id, approve=True)
+        self.assertFalse(changed)
+        self.assertEqual(rec["status"], "expired")
+
+        # TOCTOU: clock jumps past TTL inside decide_approval exclusive lock -> must expire, never approve
+        res2 = ts.plan_call("demo-out", ["toctou"], caller_role="主理")
+        apr2 = res2["approval"]["id"]
+        orig_clock = ts.clock
+        calls = [0]
+        def jumping_clock():
+            calls[0] += 1
+            return clock[0] + (PENDING_APPROVAL_TTL_SECONDS + 5.0 if calls[0] >= 1 else 0.0)
+        ts.clock = jumping_clock
+        rec2, ch2 = ts.decide_approval(apr2, approve=True)
+        ts.clock = orig_clock
+        self.assertFalse(ch2)
+        self.assertEqual(rec2["status"], "expired")
+
+        # Non-numeric / nan / inf / bool created_at fail-closed as expired
+        for bad_val in ("2026-12-22T00:00:00Z", float("nan"), float("inf"), True):
+            r_bad = ts.plan_call("demo-out", [str(bad_val)], caller_role="主理")
+            aid_bad = r_bad["approval"]["id"]
+            data = json.loads(ts.pending_path.read_text(encoding="utf-8"))
+            data[aid_bad]["created_at"] = bad_val
+            ts.pending_path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(ts.get_approval(aid_bad)["status"], "expired")
+            self.assertEqual(ts.list_approvals(statuses=("pending",)), [])
 
 
 if __name__ == "__main__":

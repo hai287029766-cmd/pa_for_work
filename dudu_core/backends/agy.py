@@ -29,8 +29,9 @@ def resolve_binary(cfg=None):
 def resolve_model(backend, model=None, effort="high", cfg=None):
     if isinstance(model, str) and model.strip():
         return model.strip()
-    if effort in (table := DEFAULT_MODELS.get(backend, DEFAULT_MODELS["claude"])):
-        return table[effort]
+    eff = str(effort or "").strip().lower() or "high"
+    if eff in (table := DEFAULT_MODELS.get(backend, DEFAULT_MODELS["claude"])):
+        return table[eff]
     return resolve_cli_model(None, "agy.gemini_model" if backend == "gemini" else "agy.claude_model",
                              "gemini-4-neon-high" if backend == "gemini" else "claude-opus-5-5-high", cfg=cfg)
 
@@ -107,10 +108,11 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
 
 
 def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(), settings_path=None, use_sandbox=False):
-    inc_eff = bool(effort) and model not in NO_EFFORT_MODELS and not model.startswith("gemini-pro-orchestrator") and not model.endswith(EFFORT_SUFFIXES)
+    eff = str(effort or "").strip().lower() or "high"
+    inc_eff = bool(eff) and model not in NO_EFFORT_MODELS and not model.startswith("gemini-pro-orchestrator") and not model.endswith(EFFORT_SUFFIXES)
     dir_args = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in add_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     return [
-        binary, "--model", model, *(["--effort", effort] if inc_eff else []),
+        binary, "--model", model, *(["--effort", eff] if inc_eff else []),
         "--sandbox" if use_sandbox else "--dangerously-skip-permissions",
         *(["--settings", str(settings_path)] if settings_path else []),
         "--output-format", "stream-json", "--input-format", "text", "--print-timeout", "0s",
@@ -123,7 +125,8 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None):
-    rmodel, binary = resolve_model(backend, model=model, effort=effort, cfg=cfg), resolve_binary(cfg)
+    eff = str(effort or "").strip().lower() or "high"
+    rmodel, binary = resolve_model(backend, model=model, effort=eff, cfg=cfg), resolve_binary(cfg)
     if not binary:
         return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
     w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
@@ -151,7 +154,7 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         sp = Path(cdir) / "settings.json"
         sp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.chmod(sp, 0o600)
-        argv = build_argv(binary, prompt, model=rmodel, effort=effort, session=session, add_dirs=dirs, settings_path=sp, use_sandbox=use_sb)
+        argv = build_argv(binary, prompt, model=rmodel, effort=eff, session=session, add_dirs=dirs, settings_path=sp, use_sandbox=use_sb)
         return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, clock=clock, stop_event=stop_event,
                             cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)

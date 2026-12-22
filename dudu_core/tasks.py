@@ -78,7 +78,7 @@ class TaskStore:
         return moved
 
     def create(self, *, owner_role, backend, text, batch_id=None, parent_letter_id=None,
-               report_to=None, repo=None, project=None, title=None, model="", effort="high"):
+               report_to=None, repo=None, project=None, title=None, model="", effort=""):
         if (cb := str(backend or "").strip().lower()) not in TASK_BACKENDS:
             raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
         if not (body := str(text or "").strip()):
@@ -126,7 +126,7 @@ class TaskStore:
             "id": tid, "owner_role": str(owner_role), "batch_id": str(batch_id or tid),
             "parent_letter_id": str(parent_letter_id) if parent_letter_id else None, "report_to": report_to,
             "backend": cb, "original_backend": cb, "fallback": _default_fallback(cb, cfg),
-            "model": str(model or "").strip(), "effort": str(effort or "high").strip().lower(),
+            "model": str(model or "").strip(), "effort": str(effort or "").strip().lower(),
             "title": str(title or "").strip()[:80], "project": cproj,
             "repo": wt["repo_root"] if wt else None, "worktree": wt["worktree"] if wt else None,
             "branch": wt["branch"] if wt else None, "base_sha": wt["base_sha"] if wt else None,

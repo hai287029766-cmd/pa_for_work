@@ -117,7 +117,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name, description="pa_for_work（dudu-core）命令行接口", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     _ap = lambda sp, name: sp.add_parser(name, allow_abbrev=False)
-    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--model", {"default": ""}), ("--effort", {"default": "high"}), ("task", {})))
+    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("task", {})))
     _add_args(_ap(sub, "ask-owner"), (("--title", {"default": ""}), ("message", {})))
     _add_args(_ap(sub, "social-memo"), (("--nickname", {"default": None}), ("--persona", {"default": None}), ("--note", {"default": None}), ("--open-id", {"default": None, "dest": "open_id"})))
     _ap(sub, "cancel").add_argument("id")
@@ -133,7 +133,7 @@ def build_parser():
 
     rs = _ap(sub, "roles").add_subparsers(dest="subcmd", required=True)
     _ap(rs, "list")
-    _add_args(_ap(rs, "add"), (("name", {}), ("--backend", {"required": True}), ("--duty", {"required": True}), ("--model", {"default": ""}), ("--effort", {"default": "high"}), ("--fallback", {"default": None}), ("--project", {"action": "append", "default": [], "dest": "projects"}), ("--skills", {"action": "append", "default": []}), ("--alias", {"action": "append", "default": [], "dest": "aliases"}), ("--files", {"default": None}), ("--read-only", {"action": "store_true", "dest": "read_only"})))
+    _add_args(_ap(rs, "add"), (("name", {}), ("--backend", {"required": True}), ("--duty", {"required": True}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--fallback", {"default": None}), ("--project", {"action": "append", "default": [], "dest": "projects"}), ("--skills", {"action": "append", "default": []}), ("--alias", {"action": "append", "default": [], "dest": "aliases"}), ("--files", {"default": None}), ("--read-only", {"action": "store_true", "dest": "read_only"})))
     _add_args(_ap(rs, "set"), (("name", {}), ("assignments", {"nargs": "+"})))
     _ap(rs, "remove").add_argument("name")
 

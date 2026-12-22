@@ -83,8 +83,8 @@ def _validate_duty(value):
 
 
 def _validate_effort(value):
-    if value is None or value == "":
-        return "high"
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ""
     if not isinstance(value, str) or (e := value.strip().lower()) not in VALID_EFFORTS:
         raise RoleError("强度须为 " + "、".join(VALID_EFFORTS))
     return e
@@ -223,6 +223,7 @@ class RoleStore:
                 lead = self._normalize_row({
                     "name": normalize_role_name(str(lcfg.get("name") or "主理")), "lead": True,
                     "backend": b if b in VALID_BACKENDS else "claude",
+                    "effort": lcfg.get("effort") or "",
                     "duty": str(lcfg.get("duty") or "负责所有项目的分派、跟进与向用户汇报。").strip(),
                     "fallback": lcfg.get("fallback") if isinstance(lcfg.get("fallback"), list) else ["gemini", "codex"],
                     "created_at": time.time(),
@@ -257,7 +258,7 @@ class RoleStore:
         folder = ensure_role_files(role, self._cfg())
         return folder / "ROLE.md", folder / "MEMORY.md", folder / "HANDOFF.md"
 
-    def add_role(self, name, *, backend, duty, model="", effort="high", fallback=None, projects=None, skills=None, files=None, aliases=None, lead=False, read_only=False):
+    def add_role(self, name, *, backend, duty, model="", effort="", fallback=None, projects=None, skills=None, files=None, aliases=None, lead=False, read_only=False):
         self.ensure_lead()
         cfg, cname, is_ro = self._cfg(), normalize_role_name(name), bool(read_only)
         pool = ("codex", "deepseek") if is_ro else ("gemini", "codex", "claude")

@@ -402,7 +402,7 @@ class TestRunnerBackendsUsage(IsolatedDuduTestCase):
 
         roles = RoleStore(self.state_dir, config_override=self.config_path)
         roles.ensure_lead()
-        roles.add_role("测试部", backend="codex", duty="测试。", effort="high")
+        roles.add_role("测试部", backend="codex", duty="测试。")
         mailbox = Mailbox(self.state_dir)
         runner = Runner(roles, mailbox, state_base=self.state_dir, config_override=self.config_path)
         mailbox.enqueue("测试部", "run 1", sender="user")
@@ -419,6 +419,158 @@ class TestRunnerBackendsUsage(IsolatedDuduTestCase):
         self.assertIn("gpt-6.3-astra", rows[0])
         self.assertIn('model_reasoning_effort="medium"', rows[0])
         self.assertIn('model_reasoning_effort="high"', rows[1])
+
+    def test_codex_effort_precedence_roles_tasks_and_status_consistency(self):
+        """config codex.effort=medium 时，角色与任务显式 low/medium/high/xhigh 一律优先，未指定才回落全局；状态面板与实跑 argv/meta 一致。"""
+        import io
+        from pathlib import Path
+        from dudu_core import cli
+        from dudu_core.board import BoardBuilder, format_status_text
+        from dudu_core.config import load_config, set_config_value
+        from dudu_core.loop import Kernel
+        from dudu_core.paths import roles_path, runs_root
+        from dudu_core.projects import ProjectStore
+        from dudu_core.skills import SkillStore
+        from dudu_core.tasks import TaskStore
+        from dudu_core.tools_reg import ToolStore
+
+        set_config_value("codex.model", "gpt-6.3-astra", path=self.config_path)
+        set_config_value("codex.effort", "medium", path=self.config_path)
+
+        argv_log = self.root / "codex_precedence.jsonl"
+        write_executable(
+            self.fake_bin / "fake_codex",
+            f"""
+            import json, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            Path({json.dumps(str(argv_log))}).open("a", encoding="utf-8").write(json.dumps(args, ensure_ascii=False) + "\\n")
+            print(json.dumps({{"type": "thread.started", "thread_id": "th-prec-1"}}))
+            print(json.dumps({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "ok"}}}}))
+            print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
+            """,
+        )
+
+        roles = RoleStore(self.state_dir, config_override=self.config_path)
+        roles.ensure_lead()
+        role_cases = [
+            ("研发高", "high", "high"),
+            ("研发中", "medium", "medium"),
+            ("研发极高", "xhigh", "xhigh"),
+            ("研发低", "low", "low"),
+            ("研发默认", None, "medium"),
+        ]
+        for rname, explicit_eff, _exp in role_cases:
+            if explicit_eff is None:
+                roles.add_role(rname, backend="codex", duty=f"{rname}职责。")
+            else:
+                roles.add_role(rname, backend="codex", duty=f"{rname}职责。", effort=explicit_eff)
+
+        # Also inject a raw roles.json row with no "effort" key at all
+        raw_rows = json.loads(roles_path(self.state_dir).read_text(encoding="utf-8"))
+        raw_rows.append({
+            "name": "研发缺省键", "lead": False, "backend": "codex", "model": "",
+            "duty": "缺少 effort 字段。", "projects": [], "skills": [], "fallback": ["gemini"],
+        })
+        roles_path(self.state_dir).write_text(json.dumps(raw_rows, ensure_ascii=False), encoding="utf-8")
+        role_cases.append(("研发缺省键", None, "medium"))
+
+        mailbox = Mailbox(self.state_dir)
+        tasks = TaskStore(self.state_dir, config_override=self.config_path)
+        projects = ProjectStore(self.state_dir, config_override=self.config_path)
+        skills = SkillStore(self.state_dir)
+        tools = ToolStore(self.state_dir)
+        board = BoardBuilder(
+            state_base=self.state_dir, roles=roles, mailbox=mailbox, tasks=tasks,
+            projects=projects, skills=skills, tools=tools, config_override=self.config_path,
+        )
+        runner = Runner(roles, mailbox, tasks=tasks, state_base=self.state_dir, config_override=self.config_path)
+
+        cfg = load_config(self.config_path)
+        status_txt = format_status_text(roles, mailbox, tasks, cfg=cfg)
+        snap = board.snapshot()
+        ag_map = {a["profile"]["name"]: a["profile"] for a in snap["agents"]}
+        for rname, _explicit, exp in role_cases:
+            self.assertIn(f"{rname}｜底座：codex（gpt-6.3-astra｜强度：{exp}）", status_txt)
+            self.assertEqual(ag_map[rname]["effort"], exp)
+            self.assertEqual(ag_map[rname]["backend_spec"], f"codex（gpt-6.3-astra｜强度：{exp}）")
+
+            mailbox.enqueue(rname, f"run {rname}", sender="user")
+            out = runner.run_letter(rname, mailbox.claim_next(rname, f"r-{rname}"))
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["effort"], exp)
+            last_argv = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertIn(f'model_reasoning_effort="{exp}"', last_argv)
+            lt_done = mailbox.recent_finished(rname, limit=1)[0]
+            meta = json.loads((runs_root(self.state_dir) / lt_done["runs"][-1] / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["effort"], exp)
+
+        # Flip global codex.effort=high: explicit medium stays medium, unspecified moves to high
+        set_config_value("codex.effort", "high", path=self.config_path)
+        cfg2 = load_config(self.config_path)
+        status_txt2 = format_status_text(roles, mailbox, tasks, cfg=cfg2)
+        self.assertIn("研发中｜底座：codex（gpt-6.3-astra｜强度：medium）", status_txt2)
+        self.assertIn("研发默认｜底座：codex（gpt-6.3-astra｜强度：high）", status_txt2)
+        self.assertIn("研发缺省键｜底座：codex（gpt-6.3-astra｜强度：high）", status_txt2)
+        mailbox.enqueue("研发中", "stay medium", sender="user")
+        out_m = runner.run_letter("研发中", mailbox.claim_next("研发中", "r-stay-m"))
+        self.assertEqual(out_m["effort"], "medium")
+        self.assertIn('model_reasoning_effort="medium"', json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1]))
+        mailbox.enqueue("研发默认", "follow high", sender="user")
+        out_d = runner.run_letter("研发默认", mailbox.claim_next("研发默认", "r-follow-h"))
+        self.assertEqual(out_d["effort"], "high")
+        self.assertIn('model_reasoning_effort="high"', json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1]))
+
+        # Switch back to codex.effort=medium and verify tasks (TaskStore.create + CLI IPC)
+        set_config_value("codex.effort", "medium", path=self.config_path)
+        task_cases = [
+            ("高强任务", "high", "high"),
+            ("中强任务", "medium", "medium"),
+            ("极高任务", "xhigh", "xhigh"),
+            ("低强任务", "low", "low"),
+            ("默认任务", None, "medium"),
+        ]
+        created = []
+        for title, explicit_eff, exp in task_cases:
+            kw = {"owner_role": "研发高", "backend": "codex", "text": title, "title": title}
+            if explicit_eff is not None:
+                kw["effort"] = explicit_eff
+            created.append((tasks.create(**kw), exp))
+
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=True, enable_board=False) as kernel:
+            for argv, _lbl in (
+                (["run", "--to", "codex", "--title", "CLI默认任务", "CLI默认任务"], "medium"),
+                (["run", "--to", "codex", "--effort", "high", "--title", "CLI高强任务", "CLI高强任务"], "high"),
+            ):
+                buf = io.StringIO()
+                err = io.StringIO()
+                rc = cli.main(argv, state_base=self.state_dir, stdout=buf, stderr=err)
+                self.assertEqual(rc, 0, err.getvalue())
+            cli_tasks = {t["title"]: t for t in tasks.list_tasks(statuses=("queued", "running"))}
+            created.append((cli_tasks["CLI默认任务"], "medium"))
+            created.append((cli_tasks["CLI高强任务"], "high"))
+
+            cfg_t = load_config(self.config_path)
+            t_status = format_status_text(roles, mailbox, tasks, cfg=cfg_t)
+            t_snap = board.snapshot()
+            snap_tasks = {
+                t["id"]: t
+                for ag in t_snap["agents"]
+                for t in ag["now"]["active_tasks"]
+            }
+            for rec, exp in created:
+                self.assertIn(f"任务 {rec['id']}：{rec['owner_role']} → codex（gpt-6.3-astra｜强度：{exp}）", t_status)
+                self.assertEqual(snap_tasks[rec["id"]]["effort"], exp)
+                self.assertEqual(snap_tasks[rec["id"]]["backend_spec"], f"codex（gpt-6.3-astra｜强度：{exp}）")
+
+        for rec, exp in created:
+            out_t = runner.run_task(rec)
+            self.assertTrue(out_t["ok"])
+            last_argv = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertIn(f'model_reasoning_effort="{exp}"', last_argv)
+            t_latest = tasks.get(rec["id"])
+            meta = json.loads((runs_root(self.state_dir) / t_latest["runs"][-1] / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["effort"], exp)
 
 
 if __name__ == "__main__":

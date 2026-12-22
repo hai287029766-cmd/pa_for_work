@@ -25,6 +25,16 @@ _RUN_SEQ = itertools.count(1)
 RUN_RETENTION_SECONDS = 14 * 86400.0
 
 
+def _resolve_actual_effort(backend, effort, cfg):
+    b = str(backend or "").strip().lower()
+    if b == "codex":
+        return codex.resolve_effort(effort=effort, cfg=cfg)
+    if b == "deepseek":
+        cand = str(effort or "").strip().lower()
+        return cand if cand in ("low", "high", "max") else "high"
+    return str(effort or "").strip().lower() or "high"
+
+
 class TokenRegistry:
     """S1：本轮 CLI 身份令牌表，绑定签发轮次进程组 pgid 及会话元数据。"""
 
@@ -412,7 +422,8 @@ class Runner:
         rdir = runs_root(self.base) / run_id
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_l, err_l, mpath = rdir / "stdout.log", rdir / "stderr.log", rdir / "meta.json"
-        fmeta = {**meta_obj, "run_id": run_id, "backend": backend, "model": model or "", "effort": effort or "high",
+        eff_actual = _resolve_actual_effort(backend, effort, cfg)
+        fmeta = {**meta_obj, "run_id": run_id, "backend": backend, "model": model or "", "effort": eff_actual,
                  "session": session, "started_at": float(self.wall_clock()), "stdout_log": str(out_l), "stderr_log": str(err_l)}
         atomic_json(mpath, fmeta)
         tread, tstate = ((), ()) if read_only else (self.tools.sandbox_allowed_paths() if self.tools is not None else ((), ()))
@@ -420,7 +431,7 @@ class Runner:
         if mod is None:
             res = fail_result(f"未知底座：{backend}", session=session, code=127)
         else:
-            kw = dict(backend=backend, model=model or None, effort=effort or "high", session=session, cwd=cwd, cfg=cfg,
+            kw = dict(backend=backend, model=model or None, effort=eff_actual, session=session, cwd=cwd, cfg=cfg,
                       idle=stall_seconds(cfg), extra_env=extra_env, add_dirs=add_dirs, writable_roots=writable_roots,
                       repo=repo, task_session=task_session, lead=lead, tool_read_dirs=tread, tool_state_dirs=tstate,
                       state_base=self.base, config_override=self.config_override, clock=self.clock,
@@ -446,7 +457,7 @@ class Runner:
         try:
             res = self._invoke_backend(
                 role["backend"], build_handoff_prompt(role, self.roles.role_files(role)), cfg=cfg, run_id=rid,
-                session=role.get("session"), token=tok, cwd=rfolder, model=role.get("model") or "", effort=role.get("effort") or "high",
+                session=role.get("session"), token=tok, cwd=rfolder, model=role.get("model") or "", effort=role.get("effort") or "",
                 extra_env={"DUDU_ROLE": role["name"], "DUDU_TOKEN": tok, "DUDU_STATE": str(self.base)},
                 meta_obj={"kind": "letter", "letter_id": letter["id"], "role": role["name"], "lead": bool(role.get("lead")), "generation": role.get("generation", 0)},
                 process_meta={"role": role["name"], "lead": bool(role.get("lead")), "run_id": rid, "letter_id": letter["id"]},
@@ -594,7 +605,7 @@ class Runner:
             try:
                 res = self._invoke_backend(
                     cb, prompt, cfg=cfg, run_id=rid, session=cs, token=tok, cwd=rfolder,
-                    model=r.get("model") or "", effort=r.get("effort") or "high",
+                    model=r.get("model") or "", effort=r.get("effort") or "",
                     extra_env={"DUDU_ROLE": r["name"], "DUDU_TOKEN": tok, "DUDU_STATE": str(self.base)},
                     meta_obj={"kind": "letter", "letter_id": lt["id"], "role": r["name"], "lead": bool(r.get("lead")),
                               "generation": r.get("generation", 0), **({"is_social": True} if is_social else {}),
@@ -625,7 +636,7 @@ class Runner:
             clean = clean_protocol_residue(res.get("text") or "") or (res.get("text") or "").strip()
             done = self.mailbox.complete(r["name"], lt["id"], clean, card_updated=cu) or dict(lt, status="done", result=clean, card_updated=cu)
             return {"ok": True, "kind": "letter", "role": r["name"], "lead": bool(r.get("lead")), "letter": done, "text": clean,
-                    "card_updated": cu, "backend": cb, "model": res.get("model") or "", "effort": r.get("effort") or "high"}
+                    "card_updated": cu, "backend": cb, "model": res.get("model") or "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg)}
 
         def _on_switch(old_b, nxt_b, reason, rid):
             r, lt, og = state["role"], state["letter"], state["gen"]
@@ -655,7 +666,7 @@ class Runner:
                 self._notify_backend_event(cb, reason, f"角色「{r['name']}」{msg}")
             return {"ok": False, "kind": "letter", "role": r["name"], "lead": bool(r.get("lead")),
                     "letter": self.mailbox.fail(r["name"], lt["id"], msg) or dict(lt, status="failed", result=msg),
-                    "error": msg, "backend": cb, "model": "", "effort": r.get("effort") or "high"}
+                    "error": msg, "backend": cb, "model": "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg)}
 
         try:
             return self._run_with_fallback(
@@ -710,7 +721,7 @@ class Runner:
             try:
                 res = self._invoke_backend(
                     cb, prompt, cfg=cfg, run_id=rid, session=cs, token=tok, cwd=t["work_dir"],
-                    model=t.get("model") or "", effort=t.get("effort") or "high",
+                    model=t.get("model") or "", effort=t.get("effort") or "",
                     extra_env={"DUDU_TASK_ID": t["id"], "DUDU_TASK_LEAF": "1", "DUDU_TOKEN": tok, "DUDU_STATE": str(self.base)},
                     meta_obj={"kind": "task", "task_id": t["id"], "owner_role": t["owner_role"]},
                     process_meta={"task_id": t["id"], "owner_role": t["owner_role"], "lead": False, "run_id": rid},

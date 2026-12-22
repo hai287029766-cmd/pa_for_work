@@ -2,6 +2,8 @@
 import copy
 import datetime as dt
 import itertools
+import math
+import re
 import time
 import uuid
 
@@ -9,6 +11,7 @@ from .paths import atomic_json, file_lock, fmt_bj, mailbox_root, read_json, stat
 from .roles import normalize_role_name
 
 _SEQ = itertools.count(1)
+_CTRL_CLEAN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 ACTIVE_STATUSES, TERMINAL_STATUSES = frozenset({"queued", "running"}), frozenset({"done", "failed", "cancelled"})
 EVENTS_RETENTION_SECONDS = 7 * 86400.0
 
@@ -96,8 +99,18 @@ class Mailbox:
     def enqueue(self, to_role, text, *, sender="user", project=None, title=None, attachments=None,
                 kind="task", report_to=None, event_key=None, source_message_id=None,
                 reply_chat_id=None, reply_to=None, reply_in_thread=False, is_team=False,
-                is_social=False, hide_signature=False, social_policy=None):
+                is_social=False, hide_signature=False, social_policy=None,
+                channel_tag=None, origin_query=None, origin_created=None):
         trole, now, seq, short = normalize_role_name(to_role), float(self.clock()), next(_SEQ), uuid.uuid4().hex[:8]
+        ch_tag = _CTRL_CLEAN_RE.sub(" ", str(channel_tag or "")).replace("】", "").replace("【", "").replace("｜", "").replace("|", "").strip()[:24]
+        orig_q = " ".join(_CTRL_CLEAN_RE.sub(" ", str(origin_query or "")).split())[:300]
+        orig_ts = (
+            float(origin_created)
+            if (isinstance(origin_created, (int, float)) and not isinstance(origin_created, bool) and math.isfinite(origin_created) and origin_created > 0)
+            else None
+        )
+        if not ch_tag:
+            orig_q, orig_ts = "", None
         letter = {
             "id": f"m-{dt.datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}",
             "to": trole, "from": str(sender or "user"),
@@ -111,6 +124,9 @@ class Mailbox:
             **({"is_social": True} if is_social else {}),
             **({"hide_signature": True} if hide_signature else {}),
             **({"social_policy": dict(social_policy)} if isinstance(social_policy, dict) else {}),
+            **({"channel_tag": ch_tag} if ch_tag else {}),
+            **({"origin_query": orig_q} if orig_q else {}),
+            **({"origin_created": orig_ts} if orig_ts is not None else {}),
             **({"source_message_id": str(source_message_id)} if source_message_id else {}),
             **({"event_key": str(event_key)} if event_key else {}),
         }

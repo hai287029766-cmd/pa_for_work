@@ -45,6 +45,7 @@ from .social_fast import fast_social_triage
 from .social_memory import SocialMemoryStore
 from .tasks import TASK_BACKENDS, TaskStore, format_batch_summary
 from .tools_reg import ToolStore
+from .voice_format import _safe_created_ts, _safe_pos_ts, humanize_for_voice, sanitize_line, should_include_spoken_preview
 from .worktree import remove_worktree
 
 _REVOKE_RULE_RE = re.compile(r"^(?:/?撤销(?:长期)?授权\s*|/?撤销第\s*)(\d+)(?:\s*条(?:长期)?(?:授权)?)?[。！!.\s]*$")
@@ -113,12 +114,22 @@ def _format_quoted_block(quoted):
 
 
 def _reply_anchor(letter):
-    if not isinstance(letter, dict) or not letter.get("reply_to"):
+    if not isinstance(letter, dict):
         return {}
-    return {
-        "reply_chat_id": letter.get("reply_chat_id") or "", "reply_to": letter.get("reply_to") or "",
-        "reply_in_thread": bool(letter.get("reply_in_thread", True)), "is_team": bool(letter.get("is_team", False)),
-    }
+    out = {}
+    if letter.get("reply_to"):
+        out.update({
+            "reply_chat_id": letter.get("reply_chat_id") or "", "reply_to": letter.get("reply_to") or "",
+            "reply_in_thread": bool(letter.get("reply_in_thread", True)), "is_team": bool(letter.get("is_team", False)),
+        })
+    if letter.get("channel_tag"):
+        out["channel_tag"] = str(letter["channel_tag"]).strip()[:24]
+    if letter.get("origin_query"):
+        out["origin_query"] = str(letter["origin_query"]).strip()[:300]
+    orig_ts = _safe_pos_ts(letter.get("origin_created")) or (_safe_pos_ts(letter.get("created")) if letter.get("channel_tag") else None)
+    if orig_ts is not None:
+        out["origin_created"] = orig_ts
+    return out
 
 
 def _is_no_reply(text):
@@ -1113,12 +1124,12 @@ class Kernel:
             eff_title = title or (parent_lt.get("title") if isinstance(parent_lt, dict) else None)
             t = self.tasks.create(owner_role=owner_obj["name"], backend=to_name.lower(), text=text, batch_id=auth.get("letter_id"),
                                   parent_letter_id=auth.get("letter_id"), report_to=rt, repo=repo, project=proj, title=eff_title,
-                                  model=body.get("model") or "", effort=body.get("effort") or "high")
+                                  model=body.get("model") or "", effort=body.get("effort") or "")
             self.wake()
             bp = f"｜分支：{t['branch']}" if t.get("branch") else ""
             cfg = load_config(self.config_override)
             if auth["role"] != "user" and is_paired(cfg) and bool(get_setting("feishu.notify_dispatch", False, config=cfg)):
-                spec = format_backend_spec(t["backend"], t.get("model") or "", t.get("effort") or "high", cfg=cfg)
+                spec = format_backend_spec(t["backend"], t.get("model") or "", t.get("effort") or "", cfg=cfg)
                 pname = self._project_label(proj)
                 proj_part = f"｜项目：{pname}" if pname else ""
                 brief = t.get("title") or letter_title(t, 40)
@@ -1132,7 +1143,12 @@ class Kernel:
         rt = None if auth["lead"] else (auth.get("origin_from") or self.roles.get_lead()["name"])
         parent_lt = self.mailbox.get_letter(auth["role"], auth["letter_id"]) if (auth.get("letter_id") and auth.get("role") != "user") else None
         eff_title = title or (parent_lt.get("title") if isinstance(parent_lt, dict) else None)
-        anchor = _reply_anchor(parent_lt)
+        anchor = dict(_reply_anchor(parent_lt))
+        if auth.get("is_owner") or auth.get("role") == "user":
+            if body.get("channel_tag") and not anchor.get("channel_tag"):
+                anchor["channel_tag"] = str(body["channel_tag"]).strip()[:24]
+            if body.get("origin_query") and not anchor.get("origin_query"):
+                anchor["origin_query"] = str(body["origin_query"]).strip()[:300]
         lt = self.mailbox.enqueue(target["name"], text, sender=auth["role"], project=proj, title=eff_title, report_to=rt, **anchor)
         if auth.get("letter_id"):
             with self._active_lock:
@@ -1140,7 +1156,7 @@ class Kernel:
         self.wake()
         cfg = load_config(self.config_override)
         if auth["role"] != "user" and is_paired(cfg) and bool(get_setting("feishu.notify_dispatch", False, config=cfg)):
-            spec = format_backend_spec(target["backend"], target.get("model") or "", target.get("effort") or "high", cfg=cfg)
+            spec = format_backend_spec(target["backend"], target.get("model") or "", target.get("effort") or "", cfg=cfg)
             pname = self._project_label(proj)
             proj_part = f"｜项目：{pname}" if pname else ""
             brief = eff_title or letter_title(lt, 40)
@@ -1596,7 +1612,7 @@ class Kernel:
             rp = b.get("projects")
             projs = [self.projects.resolve_project_id(p) or p for p in (rp if isinstance(rp, list) else ([rp] if rp else []))]
             r = self.roles.add_role(b.get("name"), backend=b.get("backend"), duty=b.get("duty"), model=b.get("model") or "",
-                                    effort=b.get("effort") or "high", fallback=b.get("fallback"), projects=projs,
+                                    effort=b.get("effort") or "", fallback=b.get("fallback"), projects=projs,
                                     skills=b.get("skills"), files=b.get("files"), aliases=b.get("aliases"), read_only=bool(b.get("read_only", False)))
             self._sync_role_projects(r["name"], [], r.get("projects") or [])
             self._maybe_refresh_roster_async()
@@ -1866,7 +1882,7 @@ class Kernel:
             for t in self.tasks.list_tasks(statuses=("queued", "running"), owner_role=owner_role)
         )
 
-    def _sign_reply(self, rn, lt, outcome, text, *, action_tag="", meta_topic=""):
+    def _sign_reply(self, rn, lt, outcome, text, *, action_tag="", meta_topic="", include_spoken_preview=True, has_pending_children=False):
         cfg = load_config(self.config_override)
         ro = self.roles.get_role(rn) or {}
         if not action_tag:
@@ -1875,10 +1891,11 @@ class Kernel:
                 meta_topic = parsed_topic
         else:
             body_clean = str(text or "").strip()
+        raw_eff = outcome.get("effort") if outcome.get("effort") not in (None, "") else (ro.get("effort") or "")
         tail = format_model_tail(
             outcome.get("backend") or ro.get("backend") or "",
             outcome.get("model") or ro.get("model") or "",
-            outcome.get("effort") or ro.get("effort") or "high",
+            raw_eff,
             cfg=cfg,
         )
         src = str(lt.get("from") or "").strip() if isinstance(lt, dict) else ""
@@ -1892,9 +1909,28 @@ class Kernel:
             or str(meta_topic or "").strip()
             or _derive_short_topic((lt.get("title") if isinstance(lt, dict) else None) or (lt.get("text") if isinstance(lt, dict) else None) or body_clean)
         )
-        header = f"【{action_tag}｜{topic_label}｜{role_label}】"
+        ch_tag, orig_q = "", ""
+        if isinstance(lt, dict) and not lt.get("is_social"):
+            ch_tag = sanitize_line(lt.get("channel_tag") or "", 24).replace("】", "").replace("【", "").replace("｜", "").replace("|", "").strip()
+            orig_q = sanitize_line(lt.get("origin_query") or "", 200)
+        head_action = f"{ch_tag}·{action_tag}" if ch_tag else action_tag
+        header = f"【{head_action}｜{topic_label}｜{role_label}】"
         body_part = body_clean or "已处理完毕。"
-        return f"{header}\n{body_part}\n\n— {tail}" if tail else f"{header}\n{body_part}"
+        quote_lines = []
+        if ch_tag and orig_q:
+            quote_lines.append(f"> 语音原话：{orig_q}")
+        if ch_tag and include_spoken_preview and outcome.get("ok", True):
+            ref_ts = (_safe_pos_ts(lt.get("origin_created")) or _safe_pos_ts(lt.get("created")) or 0.0) if isinstance(lt, dict) else 0.0
+            pending_aprs = [
+                apr for apr in self.tools.list_approvals(statuses=("pending",))
+                if (ts := _safe_created_ts(apr)) is not None and ts >= ref_ts - 1.0
+            ]
+            if not (has_pending_children and action_tag not in ("需决策", "待审批") and not pending_aprs):
+                spoken = humanize_for_voice(body_part, pending_approvals=pending_aprs, action_tag=action_tag)["spoken"]
+                if should_include_spoken_preview(body_part, spoken, has_pending_approvals=bool(pending_aprs)):
+                    quote_lines.append(f"> 耳机播报：{spoken}")
+        content = ("\n".join(quote_lines) + "\n\n" + body_part) if quote_lines else body_part
+        return f"{header}\n{content}\n\n— {tail}" if tail else f"{header}\n{content}"
 
     def _deliver_outcome(self, outcome):
         if outcome.get("kind") == "task":
@@ -1960,9 +1996,10 @@ class Kernel:
                 self._note_bot_reply_sent(cid, sid)
             return
         pending_children = self._letter_has_pending_tasks(lt["id"], rn)
+        has_children = pending_children or (bool(explicit_targets) and bool(outcome.get("lead")))
         action_tag, meta_topic, body_clean = _parse_meta_and_classify(
             cleaned,
-            has_pending_children=pending_children or (bool(explicit_targets) and bool(outcome.get("lead"))),
+            has_pending_children=has_children,
             is_result_letter=(lt.get("kind") == "result"),
         )
         if _is_no_reply(body_clean):
@@ -1971,8 +2008,9 @@ class Kernel:
                 return
             body_clean = "已收到并处理完毕。"
             action_tag = "纯告知" if pending_children else "已交付"
+        any_children = pending_children or bool(explicit_targets)
         if outcome.get("lead"):
-            self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic))
+            self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
         if lt.get("kind") == "routine" and not lt.get("report_to"):
             return
@@ -1983,7 +2021,7 @@ class Kernel:
             if lt.get("kind") == "task_summary" and pending_children and outcome.get("ok") and action_tag != "需决策":
                 logging.info("直呼部门内部自审中间轮次静默续跑（角色=%s，信件=%s）", rn, lt["id"])
                 return
-            self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic))
+            self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
         tgt = self.roles.get_role(reply_target) or self.roles.get_lead()
         if tgt["name"] in explicit_targets:

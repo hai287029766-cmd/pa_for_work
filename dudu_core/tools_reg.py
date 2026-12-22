@@ -1,6 +1,7 @@
 """工具登记表 tools.json、dudu tool 路由与代跑、对外工具审批及运行记录（G2 / 默认拒绝）。"""
 import copy
 import itertools
+import math
 import os
 import re
 import subprocess
@@ -17,6 +18,7 @@ from .paths import (
 TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _CALL_SEQ, _APR_SEQ = itertools.count(1), itertools.count(1)
 MAX_IPC_OUTPUT, DEFAULT_TOOL_TIMEOUT = 120000, 180
+PENDING_APPROVAL_TTL_SECONDS = 86400.0
 
 
 class ToolError(ValueError):
@@ -124,6 +126,23 @@ def _validate_extra_args(args):
     if any("\0" in s or has_forbidden_char(s, allow_ws=True) for s in cleaned):
         raise ToolError("工具调用参数含非法控制字符")
     return cleaned
+
+
+def _safe_ts(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    return ts if math.isfinite(ts) else None
+
+
+def _is_stale_pending(rec, now, ttl_seconds):
+    if not isinstance(rec, dict) or rec.get("status") != "pending":
+        return False
+    ts = _safe_ts(rec.get("created_at"))
+    return ts is None or (now - ts) >= ttl_seconds
 
 
 class ToolStore:
@@ -318,28 +337,72 @@ class ToolStore:
             atomic_json(self.pending_path, data)
         return copy.deepcopy(rec)
 
+    def _expire_stale_unlocked(self, data, now, ttl_seconds):
+        expired = 0
+        for rec in data.values():
+            if _is_stale_pending(rec, now, ttl_seconds):
+                rec.update(status="expired", decided_at=now)
+                expired += 1
+        return expired
+
+    def expire_stale_approvals(self, *, ttl_seconds=PENDING_APPROVAL_TTL_SECONDS):
+        now = float(self.clock())
+        with file_lock(self.pending_lock, exclusive=False):
+            peek = self._load_pending_unlocked()
+            has_stale = any(_is_stale_pending(v, now, ttl_seconds) for v in peek.values())
+        if not has_stale:
+            return 0
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            now_locked = float(self.clock())
+            expired = self._expire_stale_unlocked(data, now_locked, ttl_seconds)
+            if expired:
+                atomic_json(self.pending_path, data)
+        return expired
+
     def get_approval(self, apr_id):
         if not isinstance(apr_id, str) or not apr_id.strip():
             return None
+        self.expire_stale_approvals()
         with file_lock(self.pending_lock, exclusive=False):
             item = self._load_pending_unlocked().get(apr_id.strip())
-        return copy.deepcopy(item) if isinstance(item, dict) else None
+            now = float(self.clock())
+        if not isinstance(item, dict):
+            return None
+        if _is_stale_pending(item, now, PENDING_APPROVAL_TTL_SECONDS):
+            item = dict(item, status="expired", decided_at=now)
+        return copy.deepcopy(item)
 
     def list_approvals(self, *, statuses=None):
+        self.expire_stale_approvals()
         allowed = set(statuses) if statuses is not None else None
         with file_lock(self.pending_lock, exclusive=False):
-            items = [copy.deepcopy(v) for v in self._load_pending_unlocked().values() if isinstance(v, dict) and (allowed is None or v.get("status") in allowed)]
-        return sorted(items, key=lambda it: float(it.get("created_at") or 0.0), reverse=True)
+            now = float(self.clock())
+            items = []
+            for v in self._load_pending_unlocked().values():
+                if not isinstance(v, dict):
+                    continue
+                if _is_stale_pending(v, now, PENDING_APPROVAL_TTL_SECONDS):
+                    v = dict(v, status="expired", decided_at=now)
+                if allowed is None or v.get("status") in allowed:
+                    items.append(copy.deepcopy(v))
+        return sorted(items, key=lambda it: (_safe_ts(it.get("created_at")) or 0.0), reverse=True)
 
     def decide_approval(self, apr_id, *, approve):
         target = str(apr_id or "").strip()
         with file_lock(self.pending_lock, exclusive=True):
             data = self._load_pending_unlocked()
+            now = float(self.clock())
+            expired = self._expire_stale_unlocked(data, now, PENDING_APPROVAL_TTL_SECONDS)
             if not isinstance(rec := data.get(target), dict):
+                if expired:
+                    atomic_json(self.pending_path, data)
                 return None, False
             if rec.get("status") != "pending":
+                if expired:
+                    atomic_json(self.pending_path, data)
                 return copy.deepcopy(rec), False
-            rec.update(status="approved" if approve else "rejected", decided_at=float(self.clock()))
+            rec.update(status="approved" if approve else "rejected", decided_at=now)
             atomic_json(self.pending_path, data)
             return copy.deepcopy(rec), True
 
