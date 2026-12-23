@@ -15,7 +15,7 @@ MAX_CONFIG_BACKUPS = 20
 VALID_BACKENDS = frozenset({"claude", "gemini", "codex", "deepseek"})
 PROTECTED_EXACT_KEYS = frozenset({
     "owner", "owner.open_id", "feishu.dm_chat_id", "feishu.team_chat_id", "feishu.social_groups", "feishu.bot_open_id",
-    "bot_attachment",
+    "bot_attachment", "authz",
     "dsh.api_key_env", "dsh.api_key_file", "dsh.base_url",
     "amap.api_key_file", "amap.api_key_env", "location", "mcp_servers", "feishu_docs", "memecub",
     "dm_escrow", "dm_escrow.enabled", "dm_escrow.role", "dm_escrow.read_profile", "dm_escrow.send_profile",
@@ -68,6 +68,17 @@ DEFAULT_CONFIG = {
     "memecub": {"api_key_env": "MEMECUB_API_KEY", "api_key_file": "", "base_url": "https://memecub.com"},
     "meego": {"notify_mode": "reminder"},
     "gitlab": {"notify_mode": "full"},
+    "authz": {
+        "excluded_worker_roles": ["交际花", "私聊托管"],
+        "kernel_repos": [],
+        "managed_tools": [],
+        "resource_groups": {
+            "repo_groups": {},
+            "meego_spaces": {},
+            "feishu_spaces": {},
+        },
+        "policies": [],
+    },
     "web_read": {"allow_private_network": False},
     "voice": {
         "mirror_fast_status": False,
@@ -434,6 +445,12 @@ _VALIDATION_RULES = (
     ("gitlab.reminder_only", lambda v: v is None or isinstance(v, bool), "gitlab.reminder_only 必须为布尔值（true/false）"),
     ("board.enabled", _BOOL, "board.enabled 必须为布尔值（true/false）"),
     ("board.port", lambda v: type(v) is int and 0 <= v <= 65535, "board.port 必须为 0–65535 之间的整数"),
+    ("authz", lambda v: isinstance(v, dict), "authz 必须为 JSON 对象"),
+    ("authz.excluded_worker_roles", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "authz.excluded_worker_roles 必须为字符串数组"),
+    ("authz.kernel_repos", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "authz.kernel_repos 必须为字符串数组"),
+    ("authz.managed_tools", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "authz.managed_tools 必须为字符串数组"),
+    ("authz.resource_groups", lambda v: isinstance(v, dict), "authz.resource_groups 必须为 JSON 对象"),
+    ("authz.policies", lambda v: isinstance(v, list), "authz.policies 必须为数组"),
     ("subscription_backends", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "subscription_backends 必须为字符串数组"),
     ("pricing", lambda v: isinstance(v, dict), "pricing 必须为 JSON 对象"),
     ("dm_escrow.enabled", _BOOL, "dm_escrow.enabled 必须为布尔值（true/false）"),
@@ -544,7 +561,43 @@ def validate_config(cfg):
             if "aliases" in centry and centry["aliases"] is not None and not (isinstance(centry["aliases"], list) and all(isinstance(x, str) for x in centry["aliases"])):
                 raise ConfigError(f"dm_escrow.contacts[{cid}].aliases 必须为字符串数组")
     _validate_tasks_tier_config(cfg)
+    _validate_authz_config(cfg)
     return True
+
+
+def _validate_authz_config(cfg):
+    acfg = cfg.get("authz")
+    if not isinstance(acfg, dict):
+        return
+    rg = acfg.get("resource_groups")
+    if rg is not None:
+        if not isinstance(rg, dict):
+            raise ConfigError("authz.resource_groups 必须为 JSON 对象")
+        for gk in ("repo_groups", "meego_spaces", "feishu_spaces"):
+            gv = rg.get(gk)
+            if gv is not None and not isinstance(gv, dict):
+                raise ConfigError(f"authz.resource_groups.{gk} 必须为 JSON 对象")
+        for rname, rdef in (rg.get("repo_groups") or {}).items():
+            if not _NONEMPTY(rname) or not isinstance(rdef, dict):
+                raise ConfigError(f"authz.resource_groups.repo_groups.{rname} 须为配置对象")
+            for lk in ("manifest_workspaces", "include_repos", "include_remotes", "exclude_repos", "exclude_remotes"):
+                if lk in rdef and rdef[lk] is not None and not (isinstance(rdef[lk], list) and all(isinstance(x, str) for x in rdef[lk])):
+                    raise ConfigError(f"authz.resource_groups.repo_groups.{rname}.{lk} 必须为字符串数组")
+            if "remote_prefix" in rdef and rdef["remote_prefix"] is not None and not isinstance(rdef["remote_prefix"], str):
+                raise ConfigError(f"authz.resource_groups.repo_groups.{rname}.remote_prefix 必须为字符串")
+        for mname, mvals in (rg.get("meego_spaces") or {}).items():
+            if not _NONEMPTY(mname) or not (isinstance(mvals, list) and all(isinstance(x, str) for x in mvals)):
+                raise ConfigError(f"authz.resource_groups.meego_spaces.{mname} 必须为字符串数组")
+    for idx, pol in enumerate(acfg.get("policies") or ()):
+        if not isinstance(pol, dict):
+            raise ConfigError(f"authz.policies[{idx}] 必须为 JSON 对象")
+        if pol.get("mode") not in ("auto", "approve", "deny"):
+            raise ConfigError(f"authz.policies[{idx}].mode 无效（可选：auto、approve、deny）")
+        for lk in ("roles", "tools", "subcommands"):
+            if lk in pol and pol[lk] is not None and not (isinstance(pol[lk], list) and all(isinstance(x, str) for x in pol[lk])):
+                raise ConfigError(f"authz.policies[{idx}].{lk} 必须为字符串数组")
+        if "resources" in pol and pol["resources"] is not None and not isinstance(pol["resources"], dict):
+            raise ConfigError(f"authz.policies[{idx}].resources 必须为 JSON 对象")
 
 
 def _validate_task_spec_entry(label, spec, backend):

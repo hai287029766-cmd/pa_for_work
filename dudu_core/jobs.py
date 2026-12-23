@@ -619,13 +619,16 @@ class JobManager:
         self.schedule_jobs(now=now_ts)
         return self.get(jid) or copy.deepcopy(rec)
 
-    def submit_from_approval(self, apr):
+    def submit_from_approval(self, apr, *, extra_env=None):
         spec = apr.get("job_spec") if isinstance(apr.get("job_spec"), dict) else {}
         cmd = list(apr.get("command") or ())
         if not cmd:
             raise JobError("审批记录缺少可执行命令")
         tool_name = str(apr.get("tool") or "")
         sd_val = spec.get("soft_deadline_at") if spec.get("soft_deadline_at") is not None else spec.get("soft_deadline")
+        merged_env = dict(apr.get("env") or {})
+        if isinstance(extra_env, dict):
+            merged_env.update({str(k): str(v) for k, v in extra_env.items() if k})
         return self.submit(
             owner_role=apr.get("caller_role") or "user",
             callback_role=spec.get("callback_role") or apr.get("caller_role") or "user",
@@ -634,7 +637,7 @@ class JobManager:
             command=cmd,
             args=(),
             cwd=apr.get("cwd") or "",
-            env=apr.get("env") or {},
+            env=merged_env,
             strip_proxy=bool(apr.get("strip_proxy")) or tool_name.startswith("perception-"),
             strip_secrets=False,
             title=spec.get("title") or tool_name,

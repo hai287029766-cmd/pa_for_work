@@ -149,12 +149,14 @@ def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
             raise ToolError(f"工具「{clean}」readonly_actions 包含无效子命令：{item!r}")
         if sa not in readonly_actions:
             readonly_actions.append(sa)
-    for bk in ("sandbox_ok", "host_internal", "host_readonly", "needs_credentials", "outward", "irreversible", "strip_proxy"):
+    for bk in ("sandbox_ok", "host_internal", "host_readonly", "needs_credentials", "outward", "irreversible", "strip_proxy", "write_tool", "authz_managed"):
         if bk in raw and type(raw[bk]) is not bool:
             raise ToolError(f"工具「{clean}」{bk} 须为布尔值")
     strip_proxy = bool(raw.get("strip_proxy", False))
     host_internal = bool(raw.get("host_internal", False))
     host_readonly = bool(raw.get("host_readonly", False))
+    write_tool = bool(raw.get("write_tool", False))
+    authz_managed = bool(raw.get("authz_managed", False))
     allowed_path_roots = _norm_host_roots(raw.get("allowed_path_roots"), state_base=state_base, config_override=config_override)
     if host_internal and path_params and not allowed_path_roots:
         raise ToolError(f"工具「{clean}」为 host_internal 且声明了 path_params，必须显式配置 allowed_path_roots")
@@ -190,6 +192,7 @@ def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
         "params": params, "path_params": path_params, "bool_params": bool_params, "free_params": free_params,
         "readonly_actions": readonly_actions, "allowed_subcommands": allowed_subcommands,
         "int_ranges": int_ranges, "allowed_path_roots": allowed_path_roots, "strip_proxy": strip_proxy,
+        "write_tool": write_tool, "authz_managed": authz_managed,
         "tool_dirs": list(dict.fromkeys(_expand_path(p) for p in (raw.get("tool_dirs") or ()) if str(p or "").strip())),
         "state_dirs": list(dict.fromkeys(_expand_path(p) for p in (raw.get("state_dirs") or ()) if str(p or "").strip())),
         "env": env_clean, "timeout_seconds": timeout,
@@ -322,8 +325,9 @@ def _is_stale_pending(rec, now, ttl_seconds):
 
 
 class ToolStore:
-    def __init__(self, state_base=None, *, approvals=None, config_override=None, clock=time.time):
-        self.base, self.approvals, self.config_override, self.clock = state_dir(state_base), approvals, config_override, clock
+    def __init__(self, state_base=None, *, approvals=None, authz=None, roles=None, config_override=None, clock=time.time):
+        self.base, self.approvals, self.authz, self.roles = state_dir(state_base), approvals, authz, roles
+        self.config_override, self.clock = config_override, clock
         self.path, self.lock_path = tools_path(self.base), self.base / "tools.lock"
         self.calls_path, self.pending_path = tool_calls_path(self.base), outward_pending_path(self.base)
         self.pending_lock = self.base / "outward_pending.lock"
@@ -366,7 +370,7 @@ class ToolStore:
                  host_internal=False, host_readonly=False, needs_credentials=False, outward=False,
                  irreversible=False, params=None, path_params=None, bool_params=None, free_params=None,
                  readonly_actions=None, allowed_subcommands=None, int_ranges=None, allowed_path_roots=None,
-                 strip_proxy=False, tool_dirs=None, state_dirs=None, env=None, timeout_seconds=None):
+                 strip_proxy=False, write_tool=False, authz_managed=False, tool_dirs=None, state_dirs=None, env=None, timeout_seconds=None):
         entry = _normalize_tool_entry(name, {
             "command": command, "cwd": cwd, "description": description, "sandbox_ok": sandbox_ok,
             "host_internal": host_internal, "host_readonly": host_readonly,
@@ -375,6 +379,7 @@ class ToolStore:
             "readonly_actions": readonly_actions or [], "allowed_subcommands": allowed_subcommands or [],
             "int_ranges": {} if int_ranges is None else int_ranges,
             "allowed_path_roots": allowed_path_roots or [], "strip_proxy": strip_proxy,
+            "write_tool": bool(write_tool), "authz_managed": bool(authz_managed),
             "tool_dirs": tool_dirs or [], "state_dirs": state_dirs or [], "env": env or {},
             **({"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}),
         }, state_base=self.base, config_override=self.config_override)
@@ -431,7 +436,7 @@ class ToolStore:
         rows = sorted((r for r in read_jsonl(self.calls_path) if not role or r.get("role") == role), key=lambda r: float(r.get("time") or 0.0), reverse=True)
         return rows[:limit] if limit else rows
 
-    def plan_call(self, name, extra_args=None, *, caller_role="user", task_id=None, run_id=None, letter_id=None, project=None):
+    def plan_call(self, name, extra_args=None, *, caller_role="user", role_read_only=False, is_owner=False, task_id=None, run_id=None, letter_id=None, project=None):
         tool = self.get_tool(name)
         if tool is None:
             raise ToolError(f"未登记的工具「{name}」（可用 dudu tools list 查看）")
@@ -440,6 +445,46 @@ class ToolStore:
         args = _validate_extra_args(extra_args)
         full_argv, call_id = [*tool["command"], *args], self.next_call_id()
         ctx = dict(caller_role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id, project=project)
+
+        from .authz import evaluate_authz
+        az = evaluate_authz(
+            tool, args, caller_role=caller_role, role_read_only=role_read_only, is_owner=is_owner,
+            authz_store=self.authz, roles_store=self.roles,
+            state_base=self.base, config_override=self.config_override,
+        )
+        if az["decision"] == "deny":
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_deny", status="denied",
+                                    role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
+                                    project=project, command=full_argv, cwd=tool.get("cwd") or "",
+                                    policy_id=az.get("rule_id")))
+            raise PermissionError(az["reason"])
+        if az["decision"] == "auto":
+            if mode == "local":
+                self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_auto_local", status="started",
+                                        role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
+                                        project=project, command=full_argv, cwd=tool.get("cwd") or "",
+                                        policy_id=az.get("rule_id")))
+                return {"mode": "local", "call_id": call_id, "tool": tool["name"], "command": full_argv,
+                        "cwd": tool.get("cwd") or "", "env": _expand_env_map(tool.get("env")), "timeout_seconds": tool["timeout_seconds"]}
+            if mode == "host_internal":
+                validate_host_internal_call(tool, args, state_base=self.base, config_override=self.config_override)
+            return self._execute_proxied(
+                tool, full_argv, call_id=call_id, mode_label="authz_auto",
+                approval_id=(f"policy:{az['rule_id']}" if az.get("rule_id") else None),
+                inject_ctx=True, **ctx,
+            )
+        if az["decision"] == "approve":
+            if mode == "host_internal":
+                validate_host_internal_call(tool, args, state_base=self.base, config_override=self.config_override)
+            apr = self._create_approval(tool, full_argv, args=args, call_id=call_id, policy_id=az.get("rule_id"), **ctx)
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_approve", status="pending_approval",
+                                    role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
+                                    project=project, command=full_argv, cwd=tool.get("cwd") or "", approval_id=apr["id"],
+                                    policy_id=az.get("rule_id")))
+            return {
+                "mode": "pending_approval", "call_id": call_id, "approval": apr,
+                "text": f"受控工具「{tool['name']}」需本人确认后执行（申请编号：{apr['id']}）。已推送确认请求，可在看板或私聊一键处理。",
+            }
 
         if mode == "local":
             self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="sandbox_local", status="started",
@@ -480,9 +525,17 @@ class ToolStore:
             "text": f"对外工具「{tool['name']}」需本人确认后执行（申请编号：{apr['id']}）。已发送确认请求至本人私聊，同意后内核会自动执行并回传结果。",
         }
 
-    def _execute_proxied(self, tool, full_argv, *, call_id, caller_role, task_id, run_id, letter_id, project, mode_label="kernel_proxied", approval_id=None):
+    def _execute_proxied(self, tool, full_argv, *, call_id, caller_role, task_id, run_id, letter_id, project, mode_label="kernel_proxied", approval_id=None, inject_ctx=False):
         started = float(self.clock())
         env = _tool_kernel_env(tool, strip_secrets=not tool.get("needs_credentials") and not tool.get("outward"))
+        if inject_ctx:
+            env["DUDU_KERNEL_PROXIED"] = "1"
+            env["DUDU_CALLER_ROLE"] = str(caller_role or "")
+            env["DUDU_STATE"] = str(self.base)
+            if self.config_override is not None:
+                env["DUDU_CONFIG"] = str(self.config_override)
+            if task_id:
+                env["DUDU_CALLER_TASK_ID"] = str(task_id)
         with self._active_lock:
             self._active_calls += 1
         try:
@@ -521,7 +574,8 @@ class ToolStore:
     def _load_pending_unlocked(self):
         return dict(raw) if isinstance(raw := read_json(self.pending_path, {}), dict) else {}
 
-    def _create_approval(self, tool, full_argv, *, args, call_id, caller_role, task_id, run_id, letter_id, project, job_spec=None):
+    def _create_approval(self, tool, full_argv, *, args, call_id, caller_role, task_id, run_id, letter_id, project, job_spec=None, policy_id=None):
+        from .authz import is_authz_managed_tool
         apr_id = f"apr-{next(_APR_SEQ):03d}-{uuid.uuid4().hex[:6]}"
         rec = {
             "id": apr_id, "call_id": call_id, "tool": tool["name"], "description": tool.get("description") or "",
@@ -529,12 +583,14 @@ class ToolStore:
             "cwd": tool.get("cwd") or "", "env": dict(tool.get("env") or {}),
             "timeout_seconds": tool.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
             "needs_credentials": bool(tool.get("needs_credentials")), "outward": True, "irreversible": bool(tool.get("irreversible")),
+            "authz_managed": is_authz_managed_tool(tool, config_override=self.config_override), "write_tool": bool(tool.get("write_tool")),
             "declared_params": list(tool.get("params") or ()), "path_params": list(tool.get("path_params") or ()),
             "bool_params": list(tool.get("bool_params") or ()), "free_params": list(tool.get("free_params") or ()),
             "strip_proxy": bool(tool.get("strip_proxy")),
             "caller_role": caller_role, "task_id": task_id, "run_id": run_id, "letter_id": letter_id,
             "project": project, "status": "pending", "created_at": float(self.clock()), "decided_at": None, "result": None,
             **({"job_spec": copy.deepcopy(job_spec)} if isinstance(job_spec, dict) else {}),
+            **({"policy_id": str(policy_id)} if policy_id else {}),
         }
         with file_lock(self.pending_lock, exclusive=True):
             data = self._load_pending_unlocked()
@@ -627,14 +683,38 @@ class ToolStore:
         return rejected, expired
 
     def execute_approved(self, apr):
+        from .authz import evaluate_authz, is_authz_managed_tool
+        caller = apr.get("caller_role") or "user"
+        cur_tool = self.get_tool(apr["tool"]) or {
+            "name": apr["tool"], "write_tool": bool(apr.get("write_tool")),
+            "outward": True, "authz_managed": bool(apr.get("authz_managed")),
+        }
+        is_managed = bool(apr.get("authz_managed") or is_authz_managed_tool(cur_tool, config_override=self.config_override))
+        if is_managed:
+            az = evaluate_authz(
+                cur_tool, list(apr.get("args") or ()), caller_role=caller, is_owner=(caller == "user"),
+                authz_store=self.authz, roles_store=self.roles,
+                state_base=self.base, config_override=self.config_override,
+            )
+            if az["decision"] == "deny" and az.get("hard_guard"):
+                res = {"mode": "proxied", "call_id": apr.get("call_id") or self.next_call_id(), "tool": apr["tool"],
+                       "returncode": 1, "stdout": "", "stderr": az["reason"], "duration_ms": 0}
+                with file_lock(self.pending_lock, exclusive=True):
+                    data = self._load_pending_unlocked()
+                    if isinstance(rec := data.get(apr["id"]), dict):
+                        rec["status"] = "failed"
+                        rec["result"] = {"returncode": 1, "stdout_preview": "", "stderr_preview": _clip(az["reason"], 2000), "duration_ms": 0}
+                        atomic_json(self.pending_path, data)
+                return res
         spec = {"name": apr["tool"], "cwd": apr.get("cwd") or "", "env": apr.get("env") or {},
                 "timeout_seconds": apr.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
                 "needs_credentials": bool(apr.get("needs_credentials")), "outward": True,
                 "strip_proxy": bool(apr.get("strip_proxy"))}
         res = self._execute_proxied(
             spec, list(apr["command"]), call_id=apr.get("call_id") or self.next_call_id(),
-            caller_role=apr.get("caller_role") or "user", task_id=apr.get("task_id"), run_id=apr.get("run_id"),
-            letter_id=apr.get("letter_id"), project=apr.get("project"), mode_label="outward_approved", approval_id=apr["id"],
+            caller_role=caller, task_id=apr.get("task_id"), run_id=apr.get("run_id"),
+            letter_id=apr.get("letter_id"), project=apr.get("project"), mode_label="outward_approved",
+            approval_id=apr["id"], inject_ctx=is_managed,
         )
         with file_lock(self.pending_lock, exclusive=True):
             data = self._load_pending_unlocked()
@@ -661,7 +741,7 @@ class ToolStore:
         if not rows:
             return "当前没有已登记工具。"
         return "\n".join(
-            f"- {t['name']}｜[{','.join(f for f in ('sandbox_ok', 'host_internal', 'host_readonly', 'needs_credentials', 'outward', 'strip_proxy') if t.get(f)) or '未声明(拒绝)'}]"
+            f"- {t['name']}｜[{','.join(f for f in ('sandbox_ok', 'host_internal', 'host_readonly', 'needs_credentials', 'outward', 'write_tool', 'authz_managed', 'strip_proxy') if t.get(f)) or '未声明(拒绝)'}]"
             f"｜命令：{' '.join(t['command'])}"
             + (f"｜子命令：{','.join(t['allowed_subcommands'])}" if t.get("allowed_subcommands") else "")
             + (f"｜参数：{','.join(t['params'])}" if t.get("params") else "")

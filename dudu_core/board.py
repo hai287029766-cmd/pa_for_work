@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .approvals import extract_approval_dir_targets, format_match_brief
+from .authz import AuthzError, build_board_authz_view
 from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_backend
 from .config import assistant_name, board_port, get_setting, load_config
 from .paths import (
@@ -329,9 +330,10 @@ def _is_within_24h(ts_val, now):
 
 class BoardBuilder:
     def __init__(self, *, state_base, roles, mailbox, tasks, projects, skills, tools,
-                 approvals=None, jobs=None, resources=None, config_override=None, wall_clock=time.time, live_status_fn=None):
+                 approvals=None, authz=None, jobs=None, resources=None, config_override=None, wall_clock=time.time, live_status_fn=None):
         self.base, self.roles, self.mailbox, self.tasks = state_dir(state_base), roles, mailbox, tasks
         self.projects, self.skills, self.tools, self.approvals = projects, skills, tools, approvals
+        self.authz = authz
         self.jobs, self.resources = jobs, resources
         self.config_override, self.wall_clock, self.live_status_fn = config_override, wall_clock, live_status_fn
 
@@ -459,6 +461,27 @@ class BoardBuilder:
                 raw_num = item.get("num")
                 gnum = raw_num.strip() if isinstance(raw_num, str) and raw_num.strip() else f"{len(extra_rg) + 1:02d}"
                 extra_rg.append({"id": gid, "num": gnum, "name": gname, "roles": clean_roles})
+        pending_rows = []
+        pdir_cfg = get_setting("paths.projects", "~/Projects", config=cfg)
+        kdir_cfg = get_setting("paths.knowledge", "~/dudu-workspace", config=cfg)
+        for apr in self.tools.list_approvals(statuses=("pending",)):
+            safe = {k: v for k, v in apr.items() if k != "env"}
+            dirs = extract_approval_dir_targets(
+                apr,
+                declared_params=apr.get("declared_params") or (),
+                path_params=apr.get("path_params") or (),
+                free_params=apr.get("free_params") or (),
+                bool_params=apr.get("bool_params") or (),
+                disallowed_broad_dirs=(str(Path(pdir_cfg).expanduser()),),
+                auto_exclude_dirs=(str(Path(kdir_cfg).expanduser()), str(Path(pdir_cfg).expanduser())),
+            )
+            safe["has_dir_targets"] = bool(dirs)
+            safe["default_dir"] = next(iter(dirs.values())) if dirs else ""
+            pending_rows.append(safe)
+        authz_view = build_board_authz_view(
+            cfg, self.authz, roles_store=self.roles, tools_store=self.tools,
+            state_base=self.base, config_override=self.config_override,
+        )
         return {
             "generated_at": now, "generated_text": fmt_time(now, full=True), "project_filter": clean_f,
             "assistant_name": assistant_name(cfg),
@@ -469,9 +492,10 @@ class BoardBuilder:
                               "mode": tc.get("mode"), "role": tc.get("role"), "task_id": tc.get("task_id"),
                               "project": tc.get("project") or "", "status": tc.get("status"),
                               "returncode": tc.get("returncode"), "duration_ms": tc.get("duration_ms")} for tc in tools_all[:30]],
-            "pending_approvals": self.tools.list_approvals(statuses=("pending",)),
+            "pending_approvals": pending_rows,
             "standing_approvals": self.approvals.list_rules(include_revoked=True) if self.approvals is not None else [],
             "active_approvals_count": len(self.approvals.list_rules(include_revoked=False)) if self.approvals is not None else 0,
+            "authz": authz_view,
             "active_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("queued", "running", "draining"), limit=30)] if self.jobs is not None else [],
             "recent_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("done", "failed", "cancelled", "exited"), limit=10)] if self.jobs is not None else [],
             "resource_locks": self.resources.snapshot(now=now) if self.resources is not None else {"groups": []},
@@ -876,11 +900,19 @@ def render_board_html(snapshot=None, *, token=""):
     return page_html
 
 
+_ALLOWED_BOARD_POST_PATHS = frozenset({
+    "/api/board/approvals/decide",
+    "/api/board/authz/upsert",
+    "/api/board/authz/revoke",
+})
+_MAX_BOARD_POST_BYTES = 64 * 1024
+
+
 class _BoardHTTPServer(ThreadingHTTPServer):
     allow_reuse_address, daemon_threads = True, True
 
-    def __init__(self, address, handler_cls, *, builder, token):
-        self.builder, self.token = builder, token
+    def __init__(self, address, handler_cls, *, builder, token, action_handler=None):
+        self.builder, self.token, self.action_handler = builder, token, action_handler
         super().__init__(address, handler_cls)
 
 
@@ -890,6 +922,14 @@ class _BoardHandler(BaseHTTPRequestHandler):
 
     def _authorized(self, query):
         cands = [*(query.get("token") or [])[:1]]
+        if hdr := self.headers.get("X-Dudu-Token"):
+            cands.append(hdr.strip())
+        if (auth := self.headers.get("Authorization") or "").lower().startswith("bearer "):
+            cands.append(auth[7:].strip())
+        return any(hmac.compare_digest(c, self.server.token) for c in cands if isinstance(c, str))
+
+    def _authorized_post(self):
+        cands = []
         if hdr := self.headers.get("X-Dudu-Token"):
             cands.append(hdr.strip())
         if (auth := self.headers.get("Authorization") or "").lower().startswith("bearer "):
@@ -906,9 +946,68 @@ class _BoardHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _method_not_allowed(self):
-        self._send(HTTPStatus.METHOD_NOT_ALLOWED, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "看板严格只读，不允许写操作"}, ensure_ascii=False))
+        self._send(HTTPStatus.METHOD_NOT_ALLOWED, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "仅允许读取或经鉴权的指定审批/授权操作接口"}, ensure_ascii=False))
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = _method_not_allowed
+    do_PUT = do_PATCH = do_DELETE = _method_not_allowed
+
+    def do_POST(self):
+        parsed = urlsplit(self.path)
+        if parsed.path not in _ALLOWED_BOARD_POST_PATHS or not callable(getattr(self.server, "action_handler", None)):
+            self._method_not_allowed()
+            return
+        if (self.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+            self._send(HTTPStatus.FORBIDDEN, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "拒绝跨站写请求"}, ensure_ascii=False))
+            return
+        if (origin := (self.headers.get("Origin") or "").strip()):
+            try:
+                op, hp = urlsplit(origin), (self.headers.get("Host") or "").strip()
+                if not op.netloc or not hp or op.netloc.lower() != hp.lower():
+                    self._send(HTTPStatus.FORBIDDEN, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "拒绝跨源或匿名源写请求"}, ensure_ascii=False))
+                    return
+            except ValueError:
+                self._send(HTTPStatus.FORBIDDEN, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "Origin 头无效"}, ensure_ascii=False))
+                return
+        if not self._authorized_post():
+            self._send(HTTPStatus.UNAUTHORIZED, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "未授权：POST 操作必须通过 X-Dudu-Token 或 Bearer 请求头携带有效令牌"}, ensure_ascii=False))
+            return
+        if (self.headers.get("Transfer-Encoding") or "").strip():
+            self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "不支持 Transfer-Encoding 分块请求体"}, ensure_ascii=False))
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = -1
+        if length < 0 or length > _MAX_BOARD_POST_BYTES:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "请求体大小无效或超过 64KB 上限"}, ensure_ascii=False))
+            return
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            if not ctype or not ctype.startswith("application/json"):
+                self._send(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "请求体 Content-Type 须为 application/json"}, ensure_ascii=False))
+                return
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "请求体须为合法 JSON"}, ensure_ascii=False))
+            return
+        if not isinstance(payload, dict):
+            self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "请求体须为 JSON 对象"}, ensure_ascii=False))
+            return
+        try:
+            res = self.server.action_handler(parsed.path, payload)
+        except PermissionError as exc:
+            self._send(HTTPStatus.FORBIDDEN, "application/json; charset=utf-8", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return
+        except (AuthzError, ValueError) as exc:
+            self._send(HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return
+        except Exception:
+            logging.exception("board action failed: %s", parsed.path)
+            self._send(HTTPStatus.INTERNAL_SERVER_ERROR, "application/json; charset=utf-8", json.dumps({"ok": False, "error": "内部错误，请查看服务日志"}, ensure_ascii=False))
+            return
+        status_code = int(res.get("status", HTTPStatus.OK)) if isinstance(res, dict) and not res.get("ok", True) else HTTPStatus.OK
+        self._send(status_code, "application/json; charset=utf-8", json.dumps(res, ensure_ascii=False))
 
     def do_GET(self):
         parsed = urlsplit(self.path)
@@ -945,8 +1044,9 @@ def load_or_create_board_token(state_base):
 
 
 class BoardServer:
-    def __init__(self, state_base, *, builder, config_override=None, port=None):
+    def __init__(self, state_base, *, builder, config_override=None, port=None, action_handler=None):
         self.base, self.builder, self.config_override, self._explicit_port = state_dir(state_base), builder, config_override, port
+        self.action_handler = action_handler
         self.token, self._server, self._thread, self.port = load_or_create_board_token(self.base), None, None, None
 
     def url(self):
@@ -958,12 +1058,12 @@ class BoardServer:
             return None
         desired = int(self._explicit_port) if self._explicit_port is not None else board_port(cfg)
         try:
-            srv = _BoardHTTPServer(("127.0.0.1", desired), _BoardHandler, builder=self.builder, token=self.token)
+            srv = _BoardHTTPServer(("127.0.0.1", desired), _BoardHandler, builder=self.builder, token=self.token, action_handler=self.action_handler)
         except OSError as exc:
             if desired == 0:
                 raise
             logging.warning("看板端口 %s 被占用（%s），改用系统分配的本机空闲端口", desired, exc)
-            srv = _BoardHTTPServer(("127.0.0.1", 0), _BoardHandler, builder=self.builder, token=self.token)
+            srv = _BoardHTTPServer(("127.0.0.1", 0), _BoardHandler, builder=self.builder, token=self.token, action_handler=self.action_handler)
         self._server, self.port = srv, int(srv.server_address[1])
         atomic_json(board_info_path(self.base), {"host": "127.0.0.1", "port": self.port, "url": self.url(), "started_at": time.time()})
         self._thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.2}, name="dudu-board-http", daemon=True)

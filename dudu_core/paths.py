@@ -41,6 +41,7 @@ routines_path, routines_state_path, usage_root = _sub("routines.json"), _sub("ro
 projects_state_path, skills_path, tools_path = _sub("projects.json"), _sub("skills.json"), _sub("tools.json")
 health_log_path, tool_calls_path = _sub("health.jsonl"), _sub("tool_calls.jsonl")
 outward_pending_path, approvals_path, pairing_path = _sub("outward_pending.json"), _sub("approvals.json"), _sub("pairing.json")
+authz_policies_path = _sub("authz_policies.json")
 board_token_path, board_info_path = _sub("board_token"), _sub("board_info.json")
 
 

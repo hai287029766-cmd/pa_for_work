@@ -20,6 +20,10 @@ from .approvals import (
     ApprovalError, ApprovalsStore, build_rule_from_approval,
     extract_approval_dir_targets, format_match_brief, validate_match,
 )
+from .authz import (
+    AuthzError, AuthzStore, TOOL_CATALOG_DEFAULTS, evaluate_authz, extract_call_context,
+    format_authz_list, format_policy_brief, is_authz_managed_tool, merge_effective_policies,
+)
 from .backends import active_role_for_pid, clean_protocol_residue, kill_active_matching, kill_all_active, pid_belongs_to_pgid
 from .board import (
     BoardBuilder, BoardServer, build_board_card, build_outward_approval_card,
@@ -70,17 +74,23 @@ _DM_ONLY_PREFIXES = (
 READ_ONLY_OPS = frozenset({
     "status", "board_url", "board_snapshot", "project_list", "project_show",
     "roles_list", "skills_list", "tools_list", "tool_meta", "routines_list", "approvals_list", "approvals_show", "config_get",
+    "authz_list", "authz_check",
     "job_list", "job_show",
 })
 TASK_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tools_list", "tool_meta"})
 SOCIAL_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tool_meta", "ask_owner", "social_memo"})
-ROLE_RO_ALLOWED_OPS = frozenset({"status", "roles_list", "tools_list", "tool_meta", "tool_plan", "tool_record", "job_list", "job_show"})
+ROLE_RO_ALLOWED_OPS = frozenset({"status", "roles_list", "tools_list", "tool_meta", "tool_plan", "tool_record", "job_list", "job_show", "authz_list", "authz_check"})
 MAX_ASK_OWNER_PER_RUN = 3
 MAX_SOCIAL_MEMO_PER_RUN = 2
 SOCIAL_MEME_LOW_MIN_REPLIES = 4
 SOCIAL_MEME_LOW_COOLDOWN_SEC = 600.0
 _MEME_BATTLE_KEYWORDS = ("斗图", "表情包", "吊图")
-OWNER_ONLY_OPS = frozenset({"pair_generate"})
+OWNER_ONLY_OPS = frozenset({"pair_generate", "authz_upsert", "authz_revoke"})
+_OWNER_DENY_MSG = {
+    "pair_generate": "dudu pair 仅允许本人在宿主机终端直接调用",
+    "authz_upsert": "统一授权策略写入仅允许本人在宿主机终端或管理看板操作",
+    "authz_revoke": "统一授权策略撤销仅允许本人在宿主机终端或管理看板操作",
+}
 _LEAD_ONLY_GROUPS = (
     ({"project_add", "project_link", "project_unlink"}, "部门不能修改项目登记或挂靠关系（仅允许主理调用）"),
     ({"skills_add", "skills_remove"}, "部门不能修改技能登记（仅允许主理调用）"),
@@ -274,7 +284,7 @@ def _strip_bot_mentions(text, mentions, bot_open_id):
 
 
 _PRIVILEGED_TOOL_FLAGS = (
-    "--config", "--state", "--state-dir", "--pat-file", "--lark-cli",
+    "--config", "--state", "--state-dir", "--caller-role", "--pat-file", "--lark-cli",
     "--profile", "--meegle-bin", "--watcher-cache-dir", "--allowed-wiki-spaces",
     "--allowed-domains", "--advance-cursor", "--init-baseline", "--wait-seconds",
     "--send", "--wait-login",
@@ -494,8 +504,9 @@ class Kernel:
         self.roles = RoleStore(self.base, config_override=config_override)
         self.projects = ProjectStore(self.base, config_override=config_override, clock=wall_clock)
         self.skills, self.approvals = SkillStore(self.base), ApprovalsStore(self.base, clock=wall_clock)
+        self.authz = AuthzStore(self.base, clock=wall_clock)
         self.pairing = PairingStore(self.base, clock=wall_clock)
-        self.tools = ToolStore(self.base, approvals=self.approvals, config_override=config_override, clock=wall_clock)
+        self.tools = ToolStore(self.base, approvals=self.approvals, authz=self.authz, roles=self.roles, config_override=config_override, clock=wall_clock)
         self.mailbox = Mailbox(self.base, clock=wall_clock)
         self.social_memory = SocialMemoryStore(self.base, clock=wall_clock)
         self.tasks = TaskStore(self.base, config_override=config_override, projects=self.projects, clock=wall_clock)
@@ -525,10 +536,11 @@ class Kernel:
         self.board_builder = BoardBuilder(
             state_base=self.base, roles=self.roles, mailbox=self.mailbox, tasks=self.tasks,
             projects=self.projects, skills=self.skills, tools=self.tools, approvals=self.approvals,
+            authz=self.authz,
             jobs=self.jobs, resources=self.resources,
             config_override=config_override, wall_clock=wall_clock, live_status_fn=self.runner.get_live_status,
         )
-        self.board = BoardServer(self.base, builder=self.board_builder, config_override=config_override) if enable_board else None
+        self.board = BoardServer(self.base, builder=self.board_builder, config_override=config_override, action_handler=self._handle_board_http_action) if enable_board else None
         self.ipc = IPCServer(self.handle_ipc, state_base=self.base) if enable_ipc else None
 
         self.roles.ensure_lead()
@@ -1062,7 +1074,7 @@ class Kernel:
             "auto_exclude_dirs": (kdir, pdir),
         }
 
-    def _handle_reject_all_pending(self, *, reply_key):
+    def _handle_reject_all_pending(self, *, reply_key, return_result=False):
         rejected, expired_cnt = self.tools.reject_all_pending()
         if not rejected:
             msg = (
@@ -1071,7 +1083,7 @@ class Kernel:
                 else "当前没有待确认的对外工具申请，审批队列已为空。"
             )
             self.feishu.send(reply_key, msg)
-            return
+            return {"ok": True, "rejected": 0, "expired": expired_cnt, "message": msg} if return_result else None
         by_role = {}
         for apr in rejected:
             self.tools.log_call(self.tools._rec(
@@ -1111,85 +1123,156 @@ class Kernel:
         if len(rejected) > 10:
             summary_lines.append(f"- …其余 {len(rejected) - 10} 条已一并拒绝")
         exp_note = f"（另有 {expired_cnt} 条超期旧单已自动过期清理）" if expired_cnt else ""
-        self.feishu.send(
-            reply_key,
-            f"已清空待审批队列：批量拒绝 {len(rejected)} 条待确认申请{exp_note}：\n" + "\n".join(summary_lines),
-        )
+        msg = f"已清空待审批队列：批量拒绝 {len(rejected)} 条待确认申请{exp_note}：\n" + "\n".join(summary_lines)
+        self.feishu.send(reply_key, msg)
         if by_role:
             self.wake()
+        return {"ok": True, "rejected": len(rejected), "expired": expired_cnt, "message": msg} if return_result else None
 
-    def _handle_outward_decision(self, apr_id, *, approve, reply_key, always=False, directory_scope=False, custom_dir=None, evidence_id="", evidence_text="", sender_id="", chat_id=""):
+    def _handle_outward_decision(self, apr_id, *, approve, reply_key, always=False, directory_scope=False, custom_dir=None, evidence_id="", evidence_text="", sender_id="", chat_id="", return_result=False):
         apr, changed = self.tools.decide_approval(apr_id, approve=approve)
         if apr is None:
-            self.feishu.send(reply_key, f"未找到对外工具申请：{apr_id}")
-            return
+            msg = f"未找到对外工具申请：{apr_id}"
+            self.feishu.send(reply_key, msg)
+            return {"ok": False, "status": 404, "message": msg} if return_result else None
         if not changed:
-            self.feishu.send(reply_key, f"申请 {apr['id']} 已处理（当前状态：{apr['status']}），未重复执行。")
-            return
+            msg = f"申请 {apr['id']} 已处理（当前状态：{apr['status']}），未重复执行。"
+            self.feishu.send(reply_key, msg)
+            return {"ok": False, "status": 409, "message": msg} if return_result else None
         if not approve:
             self.tools.log_call(self.tools._rec(
                 call_id=apr.get("call_id"), tool=apr["tool"], mode="outward", status="rejected",
                 role=apr.get("caller_role") or "user", task_id=apr.get("task_id"), run_id=apr.get("run_id"),
                 letter_id=apr.get("letter_id"), project=apr.get("project"), command=apr.get("command"), cwd=apr.get("cwd") or "", approval_id=apr["id"],
             ))
-            self.feishu.send(reply_key, f"已拒绝对外工具「{apr['tool']}」执行申请（{apr['id']}）。")
+            msg = f"已拒绝对外工具「{apr['tool']}」执行申请（{apr['id']}）。"
+            self.feishu.send(reply_key, msg)
             if (caller := apr.get("caller_role")) and caller != "user" and self.roles.get_role(caller):
                 self.mailbox.enqueue(caller, f"【对外工具审批结果】本人已拒绝执行工具「{apr['tool']}」（申请：{apr['id']}）。",
                                      sender="system", project=apr.get("project"), kind="tool_result", event_key=f"outward-reject:{apr['id']}")
                 self.wake()
-            return
+            return {"ok": True, "decision": "rejected", "id": apr["id"], "message": msg} if return_result else None
 
         rule_note = ""
         if always or directory_scope:
             oid = str((load_config(self.config_override).get("owner") or {}).get("open_id") or "").strip()
             ev_id = str(evidence_id or f"apr-ev-{apr['id']}")
             te = self.tools.get_tool(apr["tool"]) or {}
-            apr_bools = set(apr.get("bool_params") or ())
-            te_bools = set(te.get("bool_params") or ())
-            bool_mismatch = bool(te) and (te_bools != apr_bools)
-            free_expanded = bool(te) and bool(set(te.get("free_params") or ()) - set(apr.get("free_params") or ()))
-            declared = list(dict.fromkeys([*(apr.get("declared_params") or ()), *(te.get("params") or ())]))
-            path_p = list(dict.fromkeys([*(apr.get("path_params") or ()), *(te.get("path_params") or ())]))
-            bool_p = list(dict.fromkeys([*(apr.get("bool_params") or ()), *(te.get("bool_params") or ())]))
-            free_p = list(apr.get("free_params") or ())
-            dir_opts = self._approval_dir_options(apr) if directory_scope else {}
-            try:
-                if bool_mismatch:
-                    raise ApprovalError("工具布尔开关定义已更新，请重新触发审批或使用 approvals add 显式写入")
-                if free_expanded:
-                    raise ApprovalError("工具自由参数定义已更新，请重新触发审批或使用 approvals add 显式写入")
-                draft = build_rule_from_approval(
-                    apr, declared_params=declared, path_params=path_p, free_params=free_p, bool_params=bool_p,
-                    directory_scope=bool(directory_scope), custom_dir=custom_dir, **dir_opts,
-                )
-                self.feishu.record_approval_evidence(ev_id, tool=apr["tool"], sender_id=sender_id or oid, excerpt=evidence_text or ("同意并按目录长期放行" if directory_scope else "同意并以后这类不再问"),
-                                                     kind="message", chat_id=chat_id, approval_id=apr["id"])
-                verified = self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True)
-                if verified is None:
-                    raise ApprovalError("本人同意依据核验失败")
-                rule = self.approvals.add(draft["scope"], draft["match"], evidence=verified, irreversible_notify=draft["irreversible_notify"])
-                rule_note = f"；已记下第 {rule['id']} 条长期授权：{rule['scope']}｜条件：{format_match_brief(rule['match'])}｜不可逆每次告知：{'是' if rule['irreversible_notify'] else '否'}。如不同意可回复「撤销第 {rule['id']} 条」。"
-            except ApprovalError as exc:
-                rule_note = f"；但未建立长期授权（{exc}）。"
+            if is_authz_managed_tool(te, config_override=self.config_override) or apr.get("authz_managed"):
+                if directory_scope:
+                    rule_note = "；但未建立长期授权（受控授权工具不支持按目录长期放行，请在看板权限矩阵中按仓库/空间配置）。"
+                else:
+                    try:
+                        caller_r = str(apr.get("caller_role") or "").strip()
+                        if not caller_r or caller_r == "user":
+                            raise AuthzError("缺少调用角色，无法写入长期授权策略")
+                        ctx = extract_call_context(te, apr.get("args") or ())
+                        if ctx.get("has_double_dash") or ctx.get("glued_short_flag") or ctx.get("action_conflict") or ctx.get("duplicate_resource"):
+                            raise AuthzError("申请参数含歧义、黏连短参数、重复资源或 --，拒绝转为长期授权")
+                        cat_entry = TOOL_CATALOG_DEFAULTS.get(apr["tool"]) or {}
+                        if (cat_entry.get("subcommands") or te.get("allowed_subcommands")) and not ctx.get("subcommand"):
+                            raise AuthzError("缺少明确子命令，拒绝生成全动作长期放行策略")
+                        res_obj = {}
+                        if ctx.get("repo"):
+                            res_obj["repos"] = [ctx["repo"]]
+                        if ctx.get("meego_space"):
+                            res_obj["meego_spaces"] = [ctx["meego_space"]]
+                        if ctx.get("feishu_space"):
+                            res_obj["feishu_space"] = ctx["feishu_space"]
+                        cat_kind = cat_entry.get("resource_kind")
+                        if cat_kind in ("repo", "meego_space", "feishu_space") and not res_obj:
+                            raise AuthzError("缺少必填资源范围（仓库/空间），拒绝生成无范围长期放行策略")
+                        self.feishu.record_approval_evidence(
+                            ev_id, tool=apr["tool"], sender_id=sender_id or oid,
+                            excerpt=evidence_text or "同意并以后这类不再问",
+                            kind="message", chat_id=chat_id, approval_id=apr["id"],
+                        )
+                        if self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True) is None:
+                            raise AuthzError("本人同意依据核验失败")
+                        pol = self.authz.upsert_policy(
+                            {
+                                "roles": [caller_r],
+                                "tools": [apr["tool"]],
+                                "subcommands": [ctx["subcommand"]] if ctx.get("subcommand") else [],
+                                "resources": res_obj,
+                                "mode": "auto",
+                                "note": f"来自审批 {apr['id']} 长期放行",
+                            },
+                            cfg=load_config(self.config_override),
+                            roles_store=self.roles,
+                            tools_store=self.tools,
+                            config_override=self.config_override,
+                        )
+                        rule_note = f"；已新增长期授权策略 {pol['id']}（{format_policy_brief(pol)}）。"
+                    except AuthzError as exc:
+                        rule_note = f"；但未建立长期授权（{exc}）。"
+            else:
+                apr_bools = set(apr.get("bool_params") or ())
+                te_bools = set(te.get("bool_params") or ())
+                bool_mismatch = bool(te) and (te_bools != apr_bools)
+                free_expanded = bool(te) and bool(set(te.get("free_params") or ()) - set(apr.get("free_params") or ()))
+                declared = list(dict.fromkeys([*(apr.get("declared_params") or ()), *(te.get("params") or ())]))
+                path_p = list(dict.fromkeys([*(apr.get("path_params") or ()), *(te.get("path_params") or ())]))
+                bool_p = list(dict.fromkeys([*(apr.get("bool_params") or ()), *(te.get("bool_params") or ())]))
+                free_p = list(apr.get("free_params") or ())
+                dir_opts = self._approval_dir_options(apr) if directory_scope else {}
+                try:
+                    if bool_mismatch:
+                        raise ApprovalError("工具布尔开关定义已更新，请重新触发审批或使用 approvals add 显式写入")
+                    if free_expanded:
+                        raise ApprovalError("工具自由参数定义已更新，请重新触发审批或使用 approvals add 显式写入")
+                    draft = build_rule_from_approval(
+                        apr, declared_params=declared, path_params=path_p, free_params=free_p, bool_params=bool_p,
+                        directory_scope=bool(directory_scope), custom_dir=custom_dir, **dir_opts,
+                    )
+                    self.feishu.record_approval_evidence(ev_id, tool=apr["tool"], sender_id=sender_id or oid, excerpt=evidence_text or ("同意并按目录长期放行" if directory_scope else "同意并以后这类不再问"),
+                                                         kind="message", chat_id=chat_id, approval_id=apr["id"])
+                    verified = self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True)
+                    if verified is None:
+                        raise ApprovalError("本人同意依据核验失败")
+                    rule = self.approvals.add(draft["scope"], draft["match"], evidence=verified, irreversible_notify=draft["irreversible_notify"])
+                    rule_note = f"；已记下第 {rule['id']} 条长期授权：{rule['scope']}｜条件：{format_match_brief(rule['match'])}｜不可逆每次告知：{'是' if rule['irreversible_notify'] else '否'}。如不同意可回复「撤销第 {rule['id']} 条」。"
+                except ApprovalError as exc:
+                    rule_note = f"；但未建立长期授权（{exc}）。"
 
         if isinstance(apr.get("job_spec"), dict):
             try:
-                job = self.jobs.submit_from_approval(apr)
+                job_env = None
+                te_job = self.tools.get_tool(apr["tool"]) or {"name": apr["tool"], "write_tool": bool(apr.get("write_tool")), "outward": True, "authz_managed": bool(apr.get("authz_managed"))}
+                if apr.get("authz_managed") or is_authz_managed_tool(te_job, config_override=self.config_override):
+                    caller_job = apr.get("caller_role") or "user"
+                    az_rechk = evaluate_authz(
+                        te_job, list(apr.get("args") or ()), caller_role=caller_job, is_owner=(caller_job == "user"),
+                        authz_store=self.authz, roles_store=self.roles,
+                        state_base=self.base, config_override=self.config_override,
+                    )
+                    if az_rechk["decision"] == "deny" and az_rechk.get("hard_guard"):
+                        self.tools.mark_approval_launched(apr["id"], error=az_rechk["reason"])
+                        msg = f"已拦截后台作业「{apr['tool']}」（{apr['id']}）：{az_rechk['reason']}{rule_note}"
+                        self.feishu.send(reply_key, msg)
+                        return {"ok": False, "status": 403, "decision": "denied", "id": apr["id"], "message": msg} if return_result else None
+                    job_env = {"DUDU_KERNEL_PROXIED": "1", "DUDU_CALLER_ROLE": str(caller_job), "DUDU_STATE": str(self.base)}
+                    if self.config_override is not None:
+                        job_env["DUDU_CONFIG"] = str(self.config_override)
+                    if apr.get("task_id"):
+                        job_env["DUDU_CALLER_TASK_ID"] = str(apr["task_id"])
+                job = self.jobs.submit_from_approval(apr, extra_env=job_env)
                 self.tools.mark_approval_launched(apr["id"], job_id=job["id"])
-                self.feishu.send(
-                    reply_key,
-                    f"已同意对外工具「{apr['tool']}」（{apr['id']}），已启动后台托管作业 {job['id']}（状态：{job.get('status')}，退出后自动回调结果）{rule_note}",
-                )
+                msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），已启动后台托管作业 {job['id']}（状态：{job.get('status')}，退出后自动回调结果）{rule_note}"
+                self.feishu.send(reply_key, msg)
             except (JobError, OSError, ValueError) as exc:
                 self.tools.mark_approval_launched(apr["id"], error=str(exc))
-                self.feishu.send(reply_key, f"已同意对外工具「{apr['tool']}」（{apr['id']}），但启动后台托管作业失败：{exc}{rule_note}")
+                msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），但启动后台托管作业失败：{exc}{rule_note}"
+                self.feishu.send(reply_key, msg)
             self.wake()
-            return
+            return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg} if return_result else None
 
         if rule_note:
-            self.feishu.send(reply_key, f"已同意对外工具「{apr['tool']}」（{apr['id']}），开始执行{rule_note}")
+            msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），开始执行{rule_note}"
+            self.feishu.send(reply_key, msg)
         else:
-            self.feishu.send(reply_key, f"已同意对外工具「{apr['tool']}」（{apr['id']}），开始执行…")
+            msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），开始执行…"
+            self.feishu.send(reply_key, msg)
 
         def _exec():
             res = self.tools.execute_approved(apr)
@@ -1209,6 +1292,67 @@ class Kernel:
         with self._active_lock:
             self._outward_threads.append(t)
         t.start()
+        return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg} if return_result else None
+
+    def _handle_board_http_action(self, path, payload):
+        body = payload if isinstance(payload, dict) else {}
+        cfg = load_config(self.config_override)
+        owner_oid = str((cfg.get("owner") or {}).get("open_id") or "").strip()
+        if path == "/api/board/approvals/decide":
+            dec = str(body.get("decision") or "").strip().lower()
+            now_tag = int(float(self.wall_clock()) * 1000)
+            if dec == "reject_all":
+                return self._handle_reject_all_pending(reply_key=f"board-reject-all-{now_tag}", return_result=True)
+            apr_id = str(body.get("id") or "").strip()
+            if not apr_id:
+                raise ValueError("缺少审批申请编号（id）")
+            if dec == "approve_once":
+                return self._handle_outward_decision(apr_id, approve=True, reply_key=f"board-apr-{apr_id}-{now_tag}", return_result=True)
+            if dec == "approve_always":
+                return self._handle_outward_decision(
+                    apr_id, approve=True, always=True, evidence_id=f"board-ev-{apr_id}-{now_tag}",
+                    evidence_text="管理看板一键同意并长期放行", sender_id=owner_oid or "board_owner",
+                    reply_key=f"board-apr-{apr_id}-{now_tag}", return_result=True,
+                )
+            if dec == "approve_dir":
+                custom_dir = str(body.get("custom_dir") or "").strip() or None
+                return self._handle_outward_decision(
+                    apr_id, approve=True, always=True, directory_scope=True, custom_dir=custom_dir,
+                    evidence_id=f"board-ev-{apr_id}-{now_tag}",
+                    evidence_text="管理看板一键按目录长期放行", sender_id=owner_oid or "board_owner",
+                    reply_key=f"board-apr-{apr_id}-{now_tag}", return_result=True,
+                )
+            if dec == "reject":
+                return self._handle_outward_decision(apr_id, approve=False, reply_key=f"board-apr-{apr_id}-{now_tag}", return_result=True)
+            raise ValueError(f"不支持的审批操作：{dec}")
+
+        if path == "/api/board/authz/upsert":
+            pol = self.authz.upsert_policy(body, cfg=cfg, roles_store=self.roles, tools_store=self.tools, config_override=self.config_override)
+            msg = f"已保存并立即生效：{format_policy_brief(pol)}"
+            if is_paired(cfg):
+                self.feishu.send(f"authz-upsert-{pol['id']}-{int(pol['updated_at'] * 1000)}", f"【纯告知｜权限变更｜看板】\n{msg}")
+            return {"ok": True, "policy": pol, "message": msg}
+
+        if path == "/api/board/authz/revoke":
+            kind = str(body.get("kind") or "policy").strip().lower()
+            reason = str(body.get("reason") or "管理看板一键撤权").strip()[:120]
+            if kind == "standing":
+                raw_id = body.get("id")
+                if isinstance(raw_id, bool) or not (isinstance(raw_id, int) or (isinstance(raw_id, str) and raw_id.strip().isdigit())):
+                    raise ValueError("无效的长期授权编号")
+                rid = int(raw_id) if isinstance(raw_id, int) else int(raw_id.strip())
+                rule, changed = self.approvals.revoke(rid, reason=reason)
+                msg = f"已撤销第 {rule['id']} 条长期授权：{rule['scope']}" if changed else f"第 {rule['id']} 条长期授权此前已撤销。"
+                if changed and is_paired(cfg):
+                    self.feishu.send(f"approval-revoked-{rule['id']}", f"【纯告知｜权限变更｜看板】\n{msg}")
+                return {"ok": True, "rule": rule, "changed": changed, "message": msg}
+            res = self.authz.revoke_policy(body.get("id"), reason=reason, cfg=cfg)
+            msg = f"已撤销授权策略 {res['id']}（立即生效，无授权调用将被拒绝）。"
+            if is_paired(cfg):
+                self.feishu.send(f"authz-revoked-{res['id']}-{int(res['revoked_at'] * 1000)}", f"【纯告知｜权限变更｜看板】\n{msg}")
+            return {"ok": True, "revoked": res, "message": msg}
+
+        raise ValueError(f"未知的看板操作路径：{path}")
 
     def _authenticate_ipc(self, body, peer_pid):
         """S1：令牌绑定 pgid；本机写操作须带 owner.key；无令牌连接仅允许只读操作。"""
@@ -1407,13 +1551,20 @@ class Kernel:
                     call_args.extend(["--allowed-wiki-spaces", ",".join(wiki_wl)])
                 elif not bool(policy.get("allow_all_feishu_docs", False)):
                     raise PermissionError("外部普通群未配置 allowed_wiki_spaces 白名单（且未显式开启 allow_all_feishu_docs），拒绝读取飞书文档")
-        if auth.get("role_read_only"):
+        role_obj_chk = self.roles.get_role(auth["role"]) if (auth.get("role") and auth["role"] != "user") else None
+        eff_ro = bool(auth.get("role_read_only") or (role_obj_chk and role_obj_chk.get("read_only")))
+        req_tool_obj = self.tools.get_tool(str(body.get("name") or "").strip())
+        if not auth.get("is_owner") and req_tool_obj is not None and is_authz_managed_tool(req_tool_obj, config_override=self.config_override):
+            _reject_privileged_tool_flags(call_args, "受控授权工具调用")
+        if eff_ro:
             tname = str(body.get("name") or "").strip()
             if tname == "lark-auth":
                 raise PermissionError("当前只读/外部群会话禁止触发飞书 OAuth 扫码授权")
             tool = self.tools.get_tool(tname)
             if tool is None:
                 raise PermissionError(f"只读角色未登记工具：{tname}")
+            if tool.get("write_tool"):
+                raise PermissionError(f"内核硬红线拦截：只读角色禁止调用写工具「{tname}」")
             if tool.get("outward") and not is_readonly_tool_call(tool, call_args):
                 raise PermissionError("只读角色禁止调用对外写操作工具")
             if tool.get("host_internal") and not (tool.get("host_readonly") or is_readonly_tool_call(tool, call_args)):
@@ -1426,6 +1577,7 @@ class Kernel:
                 raise PermissionError("一次性任务会话禁止调用宿主机状态修改工具")
             _reject_privileged_tool_flags(call_args, "一次性任务会话")
         plan = self.tools.plan_call(body.get("name"), call_args, caller_role=auth["role"],
+                                    role_read_only=eff_ro, is_owner=bool(auth.get("is_owner")),
                                     task_id=auth.get("task_id"), run_id=auth.get("run_id"), letter_id=auth.get("letter_id"), project=auth.get("project"))
         if plan.get("mode") == "pending_approval":
             apr = plan["approval"]
@@ -1805,17 +1957,27 @@ class Kernel:
             self._maybe_refresh_roster_async()
             return {"role": r, "text": f"已新增角色「{r['name']}」（底座：{r['backend']}）"}
 
-        def _roles_set(b, _a):
+        def _roles_set(b, a):
             ch, ops = b.get("changes") or {}, b.get("ops") or []
             if (not isinstance(ch, dict) or not ch) and (not isinstance(ops, list) or not ops):
                 raise RoleError("未提供需要修改的字段")
-            old_p = list((self.roles.get_role(b.get("name")) or {}).get("projects") or [])
+            cur_role = self.roles.get_role(b.get("name")) or {}
+            if not a.get("is_owner") and cur_role.get("read_only"):
+                touching_ro = ("read_only" in ch) or any(
+                    isinstance(op, dict) and op.get("field") == "read_only" for op in ops
+                )
+                if touching_ro:
+                    raise PermissionError("修改或解除只读角色（read_only=true）仅允许本人在宿主机终端操作")
+            old_p = list(cur_role.get("projects") or [])
             r = self.roles.set_role(b.get("name"), ops=ops, **ch)
             self._sync_role_projects(r["name"], old_p, r.get("projects") or [])
             self._maybe_refresh_roster_async()
             return {"role": r, "text": f"已更新角色「{r['name']}」（底座：{r['backend']}）"}
 
-        def _roles_remove(b, _a):
+        def _roles_remove(b, a):
+            cur_role = self.roles.get_role(b.get("name")) or {}
+            if not a.get("is_owner") and cur_role.get("read_only"):
+                raise PermissionError("移除只读角色（read_only=true）仅允许本人在宿主机终端操作")
             victim, tr = self.roles.remove_role(b.get("name"), mailbox=self.mailbox)
             self.projects.unlink_role_everywhere(victim["name"])
             if tr:
@@ -1900,6 +2062,17 @@ class Kernel:
             if mode == "local" and not a.get("is_owner"):
                 raise PermissionError(f"工具「{tname}」为 sandbox_ok 本地工具，不允许非宿主机调用方提权为后台宿主作业")
             call_args = _validate_extra_args(b.get("args") or [])
+            role_obj_chk = self.roles.get_role(a["role"]) if (a.get("role") and a["role"] != "user") else None
+            eff_ro = bool(a.get("role_read_only") or (role_obj_chk and role_obj_chk.get("read_only")))
+            if not a.get("is_owner") and (eff_ro or a.get("is_task") or is_authz_managed_tool(tool, config_override=self.config_override)):
+                _reject_privileged_tool_flags(call_args, "后台作业提交")
+            az_res = evaluate_authz(
+                tool, call_args, caller_role=a["role"], role_read_only=eff_ro, is_owner=bool(a.get("is_owner")),
+                authz_store=self.authz, roles_store=self.roles,
+                state_base=self.base, config_override=self.config_override,
+            )
+            if az_res["decision"] == "deny":
+                raise PermissionError(az_res["reason"])
             if mode == "host_internal":
                 validate_host_internal_call(tool, call_args, state_base=self.base, config_override=self.config_override)
             mg, mm, norm_gate, sd_at, ss = validate_job_options(
@@ -1919,10 +2092,19 @@ class Kernel:
             title = str(b.get("title") or (parent_lt.get("title") if isinstance(parent_lt, dict) else "") or tname).strip()
             strip_proxy = bool(tool.get("strip_proxy")) or tname.startswith("perception-")
             strip_secrets = not tool.get("needs_credentials") and not tool.get("outward")
+            job_env = dict(tool.get("env") or {})
+            if is_authz_managed_tool(tool, config_override=self.config_override):
+                job_env["DUDU_KERNEL_PROXIED"] = "1"
+                job_env["DUDU_CALLER_ROLE"] = str(a["role"] or "")
+                job_env["DUDU_STATE"] = str(self.base)
+                if self.config_override is not None:
+                    job_env["DUDU_CONFIG"] = str(self.config_override)
+                if a.get("task_id"):
+                    job_env["DUDU_CALLER_TASK_ID"] = str(a["task_id"])
             common_kw = dict(
                 owner_role=owner_obj["name"], callback_role=owner_obj["name"], report_to=rt,
                 tool_name=tname, command=list(tool["command"]), args=call_args,
-                cwd=tool.get("cwd") or "", env=tool.get("env") or {},
+                cwd=tool.get("cwd") or "", env=job_env,
                 strip_proxy=strip_proxy, strip_secrets=strip_secrets, title=title, project=proj,
                 mutex_groups=mg, mutex_mode=mm,
                 gate=norm_gate or None, soft_deadline=(b.get("soft_deadline") if is_rel_sd else sd_at),
@@ -1933,13 +2115,16 @@ class Kernel:
             )
             call_id = self.tools.next_call_id()
             matched_apr = None
-            if mode == "outward" and not is_readonly_tool_call(tool, call_args):
+            need_job_approval = (az_res["decision"] == "approve") or (
+                az_res["decision"] == "fallback" and mode == "outward" and not is_readonly_tool_call(tool, call_args)
+            )
+            if az_res["decision"] == "fallback" and mode == "outward" and not is_readonly_tool_call(tool, call_args):
                 matched_apr = self.approvals.find_match(
                     tname, call_args, caller_role=a["role"],
                     declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())],
                     bool_params=tool.get("bool_params") or (), path_params=tool.get("path_params") or (),
                 )
-                if matched_apr is None:
+            if need_job_approval and matched_apr is None:
                     job_spec = {
                         "callback_role": owner_obj["name"], "report_to": rt, "title": title,
                         "mutex_groups": mg, "mutex_mode": mm,
@@ -1954,6 +2139,7 @@ class Kernel:
                         tool, [*tool["command"], *call_args], args=call_args, call_id=call_id,
                         caller_role=a["role"], task_id=a.get("task_id"), run_id=a.get("run_id"),
                         letter_id=a.get("letter_id"), project=proj, job_spec=job_spec,
+                        policy_id=az_res.get("rule_id"),
                     )
                     self.tools.log_call(self.tools._rec(
                         call_id=call_id, tool=tname, mode="job_outward", status="pending_approval",
@@ -1976,6 +2162,7 @@ class Kernel:
                     safe_apr["args"] = safe_args
                     safe_apr["args_summary"] = (" ".join(str(x) for x in safe_args)[:239] + "…") if len(" ".join(str(x) for x in safe_args)) > 240 else (" ".join(str(x) for x in safe_args) if safe_args else "（无额外参数）")
                     return {"mode": "pending_approval", "approval": safe_apr, "text": f"后台作业「{tname}」需本人确认后启动（申请编号：{apr['id']}）。"}
+            if matched_apr is not None:
                 updated = self.approvals.record_use(matched_apr["id"]) or matched_apr
                 common_kw["approval_id"] = f"rule-{matched_apr['id']}"
                 if bool(updated.get("irreversible_notify") or tool.get("irreversible")):
@@ -2037,6 +2224,44 @@ class Kernel:
             job, changed = self.jobs.drain(jid, reason=b.get("reason") or f"{a['role']} 手动软止损")
             return {"job": public_job_view(job, include_command=False), "changed": changed, "text": f"已向后台作业 {jid} 发出协作式软止损信号（状态：{job.get('status')}）。" if changed else f"后台作业 {jid} 当前状态为 {job.get('status')}，未重复触发。"}
 
+        def _tools_add_guarded(b, a):
+            tn = str(b.get("name") or "").strip()
+            existing = self.tools.get_tool(tn) if tn else None
+            if not a.get("is_owner") and (
+                tn in ("git-readonly", "git-branch-mr", "feishu-doc-write", "meego-write")
+                or is_authz_managed_tool(existing or {"name": tn}, config_override=self.config_override)
+                or (existing and (existing.get("write_tool") or existing.get("outward")))
+            ):
+                raise PermissionError("修改内核受控授权工具或写/外发工具定义仅允许本人在宿主机终端操作")
+            r = self.tools.add_tool(
+                b.get("name"), command=b.get("command"), cwd=b.get("cwd") or "", description=b.get("description") or "",
+                sandbox_ok=b.get("sandbox_ok", False), host_internal=b.get("host_internal", False),
+                host_readonly=b.get("host_readonly", False), needs_credentials=b.get("needs_credentials", False),
+                outward=b.get("outward", False), irreversible=b.get("irreversible", False),
+                params=b.get("params") or [], path_params=b.get("path_params") or [],
+                bool_params=b.get("bool_params") or [], free_params=b.get("free_params") or [],
+                readonly_actions=b.get("readonly_actions") or [], allowed_subcommands=b.get("allowed_subcommands") or [],
+                int_ranges=b.get("int_ranges"), allowed_path_roots=b.get("allowed_path_roots") or [],
+                strip_proxy=b.get("strip_proxy", False),
+                write_tool=bool(b.get("write_tool", False)),
+                authz_managed=bool(b.get("authz_managed", False)),
+                tool_dirs=b.get("tool_dirs") or [], state_dirs=b.get("state_dirs") or [], env=b.get("env") or {},
+                timeout_seconds=b.get("timeout_seconds"),
+            )
+            return {"tool": r, "text": f"已登记工具「{r['name']}」"}
+
+        def _tools_remove_guarded(b, a):
+            tn = str(b.get("name") or "").strip()
+            existing = self.tools.get_tool(tn) if tn else None
+            if not a.get("is_owner") and (
+                tn in ("git-readonly", "git-branch-mr", "feishu-doc-write", "meego-write")
+                or is_authz_managed_tool(existing or {"name": tn}, config_override=self.config_override)
+                or (existing and (existing.get("write_tool") or existing.get("outward")))
+            ):
+                raise PermissionError("移除内核受控授权工具或写/外发工具仅允许本人在宿主机终端操作")
+            r = self.tools.remove_tool(b.get("name"))
+            return {"tool": r, "text": f"已移除工具「{r['name']}」"}
+
         def _job_cancel(b, a):
             jid = str(b.get("id") or "").strip()
             cur = self.jobs.get(jid)
@@ -2060,20 +2285,8 @@ class Kernel:
             "skills_remove": lambda b, _a: (lambda r: {"skill": r, "text": f"已移除技能「{r['name']}」"})(self.skills.remove_skill(b.get("name"))),
             "tools_list": lambda _b, _a: {"tools": self.tools.list_tools(), "text": self.tools.format_list()},
             "tool_meta": _tool_meta,
-            "tools_add": lambda b, _a: (lambda r: {"tool": r, "text": f"已登记工具「{r['name']}」"})(self.tools.add_tool(
-                b.get("name"), command=b.get("command"), cwd=b.get("cwd") or "", description=b.get("description") or "",
-                sandbox_ok=b.get("sandbox_ok", False), host_internal=b.get("host_internal", False),
-                host_readonly=b.get("host_readonly", False), needs_credentials=b.get("needs_credentials", False),
-                outward=b.get("outward", False), irreversible=b.get("irreversible", False),
-                params=b.get("params") or [], path_params=b.get("path_params") or [],
-                bool_params=b.get("bool_params") or [], free_params=b.get("free_params") or [],
-                readonly_actions=b.get("readonly_actions") or [], allowed_subcommands=b.get("allowed_subcommands") or [],
-                int_ranges=b.get("int_ranges"), allowed_path_roots=b.get("allowed_path_roots") or [],
-                strip_proxy=b.get("strip_proxy", False),
-                tool_dirs=b.get("tool_dirs") or [], state_dirs=b.get("state_dirs") or [], env=b.get("env") or {},
-                timeout_seconds=b.get("timeout_seconds"),
-            )),
-            "tools_remove": lambda b, _a: (lambda r: {"tool": r, "text": f"已移除工具「{r['name']}」"})(self.tools.remove_tool(b.get("name"))),
+            "tools_add": _tools_add_guarded,
+            "tools_remove": _tools_remove_guarded,
             "tool_plan": self._ipc_tool_plan,
             "tool_record": lambda b, a: {"recorded": True, "call_id": self.tools.record_local_result(
                 call_id=b.get("call_id"), tool=b.get("tool"), returncode=b.get("returncode", 0), duration_ms=b.get("duration_ms", 0),
@@ -2084,6 +2297,23 @@ class Kernel:
             "approvals_list": lambda b, _a: (lambda inc: {"rules": self.approvals.list_rules(include_revoked=inc), "text": self.approvals.format_list(include_revoked=inc)})(bool(b.get("include_revoked", False))),
             "approvals_show": lambda b, _a: {"rule": self.approvals.get(b.get("id")) or (_ for _ in ()).throw(ApprovalError(f"未找到第 {b.get('id')} 条长期授权")), "text": self.approvals.format_show(b.get("id"))},
             "approvals_add": self._ipc_approvals_add, "approvals_revoke": _apr_revoke, "approvals_tighten": _apr_tighten,
+            "authz_list": lambda b, _a: (lambda cfg_e, inc: {
+                "text": format_authz_list(cfg_e, self.authz, include_revoked=inc),
+                "policies": merge_effective_policies(cfg_e, self.authz, include_revoked=inc),
+            })(load_config(self.config_override), bool(b.get("include_revoked", False))),
+            "authz_check": lambda b, _a: (lambda tname, role, args_l: (
+                (lambda tool_e: (
+                    (lambda res: {**res, "text": f"决策：{res['decision']}｜规则：{res.get('rule_id') or '无'}｜说明：{res.get('reason') or ''}"})(
+                        evaluate_authz(tool_e, args_l, caller_role=role, is_owner=False, authz_store=self.authz, roles_store=self.roles, state_base=self.base, config_override=self.config_override)
+                    )
+                ))(self.tools.get_tool(tname) or (_ for _ in ()).throw(ValueError(f"未登记的工具：{tname}")))
+            ))(str(b.get("tool") or "").strip(), str(b.get("role") or "").strip(), list(b.get("args") or ())),
+            "authz_upsert": lambda b, _a: (lambda pol: {"policy": pol, "text": f"已保存并生效：{format_policy_brief(pol)}"})(
+                self.authz.upsert_policy(b.get("policy") or {}, cfg=load_config(self.config_override), roles_store=self.roles, tools_store=self.tools, config_override=self.config_override)
+            ),
+            "authz_revoke": lambda b, _a: (lambda r: {"revoked": r, "text": f"已撤销授权策略：{r['id']}"})(
+                self.authz.revoke_policy(b.get("id"), reason=str(b.get("reason") or "CLI 撤权"), cfg=load_config(self.config_override))
+            ),
             "config_get": lambda b, _a: (lambda r: {**r, "text": f"{r['key']} = {_fmt_cfg_val(r['value'])}" if r["key"] else json.dumps(r["value"], ensure_ascii=False, indent=2)})(get_config_value(b.get("key"), path=self.config_override)),
             "config_set": lambda b, _a: self._ipc_config_write("config_set", b),
             "config_rollback": lambda b, _a: self._ipc_config_write("config_rollback", b),
@@ -2105,14 +2335,15 @@ class Kernel:
             raise PermissionError("任务会话仅可调用 dudu tool")
         if auth.get("is_social") and op not in SOCIAL_ALLOWED_OPS:
             raise PermissionError("外部普通群只读模式仅可调用白名单只读工具与 dudu ask-owner")
-        if auth.get("role_read_only") and op not in ROLE_RO_ALLOWED_OPS:
+        live_role = self.roles.get_role(auth["role"]) if (auth.get("role") and auth["role"] != "user") else None
+        if (auth.get("role_read_only") or (live_role and live_role.get("read_only"))) and op not in ROLE_RO_ALLOWED_OPS:
             raise PermissionError("只读角色仅可查看状态及调用非对外受控工具")
         if auth.get("readonly_only"):
             if op not in READ_ONLY_OPS:
                 raise PermissionError(f"未携带有效会话令牌或本机 owner.key，拒绝写操作：{op}")
         else:
             if op in OWNER_ONLY_OPS and not auth.get("is_owner"):
-                raise PermissionError("dudu pair 仅允许本人在宿主机终端直接调用")
+                raise PermissionError(_OWNER_DENY_MSG.get(op, "仅允许本人在宿主机终端直接调用"))
             if op in _LEAD_DENY_MSG and not auth.get("lead"):
                 raise PermissionError(_LEAD_DENY_MSG[op])
         if (handler := self._ipc_handlers.get(op)) is None:

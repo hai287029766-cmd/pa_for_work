@@ -255,7 +255,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
              if role.get("lead") else "（部门不可修改授权、配置、项目挂靠、角色表或例行。）"),
         ]
     if registered_tools:
-        cmds.append("当前已登记工具：" + "、".join(f"{t['name']}({t['description'][:24]})" if t.get("description") else t["name"] for t in registered_tools[:12]))
+        cmds.append("当前已登记工具：" + "、".join(f"{t['name']}({t['description'][:24]})" if t.get("description") else t["name"] for t in registered_tools[:40]))
     parts.append("\n".join(cmds))
 
     output_style = "\n".join([
@@ -322,7 +322,7 @@ def build_task_prompt(task, *, stalled_retry=False, registered_tools=()):
         scope = "你正在沙箱隔离的一次性任务会话中工作，只能在当前工作目录写入文件，严禁访问凭据或内核目录。"
     parts.append("\n".join(hdr) + "\n\n" + scope)
     if registered_tools:
-        parts.append("\n".join([f"可用已登记工具（通过 `{BIN_DIR / 'dudu'} tool <工具名> [参数…]` 调用）：", *(f"- {t['name']}" + (f"：{t['description']}" if t.get("description") else "") for t in registered_tools[:12])]))
+        parts.append("\n".join([f"可用已登记工具（通过 `{BIN_DIR / 'dudu'} tool <工具名> [参数…]` 调用）：", *(f"- {t['name']}" + (f"：{t['description']}" if t.get("description") else "") for t in registered_tools[:40])]))
     parts.extend([
         "任务说明：\n" + str(task.get("text") or ""),
         "完成后直接用简洁中文回报结构化结论（核心结论、变更文件/分支与 SHA、实际执行的验证命令与结果、遗留风险），不写过程流水账、不使用 emoji、不输出 Markdown 管道表格、不虚报未执行的验证。",

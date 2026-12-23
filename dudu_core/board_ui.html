@@ -507,6 +507,149 @@ button {
   border-radius: 5px;
 }
 
+.btn-danger-outline {
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+  background: transparent;
+}
+
+.btn-danger-outline:hover {
+  background: var(--status-danger);
+  color: #FFFFFF;
+}
+
+.btn-sm-touch {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+.apr-action-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.choice-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.choice-chip:hover {
+  border-color: var(--accent-primary);
+  color: var(--text-primary);
+}
+
+.choice-chip.active {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #FFFFFF;
+}
+
+[data-theme="dark"] .choice-chip.active {
+  color: #0F1012;
+}
+
+.choice-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.grant-builder {
+  padding: 14px 15px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.grant-step-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.authz-input {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.authz-policy-card {
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.authz-policy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mode-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.toast-bar {
+  position: fixed;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 24px));
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: var(--hero-bg);
+  color: var(--hero-text);
+  border: 1px solid var(--hero-border);
+  box-shadow: var(--hero-shadow);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.toast-bar.is-error {
+  background: var(--status-danger);
+  border-color: var(--status-danger);
+  color: #FFFFFF;
+}
+
 /* ==================== L2 Asymmetric Hero + Unified 3-Col Strip ==================== */
 .hero-band {
   display: grid;
@@ -2026,22 +2169,46 @@ table.data-table {
 
 @media (max-width: 767px) {
   .topbar-inner {
-    padding: 8px 14px;
+    padding: 8px 12px;
+    gap: 8px;
+  }
+  #nav-tabs {
+    order: 3;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  #nav-tabs .seg-btn {
+    justify-content: center;
+    min-height: 40px;
+    padding: 6px 4px;
+    font-size: 12.5px;
+  }
+  .topbar-controls {
+    gap: 6px;
+  }
+  .refresh-group {
+    height: 34px;
+    padding: 2px 6px;
+  }
+  .icon-btn {
+    width: 34px;
+    height: 34px;
   }
   .main-shell {
-    padding: 14px 14px 36px;
+    padding: 12px 12px calc(44px + env(safe-area-inset-bottom, 0px));
   }
   .hero-card {
-    padding: 16px;
+    padding: 14px;
   }
   .hero-number {
-    font-size: 38px;
+    font-size: 36px;
   }
   .metrics-strip {
     grid-template-columns: minmax(0, 1fr);
   }
   .strip-col {
-    padding: 14px 16px;
+    padding: 14px 14px;
   }
   .strip-col + .strip-col {
     border-left: none;
@@ -2052,10 +2219,12 @@ table.data-table {
     align-items: stretch;
     gap: 10px;
     border-bottom: none;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
   }
   .filter-tabs {
     border-bottom: 1px solid var(--border-default);
+    overflow-x: auto;
+    gap: 16px;
   }
   .filter-tools-right {
     width: 100%;
@@ -2066,28 +2235,87 @@ table.data-table {
   .ghost-select {
     max-width: 100%;
     flex: 1 1 140px;
+    min-height: 40px;
+    font-size: 16px;
   }
   .search-wrap {
     width: 100%;
     flex: 1 1 100%;
     min-width: 0;
   }
+  .search-input, .authz-input, .poll-select {
+    font-size: 16px;
+    min-height: 40px;
+  }
+  .btn-sm-touch, .choice-chip {
+    min-height: 42px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+  .apr-action-row .btn {
+    flex: 1 1 calc(50% - 6px);
+    justify-content: center;
+  }
   .role-card {
     padding: 12px 13px;
     gap: 10px;
   }
   .role-time-col {
-    min-width: 60px;
+    min-width: 56px;
   }
   .right-rail {
-    padding: 14px;
+    padding: 13px;
+  }
+  .panel-header {
+    flex-wrap: wrap;
   }
   .drawer {
     width: 100vw;
     max-width: 100vw;
   }
+  .drawer-body {
+    padding: 14px 14px calc(32px + env(safe-area-inset-bottom, 0px));
+  }
   .mini-usage-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  table.mobile-stack-table thead {
+    display: none;
+  }
+  table.mobile-stack-table,
+  table.mobile-stack-table tbody,
+  table.mobile-stack-table tr,
+  table.mobile-stack-table td {
+    display: block;
+    width: 100%;
+  }
+  table.mobile-stack-table tr {
+    border-bottom: 1px solid var(--border-strong);
+    padding: 8px 12px;
+  }
+  table.mobile-stack-table tr:last-child {
+    border-bottom: none;
+  }
+  table.mobile-stack-table td {
+    border-bottom: none;
+    padding: 4px 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: right;
+    word-break: break-word;
+  }
+  table.mobile-stack-table td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-align: left;
+    flex-shrink: 0;
+  }
+  table.mobile-stack-table td.num-col {
+    text-align: right;
   }
 }
 
@@ -2116,7 +2344,7 @@ table.data-table {
       <div class="brand">
         <span class="brand-mark" id="brand-icon" aria-hidden="true"></span>
         <span class="brand-title" id="brand-title">Dudu 指挥台</span>
-        <span class="pill">只读</span>
+        <span class="pill">可审批</span>
         <span class="pill" id="demo-pill" hidden>演示数据</span>
       </div>
 
@@ -3448,7 +3676,25 @@ table.data-table {
       recent_tools: recentTools,
       pending_approvals: pendingApprovals,
       standing_approvals: standingApprovals,
-      active_approvals_count: 3
+      active_approvals_count: 3,
+      authz: {
+        policies: [
+          { id: "mock-rd-mr", roles: ["研发部"], tools: ["git-branch-mr"], subcommands: [], resources: { repos: ["@sample_repos"] }, mode: "auto", note: "研发部受控分支与开 MR", source: "config", revoked: false, updated_text: tStr(120) },
+          { id: "mock-doc-w", roles: ["@all_workers"], tools: ["feishu-doc-write"], subcommands: [], resources: { feishu_space: "personal" }, mode: "auto", note: "干活部门私人云文档写", source: "config", revoked: false, updated_text: tStr(120) },
+          { id: "mock-mg-w", roles: ["评测总监", "工单管家"], tools: ["meego-write"], subcommands: [], resources: { meego_spaces: ["@space_alpha"] }, mode: "auto", note: "测试空间建单改派视图", source: "config", revoked: false, updated_text: tStr(120) }
+        ],
+        active_count: 3,
+        excluded_worker_roles: ["交际花", "私聊托管"],
+        repo_groups: [{ id: "@sample_repos", name: "sample_repos", count: 8, sample: ["org/service-a", "org/service-b"] }],
+        meego_groups: [{ id: "@space_alpha", name: "space_alpha", values: ["space_alpha"] }],
+        catalog: [
+          { name: "git-branch-mr", label: "代码提交/推特性分支/开MR", resource_kind: "repo", write_tool: true, authz_managed: true, subcommands: ["commit", "push", "mr-create", "mr-update"], registered: true },
+          { name: "git-readonly", label: "代码仓只读查仓", resource_kind: "repo", write_tool: false, authz_managed: true, subcommands: ["status", "log", "diff", "show"], registered: true },
+          { name: "feishu-doc-write", label: "私人飞书云文档写", resource_kind: "feishu_space", write_tool: true, authz_managed: true, subcommands: ["create", "update", "insert-image", "readback"], registered: true },
+          { name: "meego-write", label: "Meego 建单/改派/字段/视图", resource_kind: "meego_space", write_tool: true, authz_managed: true, subcommands: ["create", "reassign", "update-fields", "view-add", "view-remove"], registered: true }
+        ],
+        roles: agents.map(function (a) { return { name: a.profile.name, lead: Boolean(a.profile.lead), read_only: Boolean(a.profile.name === "私聊托管" || a.profile.name === "交际花") }; })
+      }
     };
   }
 
@@ -3504,6 +3750,11 @@ table.data-table {
     uncardedSearch: "",
     usageSearch: "",
     showRevokedApprovals: true,
+    authzRoleFilter: "all",
+    showGrantBuilder: false,
+    grantForm: { roles: [], tool: "git-branch-mr", repos: "", spaces: "", mode: "auto", note: "" },
+    confirmRejectAllUntil: 0,
+    toast: null,
     toolSearch: "",
     snapshot: null,
     snapshotReceivedAt: Date.now(),
@@ -3511,6 +3762,65 @@ table.data-table {
     errorBanner: null,
     drawer: null
   };
+
+  let toastTimerId = null;
+  function showToast(msg, isError) {
+    let el = document.getElementById("dudu-toast");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "dudu-toast";
+      el.className = "toast-bar";
+      document.body.appendChild(el);
+    }
+    el.textContent = String(msg || "");
+    el.className = "toast-bar" + (isError ? " is-error" : "");
+    el.hidden = false;
+    window.clearTimeout(toastTimerId);
+    toastTimerId = window.setTimeout(function () { el.hidden = true; }, 3800);
+  }
+
+  async function postBoardAction(endpoint, body) {
+    if (state.mode === "mock") {
+      if (state.snapshot) {
+        if (endpoint === "/api/board/approvals/decide") {
+          if (body.decision === "reject_all") state.snapshot.pending_approvals = [];
+          else state.snapshot.pending_approvals = (state.snapshot.pending_approvals || []).filter(function (p) { return p.id !== body.id; });
+        } else if (endpoint === "/api/board/authz/upsert" && state.snapshot.authz) {
+          const list = state.snapshot.authz.policies || [];
+          const id = body.id || ("mock-" + Math.random().toString(16).slice(2, 8));
+          const idx = list.findIndex(function (x) { return x.id === id; });
+          const next = Object.assign({ id: id, source: "runtime", revoked: false, updated_text: fmtBjTime(Date.now() / 1000) }, body);
+          if (idx >= 0) list[idx] = next; else list.unshift(next);
+          state.snapshot.authz.policies = list;
+        } else if (endpoint === "/api/board/authz/revoke") {
+          if (body.kind === "standing") {
+            (state.snapshot.standing_approvals || []).forEach(function (r) { if (String(r.id) === String(body.id)) r.revoked = true; });
+          } else if (state.snapshot.authz) {
+            (state.snapshot.authz.policies || []).forEach(function (p) { if (p.id === body.id) p.revoked = true; });
+          }
+        }
+      }
+      showToast("演示模式已模拟执行操作");
+      renderAll();
+      return { ok: true };
+    }
+    try {
+      const headers = { "Content-Type": "application/json", "Accept": "application/json" };
+      if (authToken) headers["X-Dudu-Token"] = authToken;
+      const resp = await fetch(endpoint, { method: "POST", headers: headers, credentials: "same-origin", body: JSON.stringify(body || {}) });
+      const data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok || data.ok === false) {
+        showToast(data.error || data.message || ("操作失败（HTTP " + resp.status + "）"), true);
+        return { ok: false };
+      }
+      showToast(data.message || "已生效", false);
+      await loadSnapshot();
+      return data;
+    } catch (_) {
+      showToast("请求失败，请检查网络或守护进程状态", true);
+      return { ok: false };
+    }
+  }
 
   let pollTimerId = null;
   let tickerTimerId = null;
@@ -4674,11 +4984,117 @@ table.data-table {
                 '<span class="tnum text-muted" style="font-size:12px">' + escapeHtml(fmtBjTime(p.created_at)) + '</span>' +
               '</div>' +
               (cmdTxt ? '<div style="margin-bottom:6px"><span class="code-chip">' + escapeHtml(cmdTxt) + '</span></div>' : '') +
-              '<div style="font-size:12px;color:var(--text-secondary)">只读提示：请移步飞书私聊回复 <span class="mono">/同意 ' + escapeHtml(p.id || "") + '</span> 或 <span class="mono">/拒绝 ' + escapeHtml(p.id || "") + '</span>（点击查看并复制口令）</div>' +
+              '<div class="apr-action-row" data-stop-prop="1">' +
+                '<button type="button" class="btn btn-primary btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="approve_once">同意本次</button>' +
+                '<button type="button" class="btn btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="approve_always">同意并长期放行</button>' +
+                (p.has_dir_targets ? '<button type="button" class="btn btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="approve_dir">按目录长期放行</button>' : '') +
+                '<button type="button" class="btn btn-danger-outline btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="reject">拒绝</button>' +
+              '</div>' +
             '</div>'
           );
         }).join("")
       : '<div class="empty-state" style="padding:18px">暂无待本人确认的对外动作</div>';
+
+    const authz = snap.authz || { policies: [], active_count: 0, catalog: [], roles: [], repo_groups: [], meego_groups: [] };
+    const azPolsAll = Array.isArray(authz.policies) ? authz.policies : [];
+    const azPolsShown = azPolsAll.filter(function (pol) {
+      if (!state.showRevokedApprovals && pol.revoked) return false;
+      if (state.authzRoleFilter === "all") return true;
+      return (pol.roles || []).indexOf(state.authzRoleFilter) !== -1 || (pol.roles || []).indexOf("@all_workers") !== -1;
+    });
+    const azRoles = Array.isArray(authz.roles) && authz.roles.length ? authz.roles : (snap.agents || []).map(function (a) { return { name: a.profile.name, read_only: false, lead: Boolean(a.profile.lead) }; });
+    const azCatalog = Array.isArray(authz.catalog) ? authz.catalog : [];
+    const selToolMeta = azCatalog.find(function (c) { return c.name === state.grantForm.tool; }) || azCatalog[0] || { name: "git-branch-mr", resource_kind: "repo" };
+
+    const roleFilterHtml = '<div class="chip-grid" style="margin-bottom:10px">' +
+      '<button type="button" class="choice-chip' + (state.authzRoleFilter === "all" ? " active" : "") + '" data-action="authz-filter-role" data-role="all">全部</button>' +
+      azRoles.map(function (r) {
+        return '<button type="button" class="choice-chip' + (state.authzRoleFilter === r.name ? " active" : "") + '" data-action="authz-filter-role" data-role="' + escapeHtml(r.name) + '">' + escapeHtml(r.name) + (r.read_only ? " (只读)" : "") + '</button>';
+      }).join("") + '</div>';
+
+    const resourcePresetHtml = (function () {
+      const kind = selToolMeta.resource_kind || "none";
+      if (kind === "feishu_space") {
+        return '<div class="chip-grid"><button type="button" class="choice-chip active" disabled>个人云空间（强制 --as user，禁 Wiki 与外分享）</button></div>';
+      }
+      if (kind === "repo") {
+        const gChips = (authz.repo_groups || []).map(function (g) {
+          const on = state.grantForm.repos.split(",").map(function (s) { return s.trim(); }).indexOf(g.id) !== -1;
+          return '<button type="button" class="choice-chip' + (on ? " active" : "") + '" data-action="grant-toggle-repo" data-repo="' + escapeHtml(g.id) + '">' + escapeHtml(g.id) + ' (' + escapeHtml(g.count) + '仓)</button>';
+        }).join("");
+        return '<div class="chip-grid" style="margin-bottom:6px">' + gChips + '</div>' +
+          '<input type="text" class="authz-input" id="grant-repos-input" value="' + escapeHtml(state.grantForm.repos) + '" placeholder="仓库组或路径，逗号分隔（如 @sample_repos 或 org/repo）">';
+      }
+      if (kind === "meego_space") {
+        const mChips = (authz.meego_groups || []).map(function (g) {
+          const on = state.grantForm.spaces.split(",").map(function (s) { return s.trim(); }).indexOf(g.id) !== -1;
+          return '<button type="button" class="choice-chip' + (on ? " active" : "") + '" data-action="grant-toggle-space" data-space="' + escapeHtml(g.id) + '">' + escapeHtml(g.id) + '</button>';
+        }).join("");
+        return '<div class="chip-grid" style="margin-bottom:6px">' + mChips + '</div>' +
+          '<input type="text" class="authz-input" id="grant-spaces-input" value="' + escapeHtml(state.grantForm.spaces) + '" placeholder="Meego 空间组或 key（逗号分隔）">';
+      }
+      return '<div class="text-muted" style="font-size:12px">该能力无需额外资源组（沿用插件内白名单护栏）</div>';
+    })();
+
+    const grantBuilderHtml = state.showGrantBuilder ? (
+      '<div class="grant-builder" style="margin-bottom:12px">' +
+        '<div><div class="grant-step-label">1. 选择角色（可多选，只读角色硬禁写工具）</div><div class="chip-grid">' +
+          '<button type="button" class="choice-chip' + (state.grantForm.roles.indexOf("@all_workers") !== -1 ? " active" : "") + '" data-action="grant-toggle-role" data-role="@all_workers">全部干活部门(排除只读)</button>' +
+          azRoles.map(function (r) {
+            const dis = r.read_only && selToolMeta.write_tool;
+            const on = state.grantForm.roles.indexOf(r.name) !== -1;
+            return '<button type="button" class="choice-chip' + (on ? " active" : "") + '" data-action="grant-toggle-role" data-role="' + escapeHtml(r.name) + '"' + (dis ? " disabled" : "") + '>' + escapeHtml(r.name) + (r.read_only ? " · 只读锁定" : "") + '</button>';
+          }).join("") +
+        '</div></div>' +
+        '<div><div class="grant-step-label">2. 选择受控能力</div><div class="chip-grid">' +
+          azCatalog.map(function (tc) {
+            return '<button type="button" class="choice-chip' + (selToolMeta.name === tc.name ? " active" : "") + '" data-action="grant-pick-tool" data-tool="' + escapeHtml(tc.name) + '">' + escapeHtml(tc.label) + '</button>';
+          }).join("") +
+        '</div></div>' +
+        '<div><div class="grant-step-label">3. 选择资源范围</div>' + resourcePresetHtml + '</div>' +
+        '<div><div class="grant-step-label">4. 选择审批模式</div><div class="chip-grid">' +
+          [["auto", "自动免审"], ["approve", "每次审批"], ["deny", "明确拒绝"]].map(function (pair) {
+            return '<button type="button" class="choice-chip' + (state.grantForm.mode === pair[0] ? " active" : "") + '" data-action="grant-pick-mode" data-mode="' + pair[0] + '">' + pair[1] + '</button>';
+          }).join("") +
+        '</div></div>' +
+        '<input type="text" class="authz-input" id="grant-note-input" value="' + escapeHtml(state.grantForm.note) + '" placeholder="可选备注（如：首批开通）">' +
+        '<div class="apr-action-row">' +
+          '<button type="button" class="btn btn-primary btn-sm-touch" data-action="grant-submit">保存并立即生效</button>' +
+          '<button type="button" class="btn btn-sm-touch" data-action="toggle-grant-builder">取消</button>' +
+        '</div>' +
+      '</div>'
+    ) : "";
+
+    const azPolicyCardsHtml = azPolsShown.length ? azPolsShown.map(function (pol) {
+      const resParts = [];
+      const res = pol.resources || {};
+      if (Array.isArray(res.repos) && res.repos.length) resParts.push("仓：" + res.repos.join("、"));
+      if (Array.isArray(res.meego_spaces) && res.meego_spaces.length) resParts.push("空间：" + res.meego_spaces.join("、"));
+      if (res.feishu_space) resParts.push("飞书：" + (res.feishu_space === "personal" ? "个人云空间" : res.feishu_space));
+      const modeLbl = pol.mode === "auto" ? "自动免审" : (pol.mode === "approve" ? "每次审批" : "明确拒绝");
+      return (
+        '<div class="authz-policy-card">' +
+          '<div class="authz-policy-head">' +
+            '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+              '<span class="dot ' + (pol.revoked ? "dot-idle" : (pol.mode === "deny" ? "dot-danger" : (pol.mode === "approve" ? "dot-warn dot-static" : "dot-running dot-static"))) + '"></span>' +
+              '<strong>' + escapeHtml((pol.roles || []).join("、")) + '</strong>' +
+              '<span class="code-chip">' + escapeHtml((pol.tools || []).join("、")) + '</span>' +
+              '<span class="tag">' + escapeHtml(pol.revoked ? "已撤权" : modeLbl) + '</span>' +
+              '<span class="text-muted" style="font-size:11px">' + escapeHtml(pol.source === "runtime" ? "看板" : "配置") + ' · ' + escapeHtml(pol.id) + '</span>' +
+            '</div>' +
+            '<div class="mode-pills">' +
+              (pol.revoked
+                ? '<span class="text-muted" style="font-size:11px">已撤权（如需恢复请新建策略）</span>'
+                : ('<button type="button" class="btn btn-xs btn-sm-touch' + (pol.mode === "auto" ? " btn-primary" : "") + '" data-action="authz-set-mode" data-policy-id="' + escapeHtml(pol.id) + '" data-mode="auto">自动</button>' +
+                   '<button type="button" class="btn btn-xs btn-sm-touch' + (pol.mode === "approve" ? " btn-primary" : "") + '" data-action="authz-set-mode" data-policy-id="' + escapeHtml(pol.id) + '" data-mode="approve">审批</button>' +
+                   '<button type="button" class="btn btn-xs btn-sm-touch' + (pol.mode === "deny" ? " btn-danger-outline" : "") + '" data-action="authz-set-mode" data-policy-id="' + escapeHtml(pol.id) + '" data-mode="deny">拒绝</button>' +
+                   '<button type="button" class="btn btn-xs btn-danger-outline btn-sm-touch" data-action="authz-revoke" data-kind="policy" data-id="' + escapeHtml(pol.id) + '">撤权</button>')) +
+            '</div>' +
+          '</div>' +
+          '<div style="font-size:12px;color:var(--text-secondary)">' + escapeHtml(resParts.join("｜") || "默认受控范围") + (pol.note ? ("｜" + escapeHtml(pol.note)) : "") + '</div>' +
+        '</div>'
+      );
+    }).join("") : '<div class="empty-state" style="padding:14px">当前筛选下无授权策略</div>';
 
     const standingRows = filteredStanding.length
       ? filteredStanding.map(function (r) {
@@ -4687,19 +5103,13 @@ table.data-table {
           const ev = r.evidence || {};
           return (
             '<tr>' +
-              '<td class="tnum"><strong>#' + escapeHtml(r.id) + '</strong><div style="margin-top:3px;display:inline-flex;align-items:center;gap:5px">' +
-                (r.revoked
-                  ? '<span class="dot dot-idle"></span><span class="text-muted" style="font-size:11.5px">已撤销</span>'
-                  : '<span class="dot dot-running dot-static"></span><span style="font-size:11.5px;color:var(--text-secondary)">有效</span>') +
-              '</div></td>' +
-              '<td>' + escapeHtml(r.scope || "—") + '</td>' +
-              '<td><span class="code-chip">' + escapeHtml(formatMatchBrief(r.match)) + '</span></td>' +
-              '<td>' + (r.irreversible_notify ? '<span class="tag">每次告知</span>' : '<span class="text-muted">否</span>') + '</td>' +
-              '<td class="tnum" style="white-space:nowrap">' + escapeHtml(created) + '</td>' +
-              '<td class="tnum"><strong>' + escapeHtml(r.used_count || 0) + '</strong> 次<div style="font-size:11px;color:var(--text-muted)">最近：' + escapeHtml(lastUsed) + '</div></td>' +
-              '<td><span class="mono" style="font-size:11px">' + escapeHtml(ev.message_id || "—") + '</span>' +
-                (ev.excerpt ? '<div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px">' + escapeHtml(ev.excerpt) + '</div>' : '') +
-              '</td>' +
+              '<td class="tnum" data-label="编号/状态"><strong>#' + escapeHtml(r.id) + '</strong> <span class="tag">' + (r.revoked ? "已撤销" : "有效") + '</span></td>' +
+              '<td data-label="授权范围">' + escapeHtml(r.scope || "—") + '</td>' +
+              '<td data-label="匹配条件"><span class="code-chip">' + escapeHtml(formatMatchBrief(r.match)) + '</span></td>' +
+              '<td data-label="使用统计" class="tnum">' + escapeHtml(r.used_count || 0) + ' 次（' + escapeHtml(lastUsed) + '）</td>' +
+              '<td data-label="创建时间" class="tnum">' + escapeHtml(created) + '</td>' +
+              '<td data-label="依据"><span class="mono" style="font-size:11px">' + escapeHtml(ev.message_id || "—") + '</span></td>' +
+              '<td data-label="操作">' + (r.revoked ? '<span class="text-muted">已撤权</span>' : '<button type="button" class="btn btn-xs btn-danger-outline btn-sm-touch" data-action="authz-revoke" data-kind="standing" data-id="' + escapeHtml(r.id) + '">撤权</button>') + '</td>' +
             '</tr>'
           );
         }).join("")
@@ -4711,15 +5121,15 @@ table.data-table {
           const dur = (tc.duration_ms === null || tc.duration_ms === undefined) ? "—" : (tc.duration_ms + " ms");
           return (
             '<tr class="clickable-row" data-action="open-drawer" data-drawer-type="agent" data-drawer-key="' + escapeHtml(tc.role || "") + '">' +
-              '<td class="tnum" style="white-space:nowrap">' + escapeHtml(tc.time_text || "—") + '</td>' +
-              '<td class="mono" style="font-weight:600">' + escapeHtml(tc.tool || "—") + '</td>' +
-              '<td><span class="tag">' + escapeHtml(tc.mode || "—") + '</span></td>' +
-              '<td>' + escapeHtml(tc.role || "—") + (tc.task_id ? '<div class="mono" style="font-size:11px;color:var(--text-muted)">' + escapeHtml(tc.task_id) + '</div>' : '') + '</td>' +
-              '<td>' + escapeHtml(tc.project || "—") + '</td>' +
-              '<td><span style="display:inline-flex;align-items:center;gap:5px"><span class="dot ' + (ok ? "dot-running dot-static" : "dot-danger") + '"></span><span class="' + (ok ? "" : "text-danger") + '">' + escapeHtml(tc.status || "—") + '</span></span>' +
+              '<td class="tnum" data-label="时间" style="white-space:nowrap">' + escapeHtml(tc.time_text || "—") + '</td>' +
+              '<td class="mono" data-label="工具" style="font-weight:600">' + escapeHtml(tc.tool || "—") + '</td>' +
+              '<td data-label="模式"><span class="tag">' + escapeHtml(tc.mode || "—") + '</span></td>' +
+              '<td data-label="调用方">' + escapeHtml(tc.role || "—") + (tc.task_id ? '<div class="mono" style="font-size:11px;color:var(--text-muted)">' + escapeHtml(tc.task_id) + '</div>' : '') + '</td>' +
+              '<td data-label="项目">' + escapeHtml(tc.project || "—") + '</td>' +
+              '<td data-label="结果"><span style="display:inline-flex;align-items:center;gap:5px"><span class="dot ' + (ok ? "dot-running dot-static" : "dot-danger") + '"></span><span class="' + (ok ? "" : "text-danger") + '">' + escapeHtml(tc.status || "—") + '</span></span>' +
                 (tc.returncode !== null && tc.returncode !== undefined ? ' <span class="mono text-muted" style="font-size:11px">rc=' + escapeHtml(tc.returncode) + '</span>' : '') +
               '</td>' +
-              '<td class="num-col tnum">' + escapeHtml(dur) + '</td>' +
+              '<td class="num-col tnum" data-label="耗时">' + escapeHtml(dur) + '</td>' +
             '</tr>'
           );
         }).join("")
@@ -4749,29 +5159,40 @@ table.data-table {
         '<td class="tnum">' + escapeHtml(j.pid || "—") + '</td></tr>';
     }).join("") || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:14px">暂无后台托管作业</td></tr>';
 
+    const rejectAllArmed = Date.now() < Number(state.confirmRejectAllUntil || 0);
     root.innerHTML =
       '<div class="table-card">' +
-        '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">待本人确认的对外动作</span><span class="panel-count tnum">' + escapeHtml(pending.length) + '</span></div><span style="font-size:12px;color:var(--text-muted)">本看板严格只读，审批仅限飞书私聊</span></div>' +
+        '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">待本人确认的受控动作</span><span class="panel-count tnum">' + escapeHtml(pending.length) + '</span></div>' +
+          (pending.length ? '<button type="button" class="btn btn-danger-outline btn-sm-touch" data-action="apr-reject-all">' + (rejectAllArmed ? "确认全部拒绝？" : "全部拒绝") + '</button>' : '<span style="font-size:12px;color:var(--text-muted)">点击按钮即时生效</span>') +
+        '</div>' +
         '<div class="panel-body">' + pendingHtml + '</div>' +
       '</div>' +
 
       '<div class="table-card">' +
+        '<div class="panel-header">' +
+          '<div class="panel-title-wrap"><span class="panel-title">角色权限矩阵与一键赋权</span><span class="panel-count tnum">有效 ' + escapeHtml(authz.active_count || 0) + ' / 共 ' + escapeHtml(azPolsAll.length) + '</span></div>' +
+          '<button type="button" class="btn btn-primary btn-sm-touch" data-action="toggle-grant-builder">' + (state.showGrantBuilder ? "收起赋权" : "+ 新增 / 调整赋权") + '</button>' +
+        '</div>' +
+        '<div class="panel-body">' + grantBuilderHtml + roleFilterHtml + '<div class="drawer-list">' + azPolicyCardsHtml + '</div></div>' +
+      '</div>' +
+
+      '<div class="table-card">' +
         '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">后台托管作业与资源互斥锁</span><span class="panel-count tnum">活跃 ' + escapeHtml(activeJobs.length) + ' · 锁组 ' + escapeHtml(lockGroups.length) + '</span></div><span class="tnum" style="font-size:12px;color:var(--text-muted)">' + escapeHtml(lockMeta) + '</span></div>' +
-        '<div class="table-wrap"><table class="data-table">' +
+        '<div class="table-wrap"><table class="data-table mobile-stack-table">' +
           '<thead><tr><th>互斥组</th><th>模式</th><th>持有者</th><th>久候队列</th></tr></thead><tbody>' + lockRows + '</tbody>' +
         '</table></div>' +
-        '<div class="table-wrap"><table class="data-table">' +
+        '<div class="table-wrap"><table class="data-table mobile-stack-table">' +
           '<thead><tr><th>作业编号</th><th>标题</th><th>状态</th><th>归属</th><th>互斥组</th><th>PID</th></tr></thead><tbody>' + jobRows + '</tbody>' +
         '</table></div>' +
       '</div>' +
 
       '<div class="table-card">' +
         '<div class="panel-header">' +
-          '<div class="panel-title-wrap"><span class="panel-title">长期授权清单（approvals.json）</span><span class="panel-count tnum">有效 ' + escapeHtml(activeCount) + ' / 共 ' + escapeHtml(standing.length) + '</span></div>' +
-          '<button type="button" class="btn btn-xs" data-action="toggle-revoked">' + (state.showRevokedApprovals ? "隐藏已撤销" : "显示含已撤销") + '</button>' +
+          '<div class="panel-title-wrap"><span class="panel-title">存量长期授权（approvals.json）</span><span class="panel-count tnum">有效 ' + escapeHtml(activeCount) + ' / 共 ' + escapeHtml(standing.length) + '</span></div>' +
+          '<button type="button" class="btn btn-xs btn-sm-touch" data-action="toggle-revoked">' + (state.showRevokedApprovals ? "隐藏已撤销" : "显示含已撤销") + '</button>' +
         '</div>' +
-        '<div class="table-wrap"><table class="data-table">' +
-          '<thead><tr><th>编号 / 状态</th><th>授权范围</th><th>匹配条件</th><th>不可逆告知</th><th>创建时间</th><th>使用统计</th><th>授权依据</th></tr></thead>' +
+        '<div class="table-wrap"><table class="data-table mobile-stack-table">' +
+          '<thead><tr><th>编号/状态</th><th>授权范围</th><th>匹配条件</th><th>使用统计</th><th>创建时间</th><th>依据</th><th>操作</th></tr></thead>' +
           '<tbody>' + standingRows + '</tbody>' +
         '</table></div>' +
       '</div>' +
@@ -4784,7 +5205,7 @@ table.data-table {
             '<input type="text" class="search-input" id="tool-search-input" value="' + escapeHtml(state.toolSearch) + '" placeholder="搜工具名、角色、项目..." autocomplete="off">' +
           '</div>' +
         '</div>' +
-        '<div class="table-wrap"><table class="data-table">' +
+        '<div class="table-wrap"><table class="data-table mobile-stack-table">' +
           '<thead><tr><th>时间</th><th>工具</th><th>模式</th><th>调用方 / 任务</th><th>项目</th><th>结果</th><th class="num-col">耗时</th></tr></thead>' +
           '<tbody>' + toolRows + '</tbody>' +
         '</table></div>' +
@@ -4878,7 +5299,11 @@ table.data-table {
                 '<span class="tnum text-muted" style="font-size:11px;flex-shrink:0">' + escapeHtml(fmtBjTime(p.created_at)) + '</span>' +
               '</div>' +
               (cmdTxt ? '<div class="truncate text-muted mono" style="font-size:11px;margin-bottom:4px" title="' + escapeHtml(cmdTxt) + '">' + escapeHtml(cmdTxt) + '</div>' : '') +
-              '<div style="font-size:11.5px;color:var(--text-secondary)">私聊回复 <span class="mono">/同意 ' + escapeHtml(p.id || "") + '</span> · 点击查看完整口令</div>' +
+              '<div class="apr-action-row" data-stop-prop="1">' +
+                '<button type="button" class="btn btn-primary btn-xs btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="approve_once">同意本次</button>' +
+                '<button type="button" class="btn btn-xs btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="approve_always">长期放行</button>' +
+                '<button type="button" class="btn btn-danger-outline btn-xs btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(p.id || "") + '" data-decision="reject">拒绝</button>' +
+              '</div>' +
             '</div>'
           );
         }).join("") + '</div>';
@@ -5114,6 +5539,21 @@ table.data-table {
       }
       html += '</div>';
 
+      /* Agent Authz Rules */
+      const azAll = (snap.authz && Array.isArray(snap.authz.policies)) ? snap.authz.policies : [];
+      const myPols = azAll.filter(function (pol) {
+        return !pol.revoked && ((pol.roles || []).indexOf(p.name) !== -1 || (pol.roles || []).indexOf("@all_workers") !== -1);
+      });
+      html += '<div><div class="drawer-sec-title"><span>当前受控权限</span><button type="button" class="btn btn-xs" data-action="open-grant-for-role" data-role="' + escapeHtml(p.name) + '">+ 赋权</button></div>';
+      html += myPols.length
+        ? '<div class="drawer-list">' + myPols.map(function (pol) {
+            return '<div class="drawer-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+              '<span><strong class="mono">' + escapeHtml((pol.tools || []).join("、")) + '</strong> <span class="tag">' + escapeHtml(pol.mode) + '</span></span>' +
+              '<button type="button" class="btn btn-xs btn-danger-outline" data-action="authz-revoke" data-kind="policy" data-id="' + escapeHtml(pol.id) + '">撤权</button></div>';
+          }).join("") + '</div>'
+        : '<div style="font-size:12px;color:var(--text-muted)">暂无单独受控授权策略</div>';
+      html += '</div>';
+
       /* Files & Skills */
       const files = p.files || {};
       html +=
@@ -5303,10 +5743,18 @@ table.data-table {
         '</div>' +
         '<div><div class="drawer-sec-title">完整命令与参数</div>' + renderCopyableRow("完整命令", cmdStr) + '</div>' +
         '<div>' +
-          '<div class="drawer-sec-title">飞书私聊审批口令（只读看板不可直接执行）</div>' +
+          '<div class="drawer-sec-title">快捷审批操作（手机一键生效）</div>' +
+          '<div class="apr-action-row">' +
+            '<button type="button" class="btn btn-primary btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(apr.id) + '" data-decision="approve_once">同意本次</button>' +
+            '<button type="button" class="btn btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(apr.id) + '" data-decision="approve_always">同意并长期放行</button>' +
+            (apr.has_dir_targets ? '<button type="button" class="btn btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(apr.id) + '" data-decision="approve_dir">按目录长期放行</button>' : '') +
+            '<button type="button" class="btn btn-danger-outline btn-sm-touch" data-action="apr-decide" data-apr-id="' + escapeHtml(apr.id) + '" data-decision="reject">拒绝</button>' +
+          '</div>' +
+        '</div>' +
+        '<div>' +
+          '<div class="drawer-sec-title">飞书备用口令</div>' +
           renderCopyableRow("单次同意", "/同意 " + apr.id) +
           renderCopyableRow("拒绝执行", "/拒绝 " + apr.id) +
-          renderCopyableRow("长期放行同类", "以后这类不再问 " + apr.id) +
         '</div>';
       return;
     }
@@ -5558,6 +6006,161 @@ table.data-table {
         return;
       }
 
+      if (action === "apr-decide") {
+        e.stopPropagation();
+        postBoardAction("/api/board/approvals/decide", {
+          id: actionEl.dataset.aprId,
+          decision: actionEl.dataset.decision
+        });
+        return;
+      }
+
+      if (action === "apr-reject-all") {
+        e.stopPropagation();
+        if (Date.now() >= Number(state.confirmRejectAllUntil || 0)) {
+          state.confirmRejectAllUntil = Date.now() + 3000;
+          if (state.snapshot) renderApprovalsView(state.snapshot);
+          window.setTimeout(function () { if (state.snapshot && state.view === "approvals") renderApprovalsView(state.snapshot); }, 3100);
+          return;
+        }
+        state.confirmRejectAllUntil = 0;
+        postBoardAction("/api/board/approvals/decide", { decision: "reject_all" });
+        return;
+      }
+
+      if (action === "toggle-grant-builder") {
+        state.showGrantBuilder = !state.showGrantBuilder;
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "open-grant-for-role") {
+        const rn = actionEl.dataset.role || "";
+        const azRolesList = (state.snapshot && state.snapshot.authz && state.snapshot.authz.roles) || [];
+        const rObj = azRolesList.find(function (x) { return x.name === rn; });
+        closeDrawer();
+        state.view = "approvals";
+        state.showGrantBuilder = true;
+        state.grantForm.roles = rn ? [rn] : [];
+        if (rObj && rObj.read_only) state.grantForm.tool = "git-readonly";
+        state.authzRoleFilter = rn || "all";
+        renderAll();
+        return;
+      }
+
+      if (action === "authz-filter-role") {
+        state.authzRoleFilter = actionEl.dataset.role || "all";
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-toggle-role") {
+        const rn = actionEl.dataset.role || "";
+        if (!rn) return;
+        const idx = state.grantForm.roles.indexOf(rn);
+        if (idx >= 0) state.grantForm.roles.splice(idx, 1);
+        else state.grantForm.roles.push(rn);
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-pick-tool") {
+        state.grantForm.tool = actionEl.dataset.tool || "git-branch-mr";
+        const azData = (state.snapshot && state.snapshot.authz) || {};
+        const pickedMeta = (azData.catalog || []).find(function (c) { return c.name === state.grantForm.tool; }) || {};
+        if (pickedMeta.write_tool) {
+          const roSet = {};
+          (azData.roles || []).forEach(function (r) { if (r.read_only) roSet[r.name] = true; });
+          state.grantForm.roles = state.grantForm.roles.filter(function (rn) { return !roSet[rn]; });
+        }
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-pick-mode") {
+        state.grantForm.mode = actionEl.dataset.mode || "auto";
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-toggle-repo") {
+        const val = actionEl.dataset.repo || "";
+        const items = state.grantForm.repos.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        const idx = items.indexOf(val);
+        if (idx >= 0) items.splice(idx, 1); else items.push(val);
+        state.grantForm.repos = items.join(", ");
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-toggle-space") {
+        const val = actionEl.dataset.space || "";
+        const items = state.grantForm.spaces.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+        const idx = items.indexOf(val);
+        if (idx >= 0) items.splice(idx, 1); else items.push(val);
+        state.grantForm.spaces = items.join(", ");
+        if (state.snapshot) renderApprovalsView(state.snapshot);
+        return;
+      }
+
+      if (action === "grant-submit") {
+        const cat = (state.snapshot && state.snapshot.authz && state.snapshot.authz.catalog) || [];
+        const tmeta = cat.find(function (c) { return c.name === state.grantForm.tool; }) || {};
+        if (!state.grantForm.roles.length) {
+          showToast("请先点击选择至少一个角色", true);
+          return;
+        }
+        const resources = {};
+        if (tmeta.resource_kind === "feishu_space") {
+          resources.feishu_space = "personal";
+        } else if (tmeta.resource_kind === "repo") {
+          const rs = state.grantForm.repos.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+          if (!rs.length) { showToast("请先选择或填写仓库组/仓库路径", true); return; }
+          resources.repos = rs;
+        } else if (tmeta.resource_kind === "meego_space") {
+          const ms = state.grantForm.spaces.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+          if (!ms.length) { showToast("请先选择或填写 Meego 空间组或 key", true); return; }
+          resources.meego_spaces = ms;
+        }
+        postBoardAction("/api/board/authz/upsert", {
+          roles: state.grantForm.roles.slice(),
+          tools: [state.grantForm.tool],
+          resources: resources,
+          mode: state.grantForm.mode,
+          note: state.grantForm.note.trim()
+        }).then(function (res) {
+          if (res && res.ok) {
+            state.showGrantBuilder = false;
+            state.grantForm.note = "";
+            if (state.snapshot) renderApprovalsView(state.snapshot);
+          }
+        });
+        return;
+      }
+
+      if (action === "authz-set-mode") {
+        e.stopPropagation();
+        const pid = actionEl.dataset.policyId;
+        const newMode = actionEl.dataset.mode;
+        const az = (state.snapshot && state.snapshot.authz && state.snapshot.authz.policies) || [];
+        const cur = az.find(function (x) { return x.id === pid; });
+        if (!cur) return;
+        postBoardAction("/api/board/authz/upsert", {
+          id: cur.id, roles: cur.roles, tools: cur.tools, subcommands: cur.subcommands || [],
+          resources: cur.resources || {}, mode: newMode, note: cur.note || ""
+        });
+        return;
+      }
+
+      if (action === "authz-revoke") {
+        e.stopPropagation();
+        postBoardAction("/api/board/authz/revoke", {
+          kind: actionEl.dataset.kind || "policy",
+          id: actionEl.dataset.id
+        });
+        return;
+      }
+
       if (action === "retry-live") {
         state.mode = "live";
         syncUrlParams();
@@ -5607,6 +6210,12 @@ table.data-table {
           const el = document.getElementById("tool-search-input");
           if (el) { el.focus(); try { el.setSelectionRange(pos, pos); } catch (_) {} }
         }
+      } else if (id === "grant-repos-input") {
+        state.grantForm.repos = e.target.value || "";
+      } else if (id === "grant-spaces-input") {
+        state.grantForm.spaces = e.target.value || "";
+      } else if (id === "grant-note-input") {
+        state.grantForm.note = e.target.value || "";
       }
     });
   }
