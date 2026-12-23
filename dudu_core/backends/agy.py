@@ -7,11 +7,12 @@ import time
 from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
-from ..paths import BIN_DIR, socket_path
-from ..permissions import absolute, agy_settings_payload, filter_safe_tool_paths, is_under, protected_paths, resolved
+from ..paths import BIN_DIR, ROOT, socket_path
+from ..permissions import absolute, agy_settings_payload, filter_safe_tool_paths, is_ancestor, is_under, norm_path_cmp, protected_paths, resolved
 from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
+_DUDU_TOOL_ARG_RE = r"(?:'[^'\x00-\x1f\x7f]*'|[A-Za-z0-9_./:@%+,-][A-Za-z0-9_./:@%+=,-]*)"
 
 NO_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
@@ -186,24 +187,78 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
     w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
     s_reads = filter_safe_tool_paths(tool_read_dirs, write_protected=w_den, read_protected=r_den)
     s_states = filter_safe_tool_paths(tool_state_dirs, write_protected=w_den, read_protected=r_den)
-    raw_dirs = ([*(writable_roots or ()), *([cwd] if cwd else ()), *s_reads, *s_states]
-                if task_session else [*([cwd] if cwd else ()), *add_dirs, knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states])
-    dirs = [d for d in raw_dirs if d and not is_under(resolved(d), r_den)]
 
     payload = agy_settings_payload(cfg, state_base=state_base, config_override=config_override)
     if task_session:
-        safe_w = filter_safe_tool_paths(writable_roots or (), write_protected=w_den, read_protected=r_den)
-        if repo:
-            repo_abs = set(absolute([repo]))
-            safe_w = [p for p in safe_w if not is_under(p, repo_abs)]
+        kb_root = knowledge_dir(cfg)
+        kb_abs_sec = Path(kb_root).expanduser().absolute() / "配置信息"
+        kb_res_root = resolved(kb_root)
+        kb_res_sec = resolved(kb_abs_sec)
+        kb_secret = [str(kb_abs_sec)]
+        if is_under(kb_res_sec, [kb_res_root]):
+            kb_secret.append(str(kb_res_sec))
+        r_den_strict = [d for d in r_den if not is_under(d, kb_secret)]
+        blocked_exact = {
+            norm_path_cmp(x) for x in (
+                Path("/"), Path("/private"), Path("/tmp"), Path("/private/tmp"), Path.home(), resolved(Path.home()),
+            )
+        }
+
+        def _safe_task_path(p):
+            if not p:
+                return None
+            abs_p = Path(p).expanduser().absolute()
+            rp = resolved(p)
+            if norm_path_cmp(abs_p) in blocked_exact or norm_path_cmp(rp) in blocked_exact:
+                return None
+            if is_under(abs_p, r_den) or is_under(rp, r_den):
+                return None
+            if is_ancestor(abs_p, r_den_strict) or is_ancestor(rp, r_den_strict):
+                return None
+            return rp
+
+        def _overlaps_repo(p):
+            return bool(repo_abs) and (
+                is_under(p, repo_abs) or is_under(resolved(p), repo_abs)
+                or is_ancestor(p, repo_abs) or is_ancestor(resolved(p), repo_abs)
+            )
+
+        repo_abs = set(absolute([repo])) if repo else set()
+        safe_w = []
+        for p in filter_safe_tool_paths(writable_roots or (), write_protected=w_den, read_protected=r_den):
+            if _overlaps_repo(p):
+                continue
+            if (rp := _safe_task_path(p)) is not None:
+                safe_w.append(str(rp))
+        safe_w = sorted(set(safe_w))
+        if repo_abs:
             payload["permissions"]["deny"] = list(dict.fromkeys([*payload["permissions"]["deny"], *(f"{op}({rp})" for rp in repo_abs for op in ("write_file", "edit_file"))]))
-        allow_rules = [
-            *(f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")),
-            *(f"command({p})" for p in absolute([BIN_DIR / "dudu", BIN_DIR / "pa"])),
+
+        safe_cwd_dirs = filter_safe_tool_paths([cwd], write_protected=w_den, read_protected=r_den) if cwd else []
+        raw_dirs = [*(safe_w), *safe_cwd_dirs, *s_reads, *s_states]
+        dirs = sorted({str(rp) for d in raw_dirs if (rp := _safe_task_path(d)) is not None and not _overlaps_repo(rp)})
+
+        ro_candidates = [projects_dir(cfg), knowledge_dir(cfg), ROOT, *([repo] if repo else ()), *([cwd] if cwd else ()), *s_reads]
+        ro_safe = sorted({str(rp) for p in ro_candidates if (rp := _safe_task_path(p)) is not None})
+
+        dudu_pats = [
+            f"^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {_DUDU_TOOL_ARG_RE})*)$"
+            for p in absolute([BIN_DIR / "dudu"])
         ]
+        allow_rules = [
+            *(f"read_file({p})" for p in ro_safe),
+            *(f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")),
+            *(f"{op}(regex:{pat})" for pat in dudu_pats for op in ("command", "unsandboxed")),
+        ]
+        payload["agentMode"] = ""
+        payload["enableTerminalSandbox"] = True
+        payload["toolPermission"] = "proceed-in-sandbox"
         payload["permissions"]["allow"] = list(dict.fromkeys(allow_rules))
+    else:
+        raw_dirs = [*([cwd] if cwd else ()), *add_dirs, knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states]
+        dirs = [d for d in raw_dirs if d and not is_under(resolved(d), r_den)]
     use_sb = True if task_session else bool(get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg) or get_setting("agy.sandbox", False, config=cfg))
-    merged = {"DUDU_SOCKET": str(socket_path(state_base)), **(extra_env or {})}
+    merged = {"DUDU_SOCKET": str(socket_path(state_base)), **(extra_env or {}), **({"DUDU_NO_LOCAL_TOOLS": "1"} if task_session else {})}
     env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
     with tempfile.TemporaryDirectory(prefix="dudu-agy-cfg-") as cdir:
         sp = Path(cdir) / "settings.json"

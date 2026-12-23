@@ -240,6 +240,8 @@ def _run_tool_command(tool_name, tool_args, *, state_base, auth, out, err):
                 s.flush()
         return int(plan.get("returncode", 0))
     if mode == "local":
+        if os.environ.get("DUDU_NO_LOCAL_TOOLS"):
+            raise IPCError(f"工具「{plan.get('tool') or tool_name}」为 sandbox_ok 本地工具，不允许在 agy 沙箱任务中本地执行（防绕过沙箱）")
         cmd, cwd, started = list(plan.get("command") or []), plan.get("cwd") or None, time.monotonic()
         env = {**os.environ, **{str(k): str(v) for k, v in (plan.get("env") or {}).items()}}
         try:

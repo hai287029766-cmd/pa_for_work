@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from .config import config_path, get_setting, knowledge_dir, owner_key_path, projects_dir
@@ -16,7 +17,7 @@ WRITE_REL = (
 )
 READ_REL = (
     ".lark-cli", ".config/lark-cli", ".config/gitlab", ".config/meegle", ".config/dudu-core",
-    ".config/dudu-core/owner.key", ".ssh", ".aws", ".git-credentials", ".netrc",
+    ".config/dudu-core/owner.key", ".local/state/dudu-core", ".ssh", ".aws", ".git-credentials", ".netrc",
     ".docker/config.json", ".npmrc", ".gnupg", ".config/gcloud",
     ".codex/auth.json", ".claude.json", ".claude/settings.json", ".claude/.credentials.json",
     ".gemini", ".dsh/.credentials.yaml", ".grok/auth.json", ".kimi-code/credentials",
@@ -41,9 +42,36 @@ def absolute(paths):
     return sorted({str(p) for p in items + [resolved(p) for p in items]})
 
 
+def norm_path_cmp(path_obj):
+    raw = str(Path(path_obj).expanduser())
+    if not raw or raw == ".":
+        return "."
+    s = os.path.normpath(raw)
+    if s.startswith("//"):
+        s = "/" + s.lstrip("/")
+    if sys.platform == "darwin":
+        s = unicodedata.normalize("NFC", s).casefold()
+    return s.rstrip("/") or "/"
+
+
 def is_under(path, roots):
-    t = Path(path)
-    return any(t.is_relative_to(Path(r)) for r in roots)
+    cand = norm_path_cmp(path)
+    for r in roots:
+        rc = norm_path_cmp(r)
+        if rc == "/" or cand == rc or cand.startswith(rc + "/"):
+            return True
+    return False
+
+
+def is_ancestor(path, targets):
+    cand = norm_path_cmp(path)
+    if cand == "/":
+        return True
+    for t in targets:
+        tc = norm_path_cmp(t)
+        if tc == cand or tc.startswith(cand + "/"):
+            return True
+    return False
 
 
 def temp_root():
@@ -90,8 +118,17 @@ def untrusted_projects(folders):
 
 
 def filter_safe_tool_paths(paths, *, write_protected, read_protected):
-    prot = [Path(p) for p in set(write_protected) | set(read_protected)]
-    return sorted({str(p) for raw in (paths or ()) if raw and not any((p := resolved(raw)).is_relative_to(q) or q.is_relative_to(p) for q in prot)})
+    prot = list(set(write_protected) | set(read_protected))
+    out = set()
+    for raw in (paths or ()):
+        if not raw:
+            continue
+        abs_p = Path(raw).expanduser().absolute()
+        rp = resolved(raw)
+        if is_under(abs_p, prot) or is_under(rp, prot) or is_ancestor(abs_p, prot) or is_ancestor(rp, prot):
+            continue
+        out.add(str(rp))
+    return sorted(out)
 
 
 def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None, config_override=None,

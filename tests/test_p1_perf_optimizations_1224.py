@@ -2,19 +2,23 @@
 import datetime as dt
 import json
 import os
+import re
 import stat
 import sys
 import time
 from pathlib import Path
 from unittest import mock
 
-from dudu_core.backends import agy as agy_backend, codex as codex_backend, dsh as dsh_backend
+from dudu_core import cli as dudu_cli
+from dudu_core.backends import agy as agy_backend, child_env, codex as codex_backend, dsh as dsh_backend
 from dudu_core.config import DEFAULT_CONFIG, load_config
+from dudu_core.ipc import IPCError
 from dudu_core.loop import Kernel
 from dudu_core.mailbox import Mailbox, effective_letter_tier
-from dudu_core.paths import routines_path, routines_state_path
+from dudu_core.paths import BIN_DIR, ROOT, routines_path, routines_state_path
+from dudu_core.permissions import is_under, resolved
 from dudu_core.routines import BEIJING
-from dudu_core.runner import build_handoff_prompt, build_prompt, rotation_due, snapshot_doc_fingerprints
+from dudu_core.runner import build_handoff_prompt, build_prompt, build_task_prompt, rotation_due, snapshot_doc_fingerprints
 from dudu_core.tasks import preflight_task_access, resolve_task_budget
 from tests.helpers import FakeClock, IsolatedDuduTestCase, wait_until, write_executable
 
@@ -325,7 +329,7 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             self.assertIn("无读取权限", out["error"])
             self.assertFalse(marker.exists())
 
-        # 3) agy task_session=True settings.json 仅放行绝对路径 command(.../bin/dudu) / command(.../bin/pa)，不含裸名
+        # 3) agy task_session=True settings.json 仅放行严格锚定 regex 的 .../bin/dudu tool|tools list
         captured_settings = {}
         def _fake_exec(argv, **kw):
             sp = Path(argv[argv.index("--settings") + 1])
@@ -336,10 +340,38 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             agy_backend.run("hi", backend="gemini", cwd=str(self.root), writable_roots=[str(self.root)], task_session=True,
                             cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
         allow_list = captured_settings["data"]["permissions"]["allow"]
-        self.assertTrue(any(x.startswith("command(") and x.endswith("/bin/dudu)") for x in allow_list))
-        self.assertTrue(any(x.startswith("command(") and x.endswith("/bin/pa)") for x in allow_list))
-        self.assertNotIn("command(dudu)", allow_list)
-        self.assertNotIn("command(pa)", allow_list)
+        self.assertEqual(captured_settings["data"].get("agentMode"), "")
+        self.assertIs(captured_settings["data"].get("enableTerminalSandbox"), True)
+        self.assertEqual(captured_settings["data"].get("toolPermission"), "proceed-in-sandbox")
+        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$"
+        exp_cmd_rules = {
+            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
+        }
+        exp_usb_rules = {
+            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
+        }
+        self.assertIn(f"command(regex:{dudu_res_pat})", allow_list)
+        self.assertIn(f"unsandboxed(regex:{dudu_res_pat})", allow_list)
+        self.assertEqual({x for x in allow_list if x.startswith("command(")}, exp_cmd_rules)
+        self.assertEqual({x for x in allow_list if x.startswith("unsandboxed(")}, exp_usb_rules)
+        dudu_s = str(resolved(BIN_DIR / "dudu"))
+        for ok_cmd in (
+            f"{dudu_s} tools list",
+            f"{dudu_s} tool git-readonly status --repo '/tmp/repo' --limit=20",
+            f"{dudu_s} tool meego-query --space '测试空间'",
+        ):
+            self.assertIsNotNone(re.fullmatch(dudu_res_pat, ok_cmd), f"expected match: {ok_cmd}")
+        for bad_cmd in (
+            f"{dudu_s} tools list ; echo PWNED",
+            f"{dudu_s} tool x =(echo PWNED)",
+            f'{dudu_s} tool x /dev/null(e:"echo PWNED":)',
+            f"{dudu_s} tool ~/.ssh/*",
+            f"{dudu_s} tool x \x0b",
+            f"DUDU_SOCKET=/tmp/e {dudu_s} tools list",
+        ):
+            self.assertIsNone(re.fullmatch(dudu_res_pat, bad_cmd), f"expected reject: {bad_cmd}")
 
     def test_3b_task_step_and_soft_timeout_budget_preserves_partial_output(self):
         """#3-b：超 max_tool_steps 或 soft_timeout_seconds 优雅中止、不切备用底座、回执保留阶段输出。"""
@@ -436,3 +468,305 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             self.assertEqual(len(msgs2), 2)
             self.assertIn("慢结果也出来了", msgs2[1]["text"])
             self.assertTrue(kernel.tasks.get(t_slow["id"])["batch_notified"])
+
+    def test_3d_agy_task_sandbox_readonly_roots_and_dudu_guidance(self):
+        """agy task_session=True 严格只读放行项目/知识库/ROOT/repo/cwd，防祖先/大小写/symlink 逃逸，按底座精准注入 BypassSandbox 指引。"""
+        cfg = load_config(self.config_path)
+        sample_repo = self.root / "sample_ro_repo"
+        wt_dir = self.root / "sample_wt"
+        outside_dir = self.root / "outside_target"
+        escape_link = self.state_dir / "escape_link"
+        sample_repo.mkdir(parents=True, exist_ok=True)
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        escape_link.symlink_to(outside_dir)
+        captured = {}
+
+        def _fake_exec(argv, **kw):
+            sp = Path(argv[argv.index("--settings") + 1])
+            captured["argv"] = list(argv)
+            captured["data"] = json.loads(sp.read_text(encoding="utf-8"))
+            return {"ok": True, "text": "ok", "session": "s-ro", "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+
+        captured.clear()
+        with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            agy_backend.run(
+                "ro check", backend="gemini", cwd=str(wt_dir), writable_roots=[str(wt_dir)],
+                repo=str(sample_repo), task_session=True, cfg=cfg,
+                state_base=self.state_dir, config_override=self.config_path,
+            )
+        self.assertTrue(captured)
+
+        allow_list = captured["data"]["permissions"]["allow"]
+        deny_list = captured["data"]["permissions"]["deny"]
+        add_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+        write_allow_roots = [Path(x[len("write_file("):-1]) for x in allow_list if x.startswith("write_file(") and x.endswith(")")]
+        edit_allow_roots = [Path(x[len("edit_file("):-1]) for x in allow_list if x.startswith("edit_file(") and x.endswith(")")]
+        add_dir_paths = [Path(x) for x in add_dirs]
+        for ro_dir in (self.projects_dir, self.knowledge_dir, ROOT, sample_repo):
+            r_path = resolved(ro_dir)
+            r_str = str(r_path)
+            self.assertIn(f"read_file({r_str})", allow_list)
+            self.assertFalse(any(r_path.is_relative_to(w) for w in write_allow_roots), f"write_file ancestor covers {r_str}")
+            self.assertFalse(any(r_path.is_relative_to(e) for e in edit_allow_roots), f"edit_file ancestor covers {r_str}")
+            self.assertFalse(any(r_path.is_relative_to(a) for a in add_dir_paths), f"--add-dir ancestor covers {r_str}")
+        self.assertIn(f"read_file({resolved(wt_dir)})", allow_list)
+        self.assertIn(f"write_file({resolved(wt_dir)})", allow_list)
+        self.assertIn(f"edit_file({resolved(wt_dir)})", allow_list)
+        self.assertEqual(captured["data"].get("agentMode"), "")
+        self.assertIs(captured["data"].get("enableTerminalSandbox"), True)
+        self.assertEqual(captured["data"].get("toolPermission"), "proceed-in-sandbox")
+        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$"
+        exp_cmd_rules = {
+            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
+        }
+        exp_usb_rules = {
+            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
+        }
+        self.assertIn(f"command(regex:{dudu_res_pat})", allow_list)
+        self.assertIn(f"unsandboxed(regex:{dudu_res_pat})", allow_list)
+        self.assertEqual({x for x in allow_list if x.startswith("command(")}, exp_cmd_rules)
+        self.assertEqual({x for x in allow_list if x.startswith("unsandboxed(")}, exp_usb_rules)
+        dudu_s = str(resolved(BIN_DIR / "dudu"))
+        for ok_cmd in (
+            f"{dudu_s} tools list",
+            f"{dudu_s} tool git-readonly status --repo '/tmp/repo' --limit=20",
+            f"{dudu_s} tool meego-query --space '测试空间'",
+        ):
+            self.assertIsNotNone(re.fullmatch(dudu_res_pat, ok_cmd), f"expected match: {ok_cmd}")
+        for bad_cmd in (
+            f"{dudu_s} tools list ; echo PWNED",
+            f"{dudu_s} tool x =(echo PWNED)",
+            f'{dudu_s} tool x /dev/null(e:"echo PWNED":)',
+            f"{dudu_s} tool ~/.ssh/*",
+            f"{dudu_s} tool x \x0b",
+            f"DUDU_SOCKET=/tmp/e {dudu_s} tools list",
+        ):
+            self.assertIsNone(re.fullmatch(dudu_res_pat, bad_cmd), f"expected reject: {bad_cmd}")
+        for d_entry in (
+            f"read_file({resolved(self.knowledge_dir / '配置信息')})",
+            f"read_file({resolved(self.state_dir)})",
+            f"read_file({resolved(Path.home() / '.local/state/dudu-core')})",
+            f"read_file({resolved(Path.home() / '.ssh')})",
+            f"write_file({resolved(ROOT)})",
+            f"edit_file({resolved(ROOT)})",
+            f"write_file({resolved(sample_repo)})",
+            f"edit_file({resolved(sample_repo)})",
+        ):
+            self.assertIn(d_entry, deny_list)
+
+        # 负例：/、/private、/tmp、/private/tmp、$HOME、小写路径、r_den 祖先、含密父目录、kb/配置信息/sub、.. 穿越、r_den 内 symlink
+        home = Path.home()
+        home_res = resolved(home)
+        traversal_state = f"{wt_dir}/../{Path(self.state_dir).name}"
+        bad_roots = [
+            "/",
+            "/private",
+            "/tmp",
+            "/private/tmp",
+            str(home),
+            str(home).lower(),
+            str(home / ".ssh").lower(),
+            f"//{str(home / '.ssh').lstrip('/')}",
+            str(home / ".config"),
+            str(home / ".local/state"),
+            str(home / ".claude"),
+            str(home / ".codex"),
+            str(home / ".dsh"),
+            str(self.knowledge_dir / "配置信息" / "sub"),
+            traversal_state,
+            str(escape_link),
+        ]
+        for bad_root in bad_roots:
+            for field in ("projects", "knowledge"):
+                if field == "knowledge" and bad_root == str(self.knowledge_dir / "配置信息" / "sub"):
+                    continue
+                bad_cfg = json.loads(json.dumps(cfg))
+                bad_cfg.setdefault("paths", {})[field] = bad_root
+                captured.clear()
+                with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+                     mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+                    agy_backend.run(
+                        "bad root", backend="claude" if field == "knowledge" else "gemini",
+                        cwd=str(wt_dir), writable_roots=[str(wt_dir)],
+                        task_session=True, cfg=bad_cfg, state_base=self.state_dir, config_override=self.config_path,
+                    )
+                self.assertTrue(captured, f"exec_backend not invoked for {field}={bad_root}")
+                bad_read_allows = [x for x in captured["data"]["permissions"]["allow"] if x.startswith("read_file(")]
+                self.assertNotIn(f"read_file({bad_root})", bad_read_allows)
+                self.assertNotIn(f"read_file({resolved(bad_root)})", bad_read_allows)
+                self.assertNotIn("read_file(/)", bad_read_allows)
+                self.assertNotIn(f"read_file({home})", bad_read_allows)
+                self.assertNotIn(f"read_file({home_res})", bad_read_allows)
+                if bad_root == str(escape_link):
+                    self.assertNotIn(f"read_file({resolved(outside_dir)})", bad_read_allows)
+
+        # 同时验证 cwd / writable_roots / repo 入口（含小写 .ssh、/private/tmp、.. 穿越）均不会漏入 --add-dir / write_file / edit_file / read_file
+        for bad_arg in (str(home / ".ssh").lower(), "/private/tmp", traversal_state, str(escape_link)):
+            captured.clear()
+            with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+                agy_backend.run(
+                    "bad arg", backend="gemini", cwd=bad_arg, writable_roots=[bad_arg], repo=bad_arg,
+                    task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+                )
+            self.assertTrue(captured)
+            b_allow = captured["data"]["permissions"]["allow"]
+            b_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+            for forbidden in (bad_arg, str(resolved(bad_arg))):
+                self.assertNotIn(forbidden, b_dirs)
+                self.assertNotIn(f"write_file({forbidden})", b_allow)
+                self.assertNotIn(f"edit_file({forbidden})", b_allow)
+                self.assertNotIn(f"read_file({forbidden})", b_allow)
+
+        # 验证 cwd=ROOT / cwd=knowledge_dir 不进 --add-dir 但保留只读；writable_roots=[repo父目录] 不进 write_file/edit_file/--add-dir
+        for ro_cwd in (ROOT, self.knowledge_dir):
+            captured.clear()
+            with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+                agy_backend.run(
+                    "ro cwd", backend="gemini", cwd=str(ro_cwd), writable_roots=[str(wt_dir)],
+                    task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+                )
+            rc_allow = captured["data"]["permissions"]["allow"]
+            rc_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+            self.assertNotIn(str(resolved(ro_cwd)), rc_dirs)
+            self.assertIn(f"read_file({resolved(ro_cwd)})", rc_allow)
+
+        captured.clear()
+        with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            agy_backend.run(
+                "repo parent", backend="gemini", cwd=str(wt_dir), writable_roots=[str(sample_repo.parent)],
+                repo=str(sample_repo), task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+            )
+        rp_allow = captured["data"]["permissions"]["allow"]
+        rp_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+        self.assertNotIn(str(resolved(sample_repo.parent)), rp_dirs)
+        self.assertNotIn(f"write_file({resolved(sample_repo.parent)})", rp_allow)
+        self.assertNotIn(f"edit_file({resolved(sample_repo.parent)})", rp_allow)
+
+        # 验证 macOS 前导 // 与 NFD/NFC 归一化
+        self.assertTrue(is_under(f"//{str(home / '.ssh' / 'id_rsa').lstrip('/')}", [str(home / ".ssh")]))
+        if sys.platform == "darwin":
+            self.assertTrue(is_under("/tmp/cafe\u0301/secret", ["/tmp/caf\u00e9/secret"]))
+
+        # build_task_prompt 多种场景（含 description 换行折叠与 agy 过滤 sandbox_ok-only 工具）
+        dudu_bin = BIN_DIR / "dudu"
+        t_obj = {"id": "t-ro-1", "owner_role": "研发部", "work_dir": str(wt_dir), "text": "查仓库状态"}
+        proxied_tools = [
+            {"name": "git-readonly", "description": "第一行\n第二行\t结尾", "host_internal": True, "host_readonly": True},
+            {"name": "local-calc", "description": "本地计算", "sandbox_ok": True},
+        ]
+        local_only_tools = [{"name": "local-calc", "description": "本地计算", "sandbox_ok": True}]
+
+        for agy_b in ("gemini", "claude"):
+            tp_agy = build_task_prompt(t_obj, registered_tools=proxied_tools, backend=agy_b)
+            self.assertIn(f"{dudu_bin} tools list", tp_agy)
+            self.assertIn("BypassSandbox=true", tp_agy)
+            self.assertIn("$(...)", tp_agy)
+            self.assertIn("git-readonly：第一行 第二行 结尾", tp_agy)
+            self.assertNotIn("第一行\n第二行", tp_agy)
+            self.assertNotIn("- local-calc", tp_agy)
+
+        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=local_only_tools, backend="gemini"))
+        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=proxied_tools, backend="codex"))
+        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=proxied_tools, backend="deepseek"))
+        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=(), backend="gemini"))
+
+    def test_3e_agy_task_no_local_tools_ipc_enforcement(self):
+        """agy 沙箱任务（token / active_role_for_pid / 接管）拦截 sandbox_ok 工具且不写 started 审计，混标代理工具放行，child_env 剥离劫持变量。"""
+        with mock.patch.dict(os.environ, {
+            "PYTHONPATH": "/tmp/evil", "PYTHONUSERBASE": "/tmp/evil",
+            "PYTHONHOME": "/tmp/evil", "PYTHONSTARTUP": "/tmp/evil.py",
+            "PYTHONINSPECT": "1", "PYTHONBREAKPOINT": "pdb.set_trace",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib", "LD_PRELOAD": "/tmp/evil.so",
+        }):
+            cleaned = child_env()
+        for bad_k in ("PYTHONPATH", "PYTHONUSERBASE", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONBREAKPOINT", "DYLD_INSERT_LIBRARIES", "LD_PRELOAD"):
+            self.assertNotIn(bad_k, cleaned)
+
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=False) as kernel:
+            kernel.tools.add_tool("local-calc", command=[sys.executable, "-c", "print('local-ok')"], sandbox_ok=True, description="本地计算")
+            kernel.tools.add_tool("ro-probe", command=[sys.executable, "-c", "print('ro-ok')"], host_internal=True, host_readonly=True, description="只读探针")
+            kernel.tools.add_tool("mix-probe", command=[sys.executable, "-c", "print('mix-ok')"], sandbox_ok=True, host_internal=True, host_readonly=True, description="混合只读探针")
+
+            tok_agy = kernel.tokens.issue(role="研发部", lead=False, letter_id="t-agy-1", run_id="r-1", task_id="t-agy-1", is_task=True, no_local_tools=True, pgid=os.getpgrp())
+            tok_cdx = kernel.tokens.issue(role="研发部", lead=False, letter_id="t-cdx-1", run_id="r-2", task_id="t-cdx-1", is_task=True, no_local_tools=False, pgid=os.getpgrp())
+
+            with self.assertRaises(PermissionError) as ctx:
+                kernel.handle_ipc({"op": "tool_plan", "name": "local-calc", "args": [], "token": tok_agy})
+            self.assertIn("防绕过沙箱", str(ctx.exception))
+
+            # active_role_for_pid 兜底鉴权（无 token）
+            with mock.patch("dudu_core.loop.active_role_for_pid", return_value={
+                "task_id": "t-fb-1", "owner_role": "研发部", "run_id": "r-fb", "no_local_tools": True,
+            }):
+                with self.assertRaises(PermissionError) as ctx_fb:
+                    kernel.handle_ipc({"op": "tool_plan", "name": "local-calc", "args": []}, peer_pid=12345)
+                self.assertIn("防绕过沙箱", str(ctx_fb.exception))
+
+            # plan_call(allow_local=False) 不得落 status="started" 审计记录（含 authz auto / approve 分支）
+            calls_before = [c for c in kernel.tools.list_calls(limit=100) if c.get("status") == "started"]
+            with self.assertRaises(PermissionError):
+                kernel.tools.plan_call("local-calc", [], caller_role="研发部", allow_local=False, task_id="t-agy-2")
+            with mock.patch("dudu_core.authz.evaluate_authz", return_value={"decision": "auto", "rule_id": "p-auto", "reason": "auto"}):
+                with self.assertRaises(PermissionError):
+                    kernel.tools.plan_call("local-calc", [], caller_role="研发部", allow_local=False, task_id="t-agy-3")
+            with mock.patch("dudu_core.authz.evaluate_authz", return_value={"decision": "approve", "rule_id": "p-apr", "reason": "approve"}), \
+                 mock.patch.object(kernel.tools, "_create_approval") as m_apr:
+                with self.assertRaises(PermissionError):
+                    kernel.tools.plan_call("local-calc", [], caller_role="研发部", allow_local=False, task_id="t-agy-4")
+                m_apr.assert_not_called()
+            calls_after = [c for c in kernel.tools.list_calls(limit=100) if c.get("status") == "started"]
+            self.assertEqual(len(calls_after), len(calls_before))
+
+            # cli._run_tool_command 在 DUDU_NO_LOCAL_TOOLS=1 下客户端双保险拒绝 mode="local"，但放行 mode="proxied"
+            with mock.patch.dict(os.environ, {"DUDU_NO_LOCAL_TOOLS": "1"}), \
+                 mock.patch.object(dudu_cli, "_resolve_tool_ipc_timeout", return_value=10.0), \
+                 mock.patch.object(dudu_cli, "request", return_value={"mode": "local", "tool": "local-calc", "command": [sys.executable, "-c", "print(1)"]}):
+                with self.assertRaises(IPCError) as cli_ctx:
+                    dudu_cli._run_tool_command("local-calc", [], state_base=self.state_dir, auth={}, out=sys.stdout, err=sys.stderr)
+                self.assertIn("防绕过沙箱", str(cli_ctx.exception))
+            with mock.patch.dict(os.environ, {"DUDU_NO_LOCAL_TOOLS": "1"}), \
+                 mock.patch.object(dudu_cli, "_resolve_tool_ipc_timeout", return_value=10.0), \
+                 mock.patch.object(dudu_cli, "request", return_value={"mode": "proxied", "returncode": 0, "stdout": "ok\n", "stderr": ""}):
+                rc_px = dudu_cli._run_tool_command("ro-probe", [], state_base=self.state_dir, auth={}, out=sys.stdout, err=sys.stderr)
+                self.assertEqual(rc_px, 0)
+
+            # Runner.run_task 端到端对 gemini 签发 no_local_tools=True 并裁剪 tool_read_dirs/tool_state_dirs 为 ()
+            t_e2e = kernel.tasks.create(owner_role="研发部", backend="gemini", text="端到端检查")
+            seen_kw = {}
+            def _fake_agy_run(prompt, **kw):
+                seen_kw.update(kw)
+                return {"ok": True, "text": "ok", "session": "s-e2e", "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            with mock.patch.object(agy_backend, "run", side_effect=_fake_agy_run):
+                out_e2e = kernel.runner.run_task(t_e2e)
+            self.assertTrue(out_e2e["ok"])
+            self.assertEqual(seen_kw.get("tool_read_dirs"), ())
+            self.assertEqual(seen_kw.get("tool_state_dirs"), ())
+            self.assertIs((seen_kw.get("process_meta") or {}).get("no_local_tools"), True)
+
+            # 混合标记（sandbox_ok + host_internal + host_readonly）仍按 proxied 放行
+            ro_plan = kernel.handle_ipc({"op": "tool_plan", "name": "ro-probe", "args": [], "token": tok_agy})
+            self.assertEqual(ro_plan.get("mode"), "proxied")
+            mix_plan = kernel.handle_ipc({"op": "tool_plan", "name": "mix-probe", "args": [], "token": tok_agy})
+            self.assertEqual(mix_plan.get("mode"), "proxied")
+
+            # codex 任务兼容
+            cdx_plan = kernel.handle_ipc({"op": "tool_plan", "name": "local-calc", "args": [], "token": tok_cdx})
+            self.assertEqual(cdx_plan.get("mode"), "local")
+
+            # 接管路径（takeover_meta）须补传 process_meta["no_local_tools"] = True
+            t_tk = kernel.tasks.create(owner_role="研发部", backend="gemini", text="接管测试")
+            seen_pmeta = {}
+            def _fake_takeover(meta, **kw):
+                seen_pmeta.update(kw.get("process_meta") or {})
+                return {"ok": True, "text": "done", "session": "s-tk", "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            with mock.patch.object(kernel.runner, "_takeover_existing_run", side_effect=_fake_takeover):
+                out_tk = kernel.runner.run_task(t_tk, takeover_meta={"backend": "gemini", "session": "s-tk", "run_id": "r-tk-1"})
+            self.assertTrue(out_tk["ok"])
+            self.assertIs(seen_pmeta.get("no_local_tools"), True)

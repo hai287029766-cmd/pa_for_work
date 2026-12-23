@@ -91,8 +91,11 @@ def resolve_cli_model(model, cfg_key, default, *, cfg=None):
 def child_env(*, proxy="", extra=None, include_dudu_bin=True):
     env = {
         k: v for k, v in os.environ.items()
-        if not k.startswith(("CLAUDE", "ANTHROPIC", "ANTIGRAVITY_"))
-        and k not in {"OPENAI_API_KEY", "DUDU_ROLE", "DUDU_TOKEN", "DUDU_AUTH_FILE", "DUDU_TASK_ID", "DUDU_TASK_LEAF", "DUDU_CONFIG"}
+        if not k.startswith(("CLAUDE", "ANTHROPIC", "ANTIGRAVITY_", "DYLD_", "LD_", "PYTHON"))
+        and k not in {
+            "OPENAI_API_KEY", "DUDU_ROLE", "DUDU_TOKEN", "DUDU_AUTH_FILE",
+            "DUDU_TASK_ID", "DUDU_TASK_LEAF", "DUDU_CONFIG",
+        }
     }
     if eff_proxy := (proxy or env.get("HTTPS_PROXY") or env.get("HTTP_PROXY") or "").strip():
         env.update(HTTP_PROXY=eff_proxy, HTTPS_PROXY=eff_proxy)

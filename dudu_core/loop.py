@@ -1374,7 +1374,7 @@ class Kernel:
 
     def _authenticate_ipc(self, body, peer_pid):
         """S1：令牌绑定 pgid；本机写操作须带 owner.key；无令牌连接仅允许只读操作。"""
-        base = {"letter_id": None, "run_id": None, "origin_from": None, "is_task": False, "is_social": False, "social_policy": None, "role_read_only": False, "task_id": None, "project": None}
+        base = {"letter_id": None, "run_id": None, "origin_from": None, "is_task": False, "is_social": False, "social_policy": None, "role_read_only": False, "no_local_tools": False, "task_id": None, "project": None}
         if tok := str(body.get("token") or "").strip():
             info = self.tokens.verify(tok)
             if info is None:
@@ -1393,7 +1393,8 @@ class Kernel:
                     **{k: info.get(k) for k in ("letter_id", "run_id", "origin_from", "task_id", "project")},
                     "is_task": bool(info.get("is_task")), "is_social": bool(info.get("is_social")),
                     "social_policy": copy.deepcopy(info.get("social_policy")),
-                    "role_read_only": bool(info.get("role_read_only"))}
+                    "role_read_only": bool(info.get("role_read_only")),
+                    "no_local_tools": bool(info.get("no_local_tools"))}
         if str(body.get("caller_role") or "").strip():
             raise PermissionError("缺少有效的会话令牌")
         if peer_pid and (meta := active_role_for_pid(peer_pid)) is not None:
@@ -1402,6 +1403,7 @@ class Kernel:
                     "lead": (False if is_t else bool(meta.get("lead"))), "is_owner": False, "readonly_only": False, "is_task": is_t,
                     "is_social": bool(meta.get("is_social")), "social_policy": copy.deepcopy(meta.get("social_policy")),
                     "role_read_only": bool(meta.get("role_read_only")),
+                    "no_local_tools": bool(meta.get("no_local_tools")),
                     "letter_id": meta.get("task_id") if is_t else meta.get("letter_id"), "run_id": meta.get("run_id"), "task_id": meta.get("task_id") if is_t else None}
         if okey := str(body.get("owner_key") or "").strip():
             exp = read_owner_key(self.config_override) or ensure_owner_key(self.config_override)
@@ -1597,9 +1599,14 @@ class Kernel:
             if tool is not None and tool.get("host_internal") and not (tool.get("host_readonly") or is_readonly_tool_call(tool, call_args)):
                 raise PermissionError("一次性任务会话禁止调用宿主机状态修改工具")
             _reject_privileged_tool_flags(call_args, "一次性任务会话")
+        if auth.get("no_local_tools") and req_tool_obj is not None and req_tool_obj.get("sandbox_ok") and not (req_tool_obj.get("outward") or req_tool_obj.get("host_internal") or req_tool_obj.get("needs_credentials")):
+            raise PermissionError(f"工具「{req_tool_obj['name']}」为 sandbox_ok 本地工具，不允许在 agy 沙箱任务中经 dudu tool 本地执行（防绕过沙箱）")
         plan = self.tools.plan_call(body.get("name"), call_args, caller_role=auth["role"],
                                     role_read_only=eff_ro, is_owner=bool(auth.get("is_owner")),
+                                    allow_local=(not auth.get("no_local_tools")),
                                     task_id=auth.get("task_id"), run_id=auth.get("run_id"), letter_id=auth.get("letter_id"), project=auth.get("project"))
+        if auth.get("no_local_tools") and plan.get("mode") == "local":
+            raise PermissionError(f"工具「{plan.get('tool') or body.get('name')}」为 sandbox_ok 本地工具，不允许在 agy 沙箱任务中经 dudu tool 本地执行（防绕过沙箱）")
         if plan.get("mode") == "pending_approval":
             apr = plan["approval"]
             dir_targets = extract_approval_dir_targets(

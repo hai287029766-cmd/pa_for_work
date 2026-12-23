@@ -436,7 +436,7 @@ class ToolStore:
         rows = sorted((r for r in read_jsonl(self.calls_path) if not role or r.get("role") == role), key=lambda r: float(r.get("time") or 0.0), reverse=True)
         return rows[:limit] if limit else rows
 
-    def plan_call(self, name, extra_args=None, *, caller_role="user", role_read_only=False, is_owner=False, task_id=None, run_id=None, letter_id=None, project=None):
+    def plan_call(self, name, extra_args=None, *, caller_role="user", role_read_only=False, is_owner=False, allow_local=True, task_id=None, run_id=None, letter_id=None, project=None):
         tool = self.get_tool(name)
         if tool is None:
             raise ToolError(f"未登记的工具「{name}」（可用 dudu tools list 查看）")
@@ -458,6 +458,8 @@ class ToolStore:
                                     project=project, command=full_argv, cwd=tool.get("cwd") or "",
                                     policy_id=az.get("rule_id")))
             raise PermissionError(az["reason"])
+        if mode == "local" and not allow_local:
+            raise PermissionError(f"工具「{tool['name']}」为 sandbox_ok 本地工具，不允许在 agy 沙箱任务中经 dudu tool 本地执行（防绕过沙箱）")
         if az["decision"] == "auto":
             if mode == "local":
                 self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_auto_local", status="started",

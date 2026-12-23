@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """dudu 命令脚本入口。"""
 import sys
 from pathlib import Path
