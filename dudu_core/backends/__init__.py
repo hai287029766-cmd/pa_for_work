@@ -32,13 +32,15 @@ def empty_usage():
     return {"input_tokens": None, "output_tokens": None, "cache_tokens": None, "thinking_tokens": None, "context_ratio": None}
 
 
-def extract_usage(raw):
+def extract_usage(raw, *, input_includes_cache=False):
     if not isinstance(raw, dict):
         return empty_usage()
     pick = lambda *ks: next((raw[k] for k in ks if type(raw.get(k)) is int and raw[k] >= 0), None)
     inp, out = pick("input_tokens", "prompt_tokens", "inputTokens"), pick("output_tokens", "completion_tokens", "outputTokens")
     cache = pick("cache_read_tokens", "cached_input_tokens", "cached_tokens", "cache_tokens", "cacheReadTokens")
     think = pick("thinking_tokens", "reasoning_output_tokens", "reasoning_tokens", "thinkingTokens", "reasoningTokens")
+    if input_includes_cache and inp is not None and cache is not None:
+        inp = max(0, inp - cache)
     ratio = raw.get("context_usage_ratio")
     if not (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1.5):
         win = pick("context_window")

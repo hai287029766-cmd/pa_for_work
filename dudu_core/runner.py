@@ -493,9 +493,13 @@ class Runner:
             )
         finally:
             self.tokens.revoke(tok)
+        old_s = role.get("session")
+        res_s = res.get("session")
         record_usage(self.base, run_id=rid, letter_id=letter["id"], role=role["name"], project=letter.get("project"),
                      backend=role["backend"], model=res.get("model") or role.get("model") or "",
-                     status="handoff" if res.get("ok") else "handoff_failed", raw_usage=res.get("usage"), timestamp=float(self.wall_clock()))
+                     status="handoff" if res.get("ok") else "handoff_failed", raw_usage=res.get("usage"),
+                     timestamp=float(self.wall_clock()), session_id=res_s or old_s,
+                     is_task=False, is_resumed=bool(old_s and (not res_s or res_s == old_s)))
         self.roles.update_session(role["name"], expected_backend=role["backend"], expected_generation=role["generation"],
                                   session=None, session_rounds=0, context_ratio=None, bump_generation=True)
         return self.roles.get_role(role["name"]) or dict(role, session=None, session_rounds=0, context_ratio=None)
@@ -504,7 +508,8 @@ class Runner:
                            usage_role, usage_letter_id, usage_project, default_model_fn, invoke_once_fn,
                            takeover_pmeta_fn, on_session_expired_fn, on_stall_session_fn, on_stall_retry_fn,
                            get_candidates_fn, on_switch_fn, on_exhausted_fn, on_success_fn, on_cancelled_fn,
-                           on_aborted_fn, cancel_event=None, allow_transient_retry=False, on_transient_retry_fn=None):
+                           on_aborted_fn, cancel_event=None, allow_transient_retry=False, on_transient_retry_fn=None,
+                           is_task=False):
         tried, cur_b, cur_s, stall_c, exp_retried, trans_retried, pending = [], initial_backend, initial_session, initial_stall, False, False, takeover_meta
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -522,10 +527,13 @@ class Runner:
             if self.stop_event is not None and self.stop_event.is_set() and not res.get("ok"):
                 return on_aborted_fn()
 
+            res_s = res.get("session")
             record_usage(self.base, run_id=rid, letter_id=usage_letter_id, role=usage_role, project=usage_project,
                          backend=cur_b, model=res.get("model") or default_model_fn(),
                          status="ok" if res.get("ok") else (res.get("error_kind") or "error"),
-                         raw_usage=res.get("usage"), timestamp=float(self.wall_clock()))
+                         raw_usage=res.get("usage"), timestamp=float(self.wall_clock()),
+                         session_id=res_s or cur_s, is_task=is_task,
+                         is_resumed=bool(cur_s and (not res_s or res_s == cur_s)))
             if res.get("ok"):
                 return on_success_fn(res, rid, cur_b, cur_s)
             ek, er = res.get("error_kind"), res.get("error_reason") or "底座不可用"
@@ -829,5 +837,5 @@ class Runner:
             on_switch_fn=_on_switch, on_exhausted_fn=_on_exhausted, on_success_fn=_on_success,
             on_cancelled_fn=lambda: {"ok": False, "kind": "task", "cancelled": True, "task": state["task"]},
             on_aborted_fn=lambda: {"ok": False, "kind": "task", "aborted": True, "task": state["task"]},
-            cancel_event=cancel_event,
+            cancel_event=cancel_event, is_task=True,
         )

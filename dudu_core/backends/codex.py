@@ -70,7 +70,7 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
         (f["thread_id"] for f in reversed(frames) if f.get("type") == "thread.started" and f.get("thread_id")),
         session,
     )
-    usage = extract_usage(terminal.get("usage"))
+    usage = extract_usage(terminal.get("usage"), input_includes_cache=True)
     item = next(
         (f["item"] for f in reversed(frames)
          if f.get("type") == "item.completed" and isinstance(f.get("item"), dict) and f["item"].get("type") == "agent_message"),

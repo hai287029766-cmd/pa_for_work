@@ -19,12 +19,12 @@ from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_bac
 from .config import assistant_name, board_port, get_setting, load_config
 from .paths import (
     BEIJING, append_jsonl, atomic_bytes, atomic_json, board_info_path,
-    board_token_path, fmt_bj, health_log_path, read_json, read_jsonl, runs_root, state_dir,
+    board_token_path, fmt_bj, health_log_path, read_json, read_jsonl, roles_path, runs_root, state_dir,
 )
 from .jobs import public_job_view
 from .projects import parse_project_card
 from .tasks import TaskError, resolve_task_spec
-from .usage import UNREPORTED, list_usage
+from .usage import CUMULATIVE_SESSION_BACKENDS, TOKEN_FIELDS, UNREPORTED, USAGE_SCOPE_DELTA, list_usage
 
 ASTRA_WARN_RATIO = 0.20
 
@@ -153,15 +153,102 @@ def summarize_usage(state_base, cfg, *, now=None):
     new_win = lambda: {w: _empty_bucket() for w in cutoffs}
     overall, by_role, by_project, by_model, role_proj = new_win(), {}, {}, {}, {}
 
+    # 识别无状态角色（read_only 与社交群角色每轮均为全新会话，历史旧行不做跨行差分）
+    stateless_roles = set()
+    try:
+        raw_roles = read_json(roles_path(state_base), default=None)
+    except (OSError, ValueError, TypeError):
+        raw_roles = None
+    role_ro_map = {}
+    if isinstance(raw_roles, list):
+        for ritem in raw_roles:
+            if isinstance(ritem, dict) and ritem.get("name"):
+                is_ro = bool(ritem.get("read_only"))
+                role_ro_map[str(ritem["name"])] = is_ro
+                if is_ro:
+                    stateless_roles.add(str(ritem["name"]))
+    sg_cfg = ((cfg.get("feishu") or {}).get("social_groups") if isinstance(cfg.get("feishu"), dict) else None) or {}
+    if isinstance(sg_cfg, dict):
+        for gentry in sg_cfg.values():
+            if isinstance(gentry, dict) and isinstance(gentry.get("role"), str) and gentry["role"].strip():
+                grole = gentry["role"].strip()
+                if role_ro_map.get(grole) is not False:
+                    stateless_roles.add(grole)
+    dm_cfg = cfg.get("dm_escrow") if isinstance(cfg.get("dm_escrow"), dict) else {}
+    if isinstance(dm_cfg.get("role"), str) and dm_cfg["role"].strip():
+        dm_role = dm_cfg["role"].strip()
+        if role_ro_map.get(dm_role) is not False:
+            stateless_roles.add(dm_role)
+
+    legacy_prev = {}
+    def _clear_other_role_backends(role_name, cur_bk):
+        for k in [k for k in legacy_prev if k[0] == "role" and k[1] == role_name and k[2] != cur_bk]:
+            legacy_prev.pop(k, None)
+
     for row in list_usage(state_base):
         t = row.get("time")
-        if not isinstance(t, (int, float)) or t < cutoffs["30d"] or t > ts + 300:
+        if not isinstance(t, (int, float)) or isinstance(t, bool) or not math.isfinite(t) or t > ts + 300:
             continue
         role, proj = str(row.get("role") or "未知"), (str(row["project"]).strip() if row.get("project") else "未归类")
         backend, model = str(row.get("backend") or ""), str(row.get("model") or "")
+        bk_low = backend.strip().lower()
+        st_low = str(row.get("status") or "").strip().lower()
+        lid = str(row.get("letter_id") or "")
+        is_task_row = bool(row.get("is_task") or lid.startswith("t-"))
+        is_stateless_row = bool(is_task_row or role in stateless_roles)
+        vals0 = {k: row.get(k) if (type(row.get(k)) is int and row.get(k) >= 0) else None for k in TOKEN_FIELDS}
+        sess_legacy = str(row.get("session_id") or "").strip()
+
+        if row.get("usage_scope") == USAGE_SCOPE_DELTA:
+            vals = vals0
+            if not is_stateless_row and bk_low in CUMULATIVE_SESSION_BACKENDS:
+                _clear_other_role_backends(role, "")
+        else:
+            if not is_stateless_row and bk_low:
+                _clear_other_role_backends(role, bk_low)
+            if not any(v is not None for v in vals0.values()):
+                if not is_stateless_row and bk_low in CUMULATIVE_SESSION_BACKENDS and st_low in ("handoff", "handoff_failed"):
+                    legacy_prev.pop(("role", role, bk_low), None)
+                    if sess_legacy:
+                        legacy_prev.pop(("sess", bk_low, sess_legacy), None)
+                vals = vals0
+            else:
+                raw_total_in = (vals0["input_tokens"] or 0) if bk_low == "codex" else ((vals0["input_tokens"] or 0) + (vals0["cache_tokens"] or 0))
+                raw_out = vals0["output_tokens"] or 0
+                vals = dict(vals0)
+                if bk_low == "codex" and vals["input_tokens"] is not None and vals["cache_tokens"] is not None:
+                    vals["input_tokens"] = max(0, vals["input_tokens"] - vals["cache_tokens"])
+                if not is_stateless_row and bk_low in CUMULATIVE_SESSION_BACKENDS:
+                    lkey = ("sess", bk_low, sess_legacy) if sess_legacy else ("role", role, bk_low)
+                    prev = legacy_prev.get(lkey)
+                    same_seg = (
+                        prev is not None
+                        and raw_total_in >= prev["_raw_total_in"]
+                        and raw_out >= prev["_raw_out"]
+                        and all((vals[k] is None or prev.get(k) is None or vals[k] >= prev[k]) for k in TOKEN_FIELDS)
+                    )
+                    dvals = {
+                        k: ((vals[k] - (prev.get(k) or 0)) if (same_seg and vals[k] is not None) else vals[k])
+                        for k in TOKEN_FIELDS
+                    }
+                    if st_low in ("handoff", "handoff_failed"):
+                        legacy_prev.pop(lkey, None)
+                    else:
+                        legacy_prev[lkey] = {
+                            **{
+                                k: (vals[k] if vals[k] is not None else (prev.get(k) if (same_seg and prev) else None))
+                                for k in TOKEN_FIELDS
+                            },
+                            "_raw_total_in": raw_total_in,
+                            "_raw_out": raw_out,
+                        }
+                    vals = dvals
+
+        if t < cutoffs["30d"]:
+            continue
+
         mkey = f"{backend}/{model}" if model else (backend or "unknown")
         mode, rates = _lookup_rate(backend, model, cfg)
-        vals = {k: row.get(k) if type(row.get(k)) is int else None for k in ("input_tokens", "output_tokens", "cache_tokens", "thinking_tokens")}
         has_tok = any(v is not None for v in vals.values())
         tok_sum = sum(v or 0 for v in vals.values())
         in_c, ca_c, out_c, th_c = (
