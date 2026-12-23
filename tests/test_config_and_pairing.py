@@ -285,6 +285,64 @@ class TestConfigAndPairing(IsolatedDuduTestCase):
                 timeout=6.0, on_tick=kernel.step,
             ))
 
+    def test_voice_unread_config_and_read_receipt_helper(self):
+        """验证 voice.unread_* 配置热校验，以及 FeishuChannel.is_message_read_by 的 True / False / None 分支。"""
+        from unittest.mock import patch
+
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False) as kernel:
+            cfg0 = load_config(self.config_path)
+            self.assertTrue(cfg0["voice"]["unread_push_enabled"])
+            self.assertEqual(cfg0["voice"]["unread_push_minutes"], 10)
+            self.assertEqual(cfg0["voice"]["unread_quiet_hours"], "01:00-08:00")
+            self.assertEqual(cfg0["voice"]["unread_max_age_minutes"], 720)
+
+            self.assertEqual(cli_main(["config", "set", "voice.unread_push_minutes", "15"], state_base=self.state_dir, stdout=io.StringIO()), 0)
+            self.assertEqual(load_config(self.config_path)["voice"]["unread_push_minutes"], 15)
+            self.assertEqual(cli_main(["config", "set", "voice.unread_push_minutes", "0"], state_base=self.state_dir, stderr=io.StringIO()), 1)
+            self.assertEqual(cli_main(["config", "set", "voice.unread_push_minutes", "abc"], state_base=self.state_dir, stderr=io.StringIO()), 1)
+
+            self.assertEqual(cli_main(["config", "set", "voice.unread_quiet_hours", "23:30-08:00"], state_base=self.state_dir, stdout=io.StringIO()), 0)
+            self.assertEqual(load_config(self.config_path)["voice"]["unread_quiet_hours"], "23:30-08:00")
+            self.assertEqual(cli_main(["config", "set", "voice.unread_quiet_hours", ""], state_base=self.state_dir, stdout=io.StringIO()), 0)
+            self.assertEqual(load_config(self.config_path)["voice"]["unread_quiet_hours"], "")
+            self.assertEqual(cli_main(["config", "set", "voice.unread_quiet_hours", "25:00-08:00"], state_base=self.state_dir, stderr=io.StringIO()), 1)
+            self.assertEqual(cli_main(["config", "set", "voice.unread_quiet_hours", "08:00-08:00"], state_base=self.state_dir, stderr=io.StringIO()), 1)
+            self.assertEqual(cli_main(["config", "set", "voice.unread_push_minutes", "720"], state_base=self.state_dir, stderr=io.StringIO()), 1)
+
+            # FeishuChannel.is_message_read_by (fail-closed on malformed/truncated pagination)
+            self.assertIsNone(kernel.feishu.is_message_read_by("sent-fake", "ou_owner_test"))
+            self.assertIsNone(kernel.feishu.is_message_read_by("", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={"has_more": False, "items": [{"user_id": "ou_owner_test"}]}):
+                self.assertTrue(kernel.feishu.is_message_read_by("om_1", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={"has_more": False, "items": []}):
+                self.assertFalse(kernel.feishu.is_message_read_by("om_2", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={"has_more": False, "read_user_list": [{"user_id": "ou_owner_test"}]}):
+                self.assertTrue(kernel.feishu.is_message_read_by("om_3", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", side_effect=RuntimeError("api down")):
+                self.assertIsNone(kernel.feishu.is_message_read_by("om_4", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={}):
+                self.assertIsNone(kernel.feishu.is_message_read_by("om_5", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={"has_more": True, "items": [], "page_token": ""}):
+                self.assertIsNone(kernel.feishu.is_message_read_by("om_6", "ou_owner_test"))
+            with patch.object(kernel.feishu.lark, "api", return_value={"has_more": True, "items": [], "page_token": "tok-loop"}):
+                self.assertIsNone(kernel.feishu.is_message_read_by("om_7", "ou_owner_test"))
+            with patch.object(
+                kernel.feishu.lark,
+                "api",
+                side_effect=[
+                    {"has_more": True, "items": [{"user_id": "ou_other"}], "page_token": "p2"},
+                    {"has_more": False, "items": [{"user_id": "ou_owner_test"}]},
+                ],
+            ):
+                self.assertTrue(kernel.feishu.is_message_read_by("om_8", "ou_owner_test"))
+
+            # enqueue_only=True must stage in feishu_state.json without invoking lark.api synchronously
+            with patch.object(kernel.feishu.lark, "api", side_effect=AssertionError("must not call lark synchronously")):
+                self.assertTrue(kernel.feishu.send_md("voice-enqueue-only-test", "queued text", enqueue_only=True))
+            queued_st = json.loads((self.state_dir / "feishu_state.json").read_text(encoding="utf-8"))
+            self.assertIn("voice-enqueue-only-test", queued_st["deliveries"])
+            self.assertFalse(queued_st["deliveries"]["voice-enqueue-only-test"]["done"])
+
 
 if __name__ == "__main__":
     import unittest

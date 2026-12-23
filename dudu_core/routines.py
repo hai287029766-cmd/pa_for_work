@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import uuid
 from pathlib import Path
 
 from .backends import kill_pgid
+from .board import record_health_event
 from .config import get_setting
 from .paths import BEIJING, atomic_json, file_lock, fmt_bj, has_forbidden_char, read_json, routines_path, routines_state_path, state_dir
 from .permissions import is_under, protected_paths
@@ -23,9 +25,14 @@ from .permissions import is_under, protected_paths
 CATCHUP_SECONDS, ECHO_CHUNK_LIMIT, MAX_FILE_BYTES = 30 * 60, 3500, 2 * 1024 * 1024
 ROUTINE_RUN_RETENTION_SECONDS = 3 * 86400.0
 OUTPUT_WAKE_FAIL_THRESHOLD = 3
+DEFAULT_OUTPUT_BACKOFF_SECONDS = (300, 900, 3600)
 _ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _TEXT_ALLOWED_CC = frozenset({"\t", "\n"})
 _VALID_WAKE = ("always", "output", "change", "never")
+_PROXY_ENV_KEYS = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+})
 
 
 class RoutineError(ValueError):
@@ -97,12 +104,27 @@ def validate_row(row):
         err("wake 须为 always、output、change 或 never")
     if (ts := row.get("timeout_seconds")) is not None and not _is_int(ts, 1):
         err("timeout_seconds 须为正整数")
+    if "strip_proxy" in row and type(row["strip_proxy"]) is not bool:
+        err("strip_proxy 须为布尔值")
+    extra_policy = {}
+    if "output_backoff_seconds" in row and row["output_backoff_seconds"] is not None:
+        bo = row["output_backoff_seconds"]
+        if not (isinstance(bo, list) and len(bo) <= 10 and all(_is_int(x, 1, 86400) for x in bo)):
+            err("output_backoff_seconds 须为不超过 10 项、每项 1–86400 的整数数组")
+        extra_policy["output_backoff_seconds"] = list(bo)
+    for lim_k in ("max_wakes_per_hour", "max_wakes_per_day"):
+        if lim_k in row and row[lim_k] is not None:
+            if not _is_int(row[lim_k], 0, 500):
+                err(f"{lim_k} 须为 0–500 的整数")
+            extra_policy[lim_k] = row[lim_k]
     return {
         "id": ident, "to": to_name.strip(), "enabled": bool(row.get("enabled", False)),
         "schedule": copy.deepcopy(row["schedule"]), "task": task, "wake": wake,
         **({"command": list(cmd)} if cmd is not None else {}),
         **({"cwd": cwd} if cwd is not None else {}),
         **({"timeout_seconds": ts} if ts is not None else {}),
+        **({"strip_proxy": True} if row.get("strip_proxy") else {}),
+        **extra_policy,
     }
 
 
@@ -140,12 +162,18 @@ def format_command_echo(operation, rows, *, limit=ECHO_CHUNK_LIMIT):
     return parts
 
 
-def _command_env():
-    return {k: v for k, v in os.environ.items() if not any(s in k.upper() for s in ("KEY", "PASSWORD", "SECRET", "TOKEN")) and k not in ("DUDU_ROLE", "DUDU_TOKEN")}
+def _command_env(row=None):
+    drop_proxy = bool((row or {}).get("strip_proxy")) or str((row or {}).get("id") or "").startswith("perception-")
+    return {
+        k: v for k, v in os.environ.items()
+        if not any(s in k.upper() for s in ("KEY", "PASSWORD", "SECRET", "TOKEN"))
+        and k not in ("DUDU_ROLE", "DUDU_TOKEN")
+        and (not drop_proxy or k not in _PROXY_ENV_KEYS)
+    }
 
 
 def _capture_files(out_path, err_path):
-    dig, tail, has_out = hashlib.sha256(), b"", False
+    dig, out_dig, tail, has_out = hashlib.sha256(), hashlib.sha256(), b"", False
     for idx, p in enumerate((out_path, err_path)):
         if not p.is_file():
             continue
@@ -154,8 +182,20 @@ def _capture_files(out_path, err_path):
         with p.open("rb") as fh:
             while chunk := fh.read(65536):
                 dig.update(chunk)
+                if idx == 0:
+                    out_dig.update(chunk)
                 tail = (tail + chunk)[-16000:]
-    return has_out, dig.hexdigest(), tail.decode("utf-8", errors="replace")[-4000:]
+    return has_out, dig.hexdigest(), (out_dig.hexdigest() if has_out else None), tail.decode("utf-8", errors="replace")[-4000:]
+
+
+def _clear_output_dedup(rt):
+    for k in ("last_woken_output_digest", "last_woken_output_at", "same_output_streak"):
+        rt.pop(k, None)
+
+
+def _clear_breaker_state(rt):
+    for k in ("circuit_open_until", "circuit_episode_active"):
+        rt.pop(k, None)
 
 
 class RoutineManager:
@@ -316,6 +356,75 @@ class RoutineManager:
                 self._last_scan_minute = None
             return {"ids": [r["id"] for r in targets], "changed": [r["id"] for r in changing], "echoed": echoed}
 
+    def _record_wake(self, rt, now_ts, *, is_probe=False, probe_gap=None):
+        if is_probe:
+            if probe_gap is not None and probe_gap > 0:
+                rt["circuit_open_until"] = float(now_ts) + float(probe_gap)
+            rt["last_probe_at"] = float(now_ts)
+            rt["last_woken_at"] = float(now_ts)
+            return
+        hist = [float(t) for t in (rt.get("wake_history") or ()) if isinstance(t, (int, float)) and not isinstance(t, bool) and 0.0 <= (now_ts - float(t)) < 86400.0]
+        hist.append(float(now_ts))
+        rt["wake_history"] = hist[-1000:]
+        rt["last_woken_at"] = float(now_ts)
+
+    def _send_breaker_alert(self, row, cnt_1h, cnt_24h, max_h, max_d, cooldown_s, now_ts):
+        lead = self.roles.get_lead() if hasattr(self.roles, "get_lead") else None
+        lead_name = lead["name"] if isinstance(lead, dict) and lead.get("name") else row["to"]
+        msg = (
+            f"【例行唤醒熔断告警】例行任务「{row['id']}」（目标角色：{row['to']}）"
+            f"过去 1 小时已唤醒 {cnt_1h} 次（上限 {max_h}），24 小时已唤醒 {cnt_24h} 次（上限 {max_d}）。"
+            f"已自动降频熔断（冷却 {int(cooldown_s)} 秒至 {fmt_bj(now_ts + cooldown_s)}），期间仅保留到期兜底探测。"
+        )
+        try:
+            self.mailbox.enqueue(
+                lead_name, msg, sender="system", kind="notice",
+                priority="high", supersede_key=f"routine-breaker:{row['id']}", title=f"例行熔断：{row['id']}",
+            )
+            self._wake()
+        except Exception as exc:
+            logging.warning("例行熔断告警投递失败（%s）：%s", row["id"], exc)
+        try:
+            record_health_event(
+                self.base, role=row["to"], project=None, kind="routine_circuit_breaker", level="alert",
+                message=f"例行任务 {row['id']} 触发唤醒熔断（1h={cnt_1h}/{max_h}，24h={cnt_24h}/{max_d}），已冷却 {int(cooldown_s)}s",
+                timestamp=float(now_ts),
+            )
+        except Exception as exc:
+            logging.warning("记录例行熔断健康事件失败（%s）：%s", row["id"], exc)
+
+    def _allow_wake_under_breaker(self, row, rt, now_ts):
+        hist = [float(t) for t in (rt.get("wake_history") or ()) if isinstance(t, (int, float)) and not isinstance(t, bool) and 0.0 <= (now_ts - float(t)) < 86400.0]
+        rt["wake_history"] = hist
+        max_h = int(row["max_wakes_per_hour"]) if "max_wakes_per_hour" in row else int(get_setting("routines.max_wakes_per_hour", 15, path=self.config_override) or 0)
+        max_d = int(row["max_wakes_per_day"]) if "max_wakes_per_day" in row else int(get_setting("routines.max_wakes_per_day", 120, path=self.config_override) or 0)
+        cooldown_s = float(get_setting("routines.breaker_cooldown_seconds", 3600, path=self.config_override) or 3600)
+        probe_gap = cooldown_s
+        if max_h > 0:
+            probe_gap = max(probe_gap, float(math.ceil(3600.0 / max_h)))
+        if max_d > 0:
+            probe_gap = max(probe_gap, float(math.ceil(86400.0 / max_d)))
+        open_until = float(rt.get("circuit_open_until") or 0.0)
+        if open_until > 0.0:
+            if (open_until - now_ts) > probe_gap:
+                open_until = now_ts + probe_gap
+                rt["circuit_open_until"] = open_until
+            if now_ts < open_until:
+                return False, False, 0.0, f"触发唤醒熔断降频中（冷却至 {fmt_bj(open_until)}）"
+        cnt_1h = sum(1 for t in hist if 0.0 <= (now_ts - t) < 3600.0)
+        cnt_24h = len(hist)
+        over_limit = (max_h > 0 and cnt_1h >= max_h) or (max_d > 0 and cnt_24h >= max_d)
+        if not over_limit:
+            _clear_breaker_state(rt)
+            return True, False, 0.0, ""
+        if rt.get("circuit_episode_active"):
+            return True, True, probe_gap, ""
+        rt["circuit_open_until"] = now_ts + probe_gap
+        rt["circuit_episode_active"] = True
+        rt["circuit_tripped_count"] = int(rt.get("circuit_tripped_count") or 0) + 1
+        self._send_breaker_alert(row, cnt_1h, cnt_24h, max_h, max_d, probe_gap, now_ts)
+        return False, False, 0.0, f"触发唤醒熔断（1h={cnt_1h}/{max_h}，24h={cnt_24h}/{max_d}），已降频并告警主理"
+
     def _enqueue_routine_letter(self, row, attempt, *, evidence=None):
         if self.roles.get_role(row["to"]) is None:
             logging.warning("例行任务 %s 跳过：角色 %s 不存在", row["id"], row["to"])
@@ -325,16 +434,33 @@ class RoutineManager:
             body += f"\n\n命令退出码：{evidence.get('returncode')}"
             if out := (evidence.get("output") or "").strip():
                 body += f"\n命令输出：\n{out}"
-        if self.mailbox.enqueue(row["to"], body, sender="routine", kind="routine", event_key=f"routine:{row['id']}:{attempt}") is not None:
+        enq = self.mailbox.enqueue(
+            row["to"], body, sender="routine", kind="routine",
+            event_key=f"routine:{row['id']}:{attempt}", supersede_key=f"routine:{row['id']}",
+        )
+        if enq is not None:
             self._wake()
-        return True
+            return True
+        return False
 
-    def _finalize_command(self, row, attempt, code, status, *, has_stdout, digest, output):
+    def _try_wake(self, row, rt, attempt, now_ts, *, code, output):
+        if self.roles.get_role(row["to"]) is None:
+            return False, "，目标角色不存在"
+        ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, now_ts)
+        if not ok_brk:
+            return False, f"，{brk_msg}"
+        if not self._enqueue_routine_letter(row, attempt, evidence={"returncode": code, "output": output}):
+            return False, "，重复事件未入箱"
+        self._record_wake(rt, now_ts, is_probe=is_probe, probe_gap=probe_gap)
+        return True, ""
+
+    def _finalize_command(self, row, attempt, code, status, *, has_stdout, digest, stdout_digest=None, output=""):
         with file_lock(self.lock_path, exclusive=True):
             st = self._load_state_unlocked()
             rt = st["routines"].get(row["id"], {})
             if rt.get("attempt") != attempt or rt.get("phase") != "running":
                 return
+            now_ts = float(self.wall_clock())
             wake, prev_dig = row.get("wake", "always"), rt.get("output_digest", hashlib.sha256(b"").hexdigest())
             was_fail, prev_fail_dig, woke = bool(rt.get("failing")), rt.get("last_failed_digest"), False
             if code is not None and code != 0:
@@ -349,38 +475,69 @@ class RoutineManager:
                     elif digest is not None and digest == rt.get("last_woken_failed_digest"):
                         status += "，与上次失败输出相同，未重复唤醒"
                     else:
-                        if not (woke := self._enqueue_routine_letter(row, attempt, evidence={"returncode": code, "output": output})):
-                            status += "，目标角色不存在"
-                        elif digest is not None:
+                        woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                        status += note
+                        if woke and digest is not None:
                             rt["last_woken_failed_digest"] = digest
                 elif wake != "never":
                     same_fail = was_fail and digest is not None and digest == prev_fail_dig
                     if same_fail:
                         status += "，与上次失败输出相同，未重复唤醒"
-                    elif not (woke := self._enqueue_routine_letter(row, attempt, evidence={"returncode": code, "output": output})):
-                        status += "，目标角色不存在"
+                    else:
+                        woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                        status += note
             else:
                 rt.pop("failing", None)
                 rt.pop("fail_streak", None)
                 rt.pop("last_failed_digest", None)
                 rt.pop("last_woken_failed_digest", None)
-                if wake != "never" and ((was_fail and wake != "output") or wake == "always" or (wake == "output" and has_stdout) or (wake == "change" and digest is not None and digest != prev_dig)):
-                    if not (woke := self._enqueue_routine_letter(row, attempt, evidence={"returncode": code, "output": output})):
-                        status += "，目标角色不存在"
+                if wake == "output":
+                    if not has_stdout:
+                        _clear_output_dedup(rt)
+                    else:
+                        eff_dig = stdout_digest if stdout_digest is not None else digest
+                        raw_bo = row["output_backoff_seconds"] if "output_backoff_seconds" in row else get_setting("routines.output_backoff_seconds", list(DEFAULT_OUTPUT_BACKOFF_SECONDS), path=self.config_override)
+                        backoff = list(raw_bo) if isinstance(raw_bo, (list, tuple)) else list(DEFAULT_OUTPUT_BACKOFF_SECONDS)
+                        same_out = bool(backoff and eff_dig is not None and eff_dig == rt.get("last_woken_output_digest"))
+                        if same_out:
+                            o_streak = int(rt.get("same_output_streak") or 0)
+                            wait_sec = float(backoff[min(o_streak, len(backoff) - 1)])
+                            last_at = float(rt.get("last_woken_output_at") or 0.0)
+                            if now_ts < last_at:
+                                rt["last_woken_output_at"] = now_ts
+                                last_at = now_ts
+                            if (now_ts - last_at) < wait_sec:
+                                status += f"，与上次输出摘要相同，退避冷却中（{int(wait_sec)}s）"
+                            else:
+                                woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                                status += note
+                                if woke:
+                                    rt["last_woken_output_at"] = now_ts
+                                    rt["same_output_streak"] = o_streak + 1
+                        else:
+                            woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                            status += note
+                            if woke:
+                                rt["last_woken_output_digest"] = eff_dig
+                                rt["last_woken_output_at"] = now_ts
+                                rt["same_output_streak"] = 0
+                elif wake != "never" and (was_fail or wake == "always" or (wake == "change" and digest is not None and digest != prev_dig)):
+                    woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                    status += note
             if digest is not None:
                 rt["output_digest"] = digest
-            rt.update(phase="done", result=status, returncode=code, woke=woke, finished_at=float(self.wall_clock()))
+            rt.update(phase="done", result=status, returncode=code, woke=woke, finished_at=now_ts)
             atomic_json(self.state_path, st)
 
     def _run_command_worker(self, row, attempt):
         rdir = self.runs_dir / f"{row['id']}-{attempt}"
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_p, err_p = rdir / "stdout.log", rdir / "stderr.log"
-        has_out, dig, output, code, status = False, None, "", 127, "命令执行失败"
+        has_out, dig, out_dig, output, code, status = False, None, None, "", 127, "命令执行失败"
         try:
             cwd_dir = str(Path(row["cwd"]).expanduser()) if row.get("cwd") else None
             with out_p.open("wb") as of, err_p.open("wb") as ef:
-                proc = subprocess.Popen(row["command"], cwd=cwd_dir, env=_command_env(),
+                proc = subprocess.Popen(row["command"], cwd=cwd_dir, env=_command_env(row),
                                         stdin=subprocess.DEVNULL, stdout=of, stderr=ef, start_new_session=True)
             try:
                 code, status = proc.wait(timeout=row.get("timeout_seconds")), ""
@@ -388,13 +545,14 @@ class RoutineManager:
             except subprocess.TimeoutExpired:
                 kill_pgid(proc.pid, signal.SIGKILL)
                 code, status = proc.wait(), "命令超时"
-            has_out, dig, output = _capture_files(out_p, err_p)
+            has_out, dig, out_dig, output = _capture_files(out_p, err_p)
         except (OSError, ValueError) as exc:
             code, status = 127, f"启动或执行命令失败（{type(exc).__name__}）"
             output, dig = status, hashlib.sha256(status.encode("utf-8")).hexdigest()
+            out_dig = None
         finally:
             try:
-                self._finalize_command(row, attempt, code, status, has_stdout=has_out, digest=dig, output=output)
+                self._finalize_command(row, attempt, code, status, has_stdout=has_out, digest=dig, stdout_digest=out_dig, output=output)
             finally:
                 with self._active_lock:
                     self._active_cmds.pop(row["id"], None)
@@ -478,16 +636,30 @@ class RoutineManager:
                     if ident in self._active_cmds:
                         continue
                 attempt = str(slot * 60)
+                ver = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+                if rt.get("version") and rt.get("version") != ver:
+                    rt.pop("failing", None)
+                    rt.pop("fail_streak", None)
+                    rt.pop("last_failed_digest", None)
+                    rt.pop("last_woken_failed_digest", None)
+                    rt.pop("wake_history", None)
+                    _clear_output_dedup(rt)
+                    _clear_breaker_state(rt)
                 if row.get("command"):
-                    ver = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-                    if rt.get("version") and rt.get("version") != ver:
-                        rt.pop("failing", None)
-                        rt.pop("last_failed_digest", None)
                     rt.update(last_run=ts, phase="running", attempt=attempt, result="运行中", returncode=None, version=ver)
                     to_spawn.append((copy.deepcopy(row), attempt))
                 else:
-                    ok = self._enqueue_routine_letter(row, attempt)
-                    rt.update(last_run=ts, phase="done", attempt=attempt, result="已投递信箱" if ok else "已跳过，角色不存在")
+                    if self.roles.get_role(row["to"]) is None:
+                        rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result="已跳过，角色不存在", version=ver)
+                    else:
+                        ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, ts)
+                        if not ok_brk:
+                            rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result=brk_msg, version=ver)
+                        else:
+                            ok = self._enqueue_routine_letter(row, attempt)
+                            if ok:
+                                self._record_wake(rt, ts, is_probe=is_probe, probe_gap=probe_gap)
+                            rt.update(last_run=ts, phase="done", attempt=attempt, woke=ok, result="已投递信箱" if ok else "重复事件未入箱", version=ver)
                 triggered += 1
             if changed:
                 atomic_json(self.state_path, st)

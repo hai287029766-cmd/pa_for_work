@@ -63,9 +63,23 @@ DEFAULT_CONFIG = {
     },
     "memecub": {"api_key_env": "MEMECUB_API_KEY", "api_key_file": "", "base_url": "https://memecub.com"},
     "web_read": {"allow_private_network": False},
-    "voice": {"mirror_fast_status": False},
+    "voice": {
+        "mirror_fast_status": False,
+        "unread_push_enabled": True,
+        "unread_push_minutes": 10,
+        "unread_quiet_hours": "01:00-08:00",
+        "unread_max_age_minutes": 720,
+    },
     "task_fallback": ["codex", "gemini", "claude"],
-    "routines": {"echo_commands": False},
+    "routines": {
+        "echo_commands": False,
+        "output_backoff_seconds": [300, 900, 3600],
+        "max_wakes_per_hour": 15,
+        "max_wakes_per_day": 120,
+        "breaker_cooldown_seconds": 3600,
+    },
+    "mailbox": {"batch_max_letters": 6, "batch_max_chars": 15000},
+    "tasks": {"batch_coalesce_seconds": 20},
     "dm_escrow": {
         "enabled": False,
         "role": "私聊托管",
@@ -295,6 +309,22 @@ _POS_NUM = lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and
 _NONEMPTY = lambda v: isinstance(v, str) and bool(v.strip())
 _STR, _BOOL = (lambda v: isinstance(v, str)), (lambda v: isinstance(v, bool))
 _BLIST = lambda v: isinstance(v, list) and all(isinstance(x, str) and x in VALID_BACKENDS for x in v)
+_QUIET_HOURS_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$")
+
+
+def _valid_quiet_hours(v):
+    if not isinstance(v, str):
+        return False
+    s = v.strip()
+    if not s:
+        return True
+    m = _QUIET_HOURS_RE.fullmatch(s)
+    if not m:
+        return False
+    h1, m1, h2, m2 = (int(x) for x in m.groups())
+    if not (0 <= h1 <= 23 and 0 <= m1 <= 59 and 0 <= h2 <= 23 and 0 <= m2 <= 59):
+        return False
+    return (h1, m1) != (h2, m2)
 
 _VALIDATION_RULES = (
     ("max_parallel", _POS_INT, "max_parallel 必须为正整数（>= 1）"),
@@ -320,6 +350,13 @@ _VALIDATION_RULES = (
     ("lead.fallback", _BLIST, f"lead.fallback 必须为合法底座名称数组（可选：{', '.join(sorted(VALID_BACKENDS))}）"),
     ("task_fallback", _BLIST, f"task_fallback 必须为合法底座名称数组（可选：{', '.join(sorted(VALID_BACKENDS))}）"),
     ("routines.echo_commands", _BOOL, "routines.echo_commands 必须为布尔值（true/false）"),
+    ("routines.output_backoff_seconds", lambda v: isinstance(v, list) and len(v) <= 10 and all(type(x) is int and 1 <= x <= 86400 for x in v), "routines.output_backoff_seconds 必须为不超过 10 项、每项 1–86400 的整数数组"),
+    ("routines.max_wakes_per_hour", lambda v: type(v) is int and 0 <= v <= 500, "routines.max_wakes_per_hour 必须为 0–500 的整数"),
+    ("routines.max_wakes_per_day", lambda v: type(v) is int and 0 <= v <= 500, "routines.max_wakes_per_day 必须为 0–500 的整数"),
+    ("routines.breaker_cooldown_seconds", lambda v: type(v) is int and 60 <= v <= 86400, "routines.breaker_cooldown_seconds 必须为 60–86400 之间的整数"),
+    ("mailbox.batch_max_letters", lambda v: type(v) is int and 1 <= v <= 20, "mailbox.batch_max_letters 必须为 1–20 之间的整数"),
+    ("mailbox.batch_max_chars", lambda v: type(v) is int and 1000 <= v <= 100000, "mailbox.batch_max_chars 必须为 1000–100000 之间的整数"),
+    ("tasks.batch_coalesce_seconds", lambda v: type(v) is int and 0 <= v <= 300, "tasks.batch_coalesce_seconds 必须为 0–300 之间的整数"),
     ("agy.sandbox_departments", _BOOL, "agy.sandbox_departments 必须为布尔值（true/false）"),
     ("agy.sandbox_lead", _BOOL, "agy.sandbox_lead 必须为布尔值（true/false）"),
     ("agy.claude_model", _STR, "agy.claude_model 必须为字符串"),
@@ -328,6 +365,10 @@ _VALIDATION_RULES = (
     ("codex.model", _STR, "codex.model 必须为字符串"),
     ("codex.effort", lambda v: v in ("", "low", "medium", "high", "xhigh"), "codex.effort 无效（可选：low、medium、high、xhigh 或空字符串）"),
     ("voice.mirror_fast_status", _BOOL, "voice.mirror_fast_status 必须为布尔值（true/false）"),
+    ("voice.unread_push_enabled", _BOOL, "voice.unread_push_enabled 必须为布尔值（true/false）"),
+    ("voice.unread_push_minutes", lambda v: type(v) is int and 1 <= v <= 1440, "voice.unread_push_minutes 必须为 1–1440 之间的整数"),
+    ("voice.unread_quiet_hours", _valid_quiet_hours, "voice.unread_quiet_hours 格式无效（示例：01:00-08:00，留空关闭免打扰）"),
+    ("voice.unread_max_age_minutes", lambda v: type(v) is int and 10 <= v <= 10080, "voice.unread_max_age_minutes 必须为 10–10080 之间的整数"),
     ("dsh.model", _STR, "dsh.model 必须为字符串"),
     ("dsh.base_url", _STR, "dsh.base_url 必须为字符串"),
     ("dsh.api_key_env", _STR, "dsh.api_key_env 必须为字符串"),
@@ -395,6 +436,11 @@ def validate_config(cfg):
         val = _walk(cfg, dotted)
         if not check(None if val is _MISSING else val):
             raise ConfigError(msg)
+    v_cfg = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+    up_m = v_cfg.get("unread_push_minutes", DEFAULT_CONFIG["voice"]["unread_push_minutes"])
+    ma_m = v_cfg.get("unread_max_age_minutes", DEFAULT_CONFIG["voice"]["unread_max_age_minutes"])
+    if type(up_m) is int and type(ma_m) is int and ma_m < up_m + 10:
+        raise ConfigError("voice.unread_max_age_minutes 须比 voice.unread_push_minutes 至少大 10 分钟")
     for pk, pv in (cfg.get("paths") or {}).items():
         if not isinstance(pv, str):
             raise ConfigError(f"paths.{pk} 必须为字符串路径")

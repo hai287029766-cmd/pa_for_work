@@ -5,6 +5,7 @@ import os
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from dudu_core.approvals import ApprovalError, ApprovalsStore, validate_match
 from dudu_core.cli import main as cli_main
@@ -85,6 +86,7 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 "roles": ["主理", "研发部"],
             },
             irreversible_notify=True,
+            allowed_bool_params=["draft"],
         )
         self.assertEqual(tightened["match"]["prefixes"]["repo"], "org/design/specs")
         self.assertTrue(tightened["irreversible_notify"])
@@ -501,6 +503,457 @@ class TestApprovalsR9(IsolatedDuduTestCase):
             ts.pending_path.write_text(json.dumps(data), encoding="utf-8")
             self.assertEqual(ts.get_approval(aid_bad)["status"], "expired")
             self.assertEqual(ts.list_approvals(statuses=("pending",)), [])
+
+    def test_slashless_misapproval_guard_and_multi_pending_requires_id(self):
+        """无斜杠短回复「同意/批准/通过/拒绝」绝不误批待确认申请；多条待批缺编号时须拒批并列清单。"""
+        hit_log = self.root / "misapprove_hits.log"
+        tool_bin = write_executable(
+            self.root / "fake_out",
+            f"""
+            import sys
+            from pathlib import Path
+            with Path({json.dumps(str(hit_log))}).open("a", encoding="utf-8") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            print("RAN:" + " ".join(sys.argv[1:]))
+            """,
+        )
+        write_executable(
+            self.fake_bin / "fake_agy",
+            'import json; print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversation_id": "c-sl", "response": "ok"}}))',
+        )
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False) as kernel:
+            kernel.tools.add_tool("demo-redline", command=[str(tool_bin)], description="红线测试工具", outward=True)
+            p1 = kernel.tools.plan_call("demo-redline", ["one"], caller_role="主理")
+            a1 = p1["approval"]["id"]
+            for idx, txt in enumerate(("同意", "批准", "通过", "拒绝"), 1):
+                msg = kernel.feishu.accept_raw(_dm_msg(f"om_sl_{idx}", txt, ts_ms=1765871000000 + idx * 1000))
+                kernel.route_inbound(msg)
+                self.assertEqual(kernel.tools.get_approval(a1)["status"], "pending", msg=txt)
+            self.assertFalse(hit_log.exists())
+
+            p2 = kernel.tools.plan_call("demo-redline", ["two"], caller_role="主理")
+            a2 = p2["approval"]["id"]
+            for idx, txt in enumerate(("/同意", "/拒绝", "以后这类不再问"), 10):
+                msg = kernel.feishu.accept_raw(_dm_msg(f"om_mp_{idx}", txt, ts_ms=1765871000000 + idx * 1000))
+                kernel.route_inbound(msg)
+                self.assertEqual(kernel.tools.get_approval(a1)["status"], "pending", msg=txt)
+                self.assertEqual(kernel.tools.get_approval(a2)["status"], "pending", msg=txt)
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+            texts = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"]
+            self.assertTrue(any("当前有 2 条待确认申请" in t and a1 in t and a2 in t for t in texts), msg=texts)
+            self.assertFalse(hit_log.exists())
+
+    def test_perception_readonly_split_four_standing_rules_tighten_and_bounds(self):
+        """校验感知只读拆工具/免审子命令、宿主机 owner.key 写入 4 条长期授权、全部越界拦截与单调收紧。"""
+        echo_env = write_executable(
+            self.root / "fake_perc_tool",
+            """
+            import json, os, sys
+            print(json.dumps({
+                "args": sys.argv[1:],
+                "proxy": {k: os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")},
+            }))
+            """,
+        )
+        proxy_vars = {k: "http://127.0.0.1:7897" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")}
+        old_env = {k: os.environ.get(k) for k in proxy_vars}
+        os.environ.update(proxy_vars)
+        try:
+            with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False) as kernel:
+                kernel.roles.add_role("只读调度", backend="codex", duty="只读。", read_only=True)
+                # 1) 注册工具（含纯只读拆分工具、混合免审工具、非感知保留代理工具）
+                for argv in (
+                    ["tools", "add", "perception-factory-status", "--cmd", str(echo_env), "status", "--needs-credentials", "--strip-proxy", "--param-name", "pool", "--bool-param", "apply,dry_run"],
+                    ["tools", "add", "perception-factory-ops", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--readonly-action", "status", "--param-name", "pool,limit", "--bool-param", "apply,dry_run"],
+                    ["tools", "add", "perception-batch-run", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run"],
+                    ["tools", "add", "perception-pages-publish", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run"],
+                    ["tools", "add", "perception-ledger-record", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run,write"],
+                    ["tools", "add", "plain-proxy-keep", "--cmd", str(echo_env), "--needs-credentials"],
+                ):
+                    self.assertEqual(cli_main(argv, state_base=self.state_dir, stdout=io.StringIO()), 0, msg=argv)
+
+                # 2) 纯只读拆分工具 & readonly_actions=status 零审批（含 read_only 角色），且 --limit 10 不可免审
+                out_st = io.StringIO()
+                self.assertEqual(cli_main(["tool", "perception-factory-status", "--pool", "warm", "--apply"], state_base=self.state_dir, stdout=out_st), 0)
+                st_data = json.loads(out_st.getvalue())
+                self.assertEqual(st_data["args"], ["status", "--pool", "warm", "--apply"])
+                self.assertTrue(all(v is None for v in st_data["proxy"].values()))
+
+                ro_tok = kernel.tokens.issue(role="只读调度", lead=False, role_read_only=True, letter_id="m-ro", run_id="r-ro")
+                try:
+                    os.environ["DUDU_ROLE"] = "只读调度"
+                    os.environ["DUDU_TOKEN"] = ro_tok
+                    for pool in ("warm", "ma"):
+                        out_ro = io.StringIO()
+                        self.assertEqual(cli_main(["tool", "perception-factory-ops", "status", "--pool", pool, "--apply"], state_base=self.state_dir, stdout=out_ro), 0)
+                        self.assertEqual(json.loads(out_ro.getvalue())["args"], ["status", "--pool", pool, "--apply"])
+                    err_ro = io.StringIO()
+                    self.assertEqual(cli_main(["tool", "perception-factory-ops", "status", "--pool", "warm", "--limit", "10"], state_base=self.state_dir, stderr=err_ro), 1)
+                    self.assertIn("只读角色禁止", err_ro.getvalue())
+                finally:
+                    os.environ.pop("DUDU_ROLE", None)
+                    os.environ.pop("DUDU_TOKEN", None)
+                    kernel.tokens.revoke(ro_tok)
+
+                # 非感知且未标 strip_proxy 的工具应保留 HTTP_PROXY
+                out_keep = io.StringIO()
+                self.assertEqual(cli_main(["tool", "plain-proxy-keep"], state_base=self.state_dir, stdout=out_keep), 0)
+                self.assertEqual(json.loads(out_keep.getvalue())["proxy"]["HTTP_PROXY"], "http://127.0.0.1:7897")
+
+                # 3) 主理令牌伪造依据仍拒；宿主机 owner.key 本人直写 4 条规则成功
+                lead_tok = kernel.tokens.issue(role="主理", lead=True, letter_id="m-ld", run_id="r-ld")
+                try:
+                    os.environ["DUDU_ROLE"] = "主理"
+                    os.environ["DUDU_TOKEN"] = lead_tok
+                    err_ld = io.StringIO()
+                    rc_ld = cli_main(
+                        ["approvals", "add", "--scope", "越权测试", "--evidence", "host-fake-1", "--match-json", json.dumps({"tool": "perception-pages-publish", "forbid_positional": True})],
+                        state_base=self.state_dir, stderr=err_ld,
+                    )
+                    self.assertEqual(rc_ld, 1)
+                    self.assertIn("依据核对失败", err_ld.getvalue())
+                finally:
+                    os.environ.pop("DUDU_ROLE", None)
+                    os.environ.pop("DUDU_TOKEN", None)
+                    kernel.tokens.revoke(lead_tok)
+
+                rules_spec = [
+                    ("owner-ev-1", "感知预热池扩池", {"tool": "perception-factory-ops", "args_prefix": ["expand"], "params": {"pool": "warm"}, "int_ranges": {"limit": [1, 300]}, "forbid_positional": True}),
+                    ("owner-ev-2", "感知跑批白名单", {"tool": "perception-batch-run", "subcommands": ["formal", "sampling", "ma", "evening", "rerun", "retention"], "forbid_positional": True}),
+                    ("owner-ev-3", "感知看板发布", {"tool": "perception-pages-publish", "forbid_positional": True}),
+                    ("owner-ev-4", "感知复测台账回写", {"tool": "perception-ledger-record", "forbid_positional": True}),
+                ]
+                for ev_id, scope, mobj in rules_spec:
+                    self.assertEqual(
+                        cli_main(["approvals", "add", "--scope", scope, "--evidence", ev_id, "--excerpt", "本人确认", "--match-json", json.dumps(mobj)],
+                                 state_base=self.state_dir, stdout=io.StringIO()),
+                        0,
+                    )
+                self.assertEqual(len(kernel.approvals.list_rules()), 4)
+
+                # 4) 正向命中（含 outward_standing 去代理验真）
+                for name, argv in (
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "1", "--apply"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "300", "--apply"]),
+                    ("perception-batch-run", ["formal", "--apply"]),
+                    ("perception-batch-run", ["sampling", "--apply"]),
+                    ("perception-batch-run", ["ma", "--apply"]),
+                    ("perception-batch-run", ["evening", "--dry-run"]),
+                    ("perception-batch-run", ["rerun", "--apply"]),
+                    ("perception-batch-run", ["retention", "--apply"]),
+                    ("perception-pages-publish", ["--apply"]),
+                    ("perception-pages-publish", ["--dry-run"]),
+                    ("perception-ledger-record", ["--apply"]),
+                    ("perception-ledger-record", ["--apply", "--write"]),
+                ):
+                    out_ok = io.StringIO()
+                    self.assertEqual(cli_main(["tool", name, *argv], state_base=self.state_dir, stdout=out_ok), 0, msg=(name, argv))
+                    payload = json.loads(out_ok.getvalue())
+                    self.assertEqual(payload["args"], argv)
+                    self.assertTrue(all(v is None for v in payload["proxy"].values()), msg=payload["proxy"])
+
+                # 5) 越界调用全部拦截（pending_approval，不自动执行）
+                for name, argv in (
+                    ("perception-factory-ops", ["status", "--pool", "warm", "--limit", "10"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "301", "--apply"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "0", "--apply"]),
+                    ("perception-factory-ops", ["expand", "--pool", "ma", "--limit", "50", "--apply"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--apply"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "10", "extra"]),
+                    ("perception-factory-ops", ["expand", "--pool", "warm", "--limit", "10", "--foo", "bar"]),
+                    ("perception-batch-run", ["prepare", "--apply"]),
+                    ("perception-batch-run", ["confirm", "--apply"]),
+                    ("perception-batch-run", ["unknown", "--apply"]),
+                    ("perception-batch-run", ["--apply"]),
+                    ("perception-batch-run", ["formal", "--sha", "123"]),
+                    ("perception-pages-publish", ["extra"]),
+                    ("perception-pages-publish", ["--site", "/tmp"]),
+                    ("perception-ledger-record", ["--close"]),
+                    ("perception-ledger-record", ["close"]),
+                ):
+                    plan = kernel.tools.plan_call(name, argv, caller_role="主理")
+                    self.assertEqual(plan["mode"], "pending_approval", msg=(name, argv, plan))
+
+                # 6) 人工批准后 execute_approved 也必须剥离 6 个代理环境变量
+                oob_apr = kernel.tools.list_approvals(statuses=("pending",))[0]
+                res_app = kernel.tools.execute_approved(oob_apr)
+                self.assertEqual(res_app["returncode"], 0)
+                self.assertTrue(all(v is None for v in json.loads(res_app["stdout"])["proxy"].values()))
+
+                # 7) 单调收紧校验（subcommands / int_ranges / forbid_positional）
+                self.assertEqual(kernel.approvals.tighten(1, patch={"int_ranges": {"limit": [1, 200]}})[0]["match"]["int_ranges"]["limit"], [1, 200])
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(1, patch={"int_ranges": {"limit": [1, 250]}})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(1, patch={"forbid_positional": False})
+                self.assertEqual(kernel.approvals.tighten(2, patch={"subcommands": ["formal", "sampling"]})[0]["match"]["subcommands"], ["formal", "sampling"])
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(2, patch={"subcommands": ["formal", "prepare"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(2, patch={"args_prefix": ["formal", "--bad"]})
+                self.assertEqual(kernel.approvals.tighten(2, patch={"args_prefix": ["formal"]})[0]["match"]["args_prefix"], ["formal"])
+                with self.assertRaises(ApprovalError):
+                    validate_match({"tool": "x", "args_prefix": ["a"], "subcommands": ["b"]})
+
+                # Round 2 审计补测：tighten args_prefix 防偷渡与两步绕过、merge 重复归一化键拦截
+                for smuggle in (["expand", "--limit=99999"], ["expand", "--limit"], ["expand", "extra"]):
+                    with self.assertRaises(ApprovalError, msg=smuggle):
+                        kernel.approvals.tighten(1, patch={"args_prefix": smuggle})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(2, patch={"args_prefix": ["formal", "--sha=deadbeef"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(1, patch={"int_ranges": {"limit": [1, 10], "--limit": [1, 200]}})
+                for bad_ap in (["."], [".."], ["a/../b"], ["expand", "--limit=999"]):
+                    with self.assertRaises(ApprovalError, msg=bad_ap):
+                        validate_match({"tool": "x", "args_prefix": bad_ap, "forbid_positional": True})
+                with self.assertRaises(ApprovalError):
+                    validate_match({"tool": "x", "args_prefix": [".."]})
+                with self.assertRaises(ApprovalError):
+                    validate_match({"tool": "x", "args_prefix": ["a/../b"]})
+
+                # Round 3 S1：原规则无 args_prefix/subcommands 时禁止 tighten 新增
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(4, patch={"args_prefix": ["close"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(4, patch={"subcommands": ["close"]})
+                s1_rule = kernel.approvals.add("无子命令整数规则", {"tool": "demo-s1", "int_ranges": {"limit": [1, 10]}}, evidence={"message_id": "ev-s1", "sender_id": "ou_owner_test", "excerpt": "ok"})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s1_rule["id"], patch={"args_prefix": ["--limit", "99999"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s1_rule["id"], patch={"subcommands": ["close"]})
+
+                # Round 3 S2：无 forbid_positional 的 tighten 禁短参数、禁未声明布尔/选项值、禁两步冲突（显式声明 allowed_bool_params=["draft"] 后合法 --draft 仍通）
+                s2_rule = kernel.approvals.add("无fp评论规则", {"tool": "gitlab-mr", "args_prefix": ["comment"], "prefixes": {"repo": "org/design"}}, evidence={"message_id": "ev-s2", "sender_id": "ou_owner_test", "excerpt": "ok"})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s2_rule["id"], patch={"args_prefix": ["comment", "-r"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s2_rule["id"], patch={"args_prefix": ["comment", "--limit", "999"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s2_rule["id"], patch={"args_prefix": ["comment", "--force"]})
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s2_rule["id"], patch={"args_prefix": ["comment", "--draft"]})
+                self.assertEqual(
+                    kernel.approvals.tighten(s2_rule["id"], patch={"args_prefix": ["comment", "--draft"]}, allowed_bool_params=["draft"])[0]["match"]["args_prefix"],
+                    ["comment", "--draft"],
+                )
+                with self.assertRaises(ApprovalError):
+                    kernel.approvals.tighten(s2_rule["id"], patch={"params": {"draft": "false"}})
+
+                # 8) RoutineManager 对 perception-* 例行及显式 strip_proxy=True 的非感知例行剥离代理环境变量
+                from dudu_core.routines import RoutineError, _command_env, validate_row
+                env_perc = _command_env({"id": "perception-canary"})
+                row_sp = validate_row({"id": "custom-tts-job", "to": "主理", "schedule": {"every_minutes": 60}, "task": "测试", "strip_proxy": True})
+                self.assertTrue(row_sp.get("strip_proxy"))
+                for bad_sp in ("true", 1, None):
+                    with self.assertRaises(RoutineError, msg=bad_sp):
+                        validate_row({"id": "bad-sp", "to": "主理", "schedule": {"every_minutes": 60}, "task": "测试", "strip_proxy": bad_sp})
+                env_sp = _command_env(row_sp)
+                env_norm = _command_env(validate_row({"id": "writing-daily-article", "to": "主理", "schedule": {"every_minutes": 60}, "task": "写作"}))
+                for pk in proxy_vars:
+                    self.assertNotIn(pk, env_perc)
+                    self.assertNotIn(pk, env_sp)
+                    self.assertIn(pk, env_norm)
+
+                # tools_reg 严格校验 strip_proxy 布尔值 + timeout 参数透传
+                from dudu_core.tools_reg import ToolError
+                for bad_sp in ("false", 1, None):
+                    with self.assertRaises(ToolError, msg=bad_sp):
+                        kernel.tools.add_tool("bad-strip-tool", command=["/bin/echo"], needs_credentials=True, strip_proxy=bad_sp)
+                self.assertEqual(
+                    cli_main(
+                        ["tools", "add", "long-job-test", "--cmd", "/bin/echo", "--needs-credentials", "--timeout", "14400"],
+                        state_base=self.state_dir, stdout=io.StringIO(),
+                    ),
+                    0,
+                )
+                self.assertEqual(kernel.tools.get_tool("long-job-test")["timeout_seconds"], 14400)
+                # G3：DUDU_TOOL_IPC_TIMEOUT 非法值拦截与按工具动态推导默认值
+                from dudu_core.cli import _resolve_tool_ipc_timeout
+                from dudu_core.ipc import IPCError, request as ipc_request
+                for bad_to in ("abc", "inf", "nan", "-5", "0"):
+                    os.environ["DUDU_TOOL_IPC_TIMEOUT"] = bad_to
+                    try:
+                        err_to = io.StringIO()
+                        self.assertEqual(cli_main(["tool", "long-job-test"], state_base=self.state_dir, stderr=err_to), 1, msg=bad_to)
+                        self.assertIn("DUDU_TOOL_IPC_TIMEOUT", err_to.getvalue(), msg=bad_to)
+                    finally:
+                        os.environ.pop("DUDU_TOOL_IPC_TIMEOUT", None)
+                self.assertEqual(_resolve_tool_ipc_timeout("long-job-test", self.state_dir), 14415.0)
+                self.assertEqual(_resolve_tool_ipc_timeout("perception-factory-status", self.state_dir), 195.0)
+                # 沙箱场景下禁止客户端线程直读 state_dir/tools.json，必须经 tool_meta IPC 获取超时
+                import threading as _th
+                _orig_read_text = Path.read_text
+                def _deny_client_tools_read(self_p, *a, **kw):
+                    if _th.current_thread() is _th.main_thread() and self_p.name == "tools.json":
+                        raise PermissionError("sandbox blocked client read of tools.json")
+                    return _orig_read_text(self_p, *a, **kw)
+                with mock.patch.object(Path, "read_text", _deny_client_tools_read):
+                    self.assertEqual(_resolve_tool_ipc_timeout("long-job-test", self.state_dir), 14415.0)
+                # IPC tools_add 同样严格拒收非布尔 strip_proxy（带 owner_key 验真真实校验错误）
+                from dudu_core.config import read_owner_key
+                with self.assertRaises(IPCError) as ctx_sp:
+                    ipc_request(
+                        "tools_add", state_base=self.state_dir, owner_key=read_owner_key(self.config_path),
+                        name="bad-ipc-sp", command=["/bin/echo"], needs_credentials=True, strip_proxy="false",
+                    )
+                self.assertIn("strip_proxy", str(ctx_sp.exception))
+                # IPC tools_add 同样严格拒收非布尔 host_internal / host_readonly 及非 dict int_ranges
+                for bad_kw, expect_sub in (
+                    ({"host_internal": "false"}, "host_internal"),
+                    ({"host_readonly": "false"}, "host_readonly"),
+                    ({"sandbox_ok": "false"}, "sandbox_ok"),
+                    ({"needs_credentials": "false"}, "needs_credentials"),
+                    ({"outward": "false"}, "outward"),
+                    ({"irreversible": "false"}, "irreversible"),
+                    ({"host_internal": True, "int_ranges": "ack_mail=1..10"}, "int_ranges"),
+                ):
+                    with self.assertRaises(IPCError, msg=str(bad_kw)) as ctx_bad:
+                        ipc_request(
+                            "tools_add", state_base=self.state_dir, owner_key=read_owner_key(self.config_path),
+                            name="bad-ipc-hi", command=["/bin/echo"], **{"needs_credentials": True, **bad_kw},
+                        )
+                    self.assertIn(expect_sub, str(ctx_bad.exception))
+
+                # 9) 补齐审计缺口：bool_params 防放大、ASCII/超长 int_ranges、args_prefix 夹带参数拒绝、重复键拒绝、is_social/department 拦截
+                from dudu_core.approvals import build_rule_from_approval
+                with self.assertRaises(ApprovalError):
+                    build_rule_from_approval({"tool": "perception-ledger-record", "args": ["--dry-run"]}, bool_params=["apply", "dry_run", "write"])
+                with self.assertRaises(ApprovalError):
+                    build_rule_from_approval({"tool": "perception-ledger-record", "args": ["--apply"]}, bool_params=["apply", "dry_run", "write"])
+                rule_exact_b = build_rule_from_approval({"tool": "one-flag", "args": ["--apply"]}, bool_params=["apply"])
+                self.assertEqual(rule_exact_b["match"]["params"], {"apply": "true"})
+                self.assertTrue(rule_exact_b["match"]["forbid_positional"])
+                # bool_params 含位置参数或 -- 时必须拒建规则，不能静默丢弃位置参数
+                with self.assertRaises(ApprovalError):
+                    build_rule_from_approval({"tool": "one-flag", "args": ["--apply", "staging"]}, bool_params=["apply"])
+                with self.assertRaises(ApprovalError):
+                    build_rule_from_approval({"tool": "one-flag", "args": ["--apply", "--"]}, bool_params=["apply"])
+
+                # /同意并以后不再问 遇实时工具 bool_params 更新时拒建规则
+                kernel.tools.add_tool(
+                    "evolving-bool-tool", command=[str(echo_env)], outward=True, bool_params=["apply"],
+                )
+                ev_plan = kernel.tools.plan_call("evolving-bool-tool", ["--apply"], caller_role="主理")
+                self.assertEqual(ev_plan["mode"], "pending_approval")
+                ev_apr = ev_plan["approval"]
+                kernel.tools.add_tool(
+                    "evolving-bool-tool", command=[str(echo_env)], outward=True, bool_params=["apply", "write"],
+                )
+                before_cnt = len(kernel.approvals.list_rules())
+                kernel._handle_outward_decision(ev_apr["id"], approve=True, reply_key="rk-stale-bool", always=True, sender_id="ou_owner_test", chat_id="oc_dm_test", evidence_id="ev-stale-bool")
+                kernel.feishu.flush_outbox()
+                kernel.feishu.wait_outbox(timeout=2.0)
+                for _t in list(kernel._outward_threads):
+                    _t.join(timeout=5.0)
+                self.assertEqual(len(kernel.approvals.list_rules()), before_cnt)
+                self.assertTrue(any("布尔开关定义已更新" in m["raw"] for m in _sent_items(self.read_lark_store())))
+                # G1：校验失败不得残留未消费本人依据
+                self.assertIsNone(kernel.feishu.verify_owner_evidence("ev-stale-bool", tool="evolving-bool-tool", consume=False))
+
+                # G2：free_params 扩张不得静默丢弃原应锁定参数，且不残留未消费依据
+                kernel.tools.add_tool("evolving-free-tool", command=[str(echo_env)], outward=True, params=["chat_id"])
+                ef_apr = kernel.tools.plan_call("evolving-free-tool", ["--chat-id", "oc_1"], caller_role="主理")["approval"]
+                kernel.tools.add_tool("evolving-free-tool", command=[str(echo_env)], outward=True, free_params=["chat_id"])
+                kernel._handle_outward_decision(ef_apr["id"], approve=True, reply_key="rk-stale-free", always=True, sender_id="ou_owner_test", chat_id="oc_dm_test", evidence_id="ev-stale-free")
+                kernel.feishu.flush_outbox()
+                kernel.feishu.wait_outbox(timeout=2.0)
+                for _t in list(kernel._outward_threads):
+                    _t.join(timeout=5.0)
+                self.assertEqual(len(kernel.approvals.list_rules()), before_cnt)
+                self.assertTrue(any("自由参数定义已更新" in m["raw"] for m in _sent_items(self.read_lark_store())))
+                self.assertIsNone(kernel.feishu.verify_owner_evidence("ev-stale-free", tool="evolving-free-tool", consume=False))
+
+                # 真实 _execute_proxied 子进程运行期间 has_active_calls() 为 True、完成后回落 False
+                import threading, time as _time
+                sleeper = write_executable(self.root / "sleep_tool", "import time; time.sleep(0.35); print('done')")
+                kernel.tools.add_tool("sleep-check", command=[str(sleeper)], needs_credentials=True)
+                t_call = threading.Thread(target=lambda: kernel.tools.plan_call("sleep-check", [], caller_role="主理"))
+                t_call.start()
+                wait_until(kernel.tools.has_active_calls, timeout=2.0)
+                self.assertTrue(kernel.tools.has_active_calls())
+                with kernel._active_lock:
+                    kernel._pending_restart_keys.append("during_tool")
+                self.assertFalse(kernel._maybe_restart_when_idle())
+                t_call.join(timeout=3.0)
+                self.assertFalse(kernel.tools.has_active_calls())
+                with kernel._active_lock:
+                    kernel._pending_restart_keys.clear()
+
+                for bad_args in (
+                    ["expand", "--pool", "warm", "--limit", "10", "--limit", "301"],
+                    ["expand", "--pool", "warm", "--limit=301"],
+                    ["expand", "--pool", "warm", "--limit=-1"],
+                    ["expand", "--pool", "warm", "--limit=1e2"],
+                    ["expand", "--pool", "warm", "--limit=１０"],
+                    ["expand", "--pool", "warm", "--limit=" + ("9" * 5000)],
+                    ["expand", "--pool", "warm", "--limit", "10", "--"],
+                    ["expand", "--pool", "warm", "--limit", "10", "--apply=true"],
+                    ["expand", "--pool", "warm", "--limit", "10", "--apply=false"],
+                ):
+                    self.assertEqual(kernel.tools.plan_call("perception-factory-ops", bad_args, caller_role="主理")["mode"], "pending_approval", msg=bad_args)
+                with self.assertRaises(ApprovalError):
+                    validate_match({"tool": "x", "int_ranges": {"limit": [1, 10], "--limit": [1, 300]}})
+                with self.assertRaises(ApprovalError):
+                    validate_match({"tool": "x", "subcommands": [".."]})
+
+                # is_social 调带 readonly_actions 的对外工具仍须严拦
+                soc_tok = kernel.tokens.issue(role="只读调度", lead=False, is_social=True, social_policy={"allowed_tools": ["perception-factory-ops"]}, letter_id="m-s", run_id="r-s")
+                try:
+                    os.environ["DUDU_ROLE"] = "只读调度"
+                    os.environ["DUDU_TOKEN"] = soc_tok
+                    err_soc = io.StringIO()
+                    self.assertEqual(cli_main(["tool", "perception-factory-ops", "status", "--pool", "warm", "--apply"], state_base=self.state_dir, stderr=err_soc), 1)
+                    self.assertIn("外部普通群禁止", err_soc.getvalue())
+                finally:
+                    os.environ.pop("DUDU_ROLE", None)
+                    os.environ.pop("DUDU_TOKEN", None)
+                    kernel.tokens.revoke(soc_tok)
+
+                # kernel_proxied_readonly 路径同样剥离 6 个代理环境变量
+                out_ro_env = io.StringIO()
+                self.assertEqual(cli_main(["tool", "perception-factory-ops", "status", "--pool", "warm", "--apply"], state_base=self.state_dir, stdout=out_ro_env), 0)
+                self.assertTrue(all(v is None for v in json.loads(out_ro_env.getvalue())["proxy"].values()))
+                kernel.approvals.get(1)
+                self.assertIn("host_owner_cli", kernel.approvals.format_show(1))
+
+                # 非法 match 或空 scope 时不消费飞书本人依据，随后合法调用仍可用
+                kernel.feishu.record_approval_evidence("ev-keep-alive", tool="one-flag", sender_id="ou_owner_test", excerpt="同意", kind="message")
+                lead_tok2 = kernel.tokens.issue(role="主理", lead=True, letter_id="m-ev", run_id="r-ev")
+                try:
+                    os.environ["DUDU_ROLE"] = "主理"
+                    os.environ["DUDU_TOKEN"] = lead_tok2
+                    self.assertEqual(cli_main(["approvals", "add", "--scope", "x", "--evidence", "ev-keep-alive", "--match-json", json.dumps({"tool": "one-flag", "args_prefix": ["a"], "subcommands": ["b"]})], state_base=self.state_dir, stderr=io.StringIO()), 1)
+                    self.assertEqual(cli_main(["approvals", "add", "--scope", "   ", "--evidence", "ev-keep-alive", "--match-json", json.dumps({"tool": "one-flag", "params": {"apply": "true"}, "forbid_positional": True})], state_base=self.state_dir, stderr=io.StringIO()), 1)
+                    self.assertEqual(cli_main(["approvals", "add", "--scope", "合法复用依据", "--evidence", "ev-keep-alive", "--match-json", json.dumps({"tool": "one-flag", "params": {"apply": "true"}, "forbid_positional": True})], state_base=self.state_dir, stdout=io.StringIO()), 0)
+                finally:
+                    os.environ.pop("DUDU_ROLE", None)
+                    os.environ.pop("DUDU_TOKEN", None)
+                    kernel.tokens.revoke(lead_tok2)
+
+                # _pending_restart_keys 期间 kernel.step() 实际跳过到期例行与排队信件调度；has_active_calls 阻止空闲重启
+                kernel.routines.upsert_row({"id": "restart-guard-job", "to": "主理", "schedule": {"every_minutes": 1}, "task": "测试暂停"}, enable=True)
+                queued_lt = kernel.mailbox.enqueue("主理", "重启排空期间不应启动", sender="user")
+                with kernel._active_lock:
+                    kernel._pending_restart_keys.append("test_key")
+                kernel.step()
+                self.assertEqual(kernel.mailbox.get_letter("主理", queued_lt["id"])["status"], "queued")
+                st_rt = json.loads(kernel.routines.state_path.read_text(encoding="utf-8")) if kernel.routines.state_path.is_file() else {}
+                self.assertIsNone(((st_rt.get("routines") or {}).get("restart-guard-job") or {}).get("last_run"))
+                with kernel.tools._active_lock:
+                    kernel.tools._active_calls = 1
+                self.assertFalse(kernel._maybe_restart_when_idle())
+                with kernel.tools._active_lock:
+                    kernel.tools._active_calls = 0
+                with self.assertLogs(level="INFO"):
+                    self.assertTrue(kernel._maybe_restart_when_idle())
+                kernel.stop_event.clear()
+                kernel.restart_requested = False
+        finally:
+            for k, old_v in old_env.items():
+                if old_v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old_v
 
 
 if __name__ == "__main__":

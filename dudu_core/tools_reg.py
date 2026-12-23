@@ -5,17 +5,25 @@ import math
 import os
 import re
 import subprocess
+import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 
-from .approvals import norm_param_key
+from .approvals import _STRICT_INT_RE, _has_dotdot, norm_param_key, normalize_path_value, parse_call_params
 from .paths import (
     append_jsonl, atomic_json, file_lock, has_forbidden_char, outward_pending_path,
     read_json, read_jsonl, runs_root, state_dir, tool_calls_path, tools_path,
 )
+from .permissions import READ_REL, is_under, protected_paths
 
 TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_SUBCMD_RE = re.compile(r"[A-Za-z0-9_.:-]{1,48}")
+_PROXY_ENV_KEYS = frozenset({
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+})
 _CALL_SEQ, _APR_SEQ = itertools.count(1), itertools.count(1)
 MAX_IPC_OUTPUT, DEFAULT_TOOL_TIMEOUT = 120000, 180
 PENDING_APPROVAL_TTL_SECONDS = 86400.0
@@ -45,7 +53,60 @@ def _norm_param_list(raw):
     ))
 
 
-def _normalize_tool_entry(name, raw):
+def _is_under_folded(path_obj, roots):
+    cand = str(Path(path_obj).resolve(strict=False))
+    if sys.platform == "darwin":
+        cand_cmp = cand.casefold()
+        for r in roots:
+            rc = str(Path(r).resolve(strict=False)).casefold().rstrip("/")
+            if rc and (cand_cmp == rc or cand_cmp.startswith(rc + "/")):
+                return True
+        return False
+    return is_under(Path(cand), [Path(r).resolve(strict=False) for r in roots])
+
+
+def _sensitive_host_roots(state_base=None, config_override=None):
+    h = Path.home()
+    items = [
+        "/etc", "/private/etc",
+        *(str(h / rel) for rel in READ_REL),
+        *protected_paths(state_base=state_base, config_override=config_override)[1],
+    ]
+    return sorted({str(Path(x).resolve(strict=False)) for x in items if x})
+
+
+def _norm_host_roots(raw, *, state_base=None, config_override=None):
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ToolError("allowed_path_roots 须为字符串数组")
+    if not raw:
+        return []
+    home_p = Path.home().resolve(strict=False)
+    broad = {str(home_p), str(home_p / ".config"), str(home_p / ".local")}
+    broad_cmp = {x.casefold() for x in broad} if sys.platform == "darwin" else broad
+    sens = _sensitive_host_roots(state_base=state_base, config_override=config_override)
+    out = []
+    for item in raw:
+        txt = str(item or "").strip()
+        if not txt or "\0" in txt or has_forbidden_char(txt):
+            raise ToolError(f"allowed_path_roots 包含非法路径：{item!r}")
+        p = Path(txt).expanduser()
+        if not p.is_absolute():
+            raise ToolError(f"allowed_path_roots 须为绝对路径：{item!r}")
+        rp = str(p.resolve(strict=False))
+        segs = [s for s in rp.split("/") if s]
+        rp_cmp = rp.casefold() if sys.platform == "darwin" else rp
+        if len(segs) < 3 or rp_cmp in broad_cmp:
+            raise ToolError(f"allowed_path_roots 过于宽泛，拒绝：{item!r}")
+        if _is_under_folded(rp, sens):
+            raise ToolError(f"allowed_path_roots 禁止设为敏感系统或内核目录：{item!r}")
+        if rp not in out:
+            out.append(rp)
+    return out
+
+
+def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
     clean = normalize_tool_name(name)
     if not isinstance(raw, dict):
         raise ToolError(f"工具「{clean}」配置须为对象")
@@ -77,22 +138,132 @@ def _normalize_tool_entry(name, raw):
 
     path_params = _norm_param_list(raw.get("path_params"))
     params = list(dict.fromkeys([*_norm_param_list(raw.get("params")), *path_params]))
-    free_params = [p for p in _norm_param_list(raw.get("free_params")) if p not in params]
+    bool_params = [p for p in _norm_param_list(raw.get("bool_params")) if p not in params]
+    free_params = [p for p in _norm_param_list(raw.get("free_params")) if p not in params and p not in bool_params]
+    readonly_actions = []
+    for item in (raw.get("readonly_actions") or ()):
+        sa = str(item or "").strip()
+        if not sa or sa.startswith("-") or sa in (".", "..") or not _SUBCMD_RE.fullmatch(sa):
+            raise ToolError(f"工具「{clean}」readonly_actions 包含无效子命令：{item!r}")
+        if sa not in readonly_actions:
+            readonly_actions.append(sa)
+    for bk in ("sandbox_ok", "host_internal", "host_readonly", "needs_credentials", "outward", "irreversible", "strip_proxy"):
+        if bk in raw and type(raw[bk]) is not bool:
+            raise ToolError(f"工具「{clean}」{bk} 须为布尔值")
+    strip_proxy = bool(raw.get("strip_proxy", False))
+    host_internal = bool(raw.get("host_internal", False))
+    host_readonly = bool(raw.get("host_readonly", False))
+    allowed_path_roots = _norm_host_roots(raw.get("allowed_path_roots"), state_base=state_base, config_override=config_override)
+    if host_internal and path_params and not allowed_path_roots:
+        raise ToolError(f"工具「{clean}」为 host_internal 且声明了 path_params，必须显式配置 allowed_path_roots")
+    raw_subs = raw.get("allowed_subcommands")
+    if raw_subs is not None and not isinstance(raw_subs, (list, tuple)):
+        raise ToolError(f"工具「{clean}」allowed_subcommands 须为字符串数组")
+    allowed_subcommands = []
+    for item in (raw_subs or ()):
+        sa = str(item or "").strip()
+        if not sa or sa.startswith("-") or sa in (".", "..") or not _SUBCMD_RE.fullmatch(sa):
+            raise ToolError(f"工具「{clean}」allowed_subcommands 包含无效子命令：{item!r}")
+        if sa not in allowed_subcommands:
+            allowed_subcommands.append(sa)
+    int_ranges = {}
+    if raw.get("int_ranges") is not None:
+        if not isinstance(raw["int_ranges"], dict):
+            raise ToolError(f"工具「{clean}」int_ranges 须为键值对象")
+        for rk, rv in raw["int_ranges"].items():
+            nk = norm_param_key(rk)
+            if not re.fullmatch(r"[a-z0-9_]{1,64}", nk):
+                raise ToolError(f"工具「{clean}」int_ranges 键名无效：{rk!r}")
+            if nk in int_ranges:
+                raise ToolError(f"工具「{clean}」int_ranges 存在重复归一化键名：{nk}")
+            if not (isinstance(rv, (list, tuple)) and len(rv) == 2 and type(rv[0]) is int and type(rv[1]) is int and rv[0] <= rv[1]):
+                raise ToolError(f"工具「{clean}」int_ranges.{nk} 须为 [min_int, max_int] 且 min <= max")
+            int_ranges[nk] = [rv[0], rv[1]]
     return {
         "name": clean, "command": norm_cmd, "cwd": cwd, "description": desc,
         "sandbox_ok": bool(raw.get("sandbox_ok", False)),
+        "host_internal": host_internal, "host_readonly": host_readonly,
         "needs_credentials": bool(raw.get("needs_credentials", False)),
         "outward": bool(raw.get("outward", False)), "irreversible": bool(raw.get("irreversible", False)),
-        "params": params, "path_params": path_params, "free_params": free_params,
+        "params": params, "path_params": path_params, "bool_params": bool_params, "free_params": free_params,
+        "readonly_actions": readonly_actions, "allowed_subcommands": allowed_subcommands,
+        "int_ranges": int_ranges, "allowed_path_roots": allowed_path_roots, "strip_proxy": strip_proxy,
         "tool_dirs": list(dict.fromkeys(_expand_path(p) for p in (raw.get("tool_dirs") or ()) if str(p or "").strip())),
         "state_dirs": list(dict.fromkeys(_expand_path(p) for p in (raw.get("state_dirs") or ()) if str(p or "").strip())),
         "env": env_clean, "timeout_seconds": timeout,
     }
 
 
+def is_readonly_tool_call(tool, extra_args):
+    """判定对外混合工具的本次调用是否严格命中免审只读子命令（禁位置参数、禁 limit/write 等写参数）。"""
+    if not isinstance(tool, dict) or not (tool.get("readonly_actions") or ()):
+        return False
+    try:
+        args = _validate_extra_args(extra_args)
+    except ToolError:
+        return False
+    if not args or args[0] not in tool["readonly_actions"]:
+        return False
+    parsed, ok = parse_call_params(
+        args[1:],
+        declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())],
+        bool_params=tool.get("bool_params") or (),
+        allow_positional=False,
+    )
+    return bool(ok and "limit" not in parsed and "write" not in parsed)
+
+
+def validate_host_internal_call(tool, extra_args, *, state_base=None, config_override=None):
+    """严格校验宿主机内部受控工具（host_internal）的子命令、声明参数、整数区间与路径防穿越。"""
+    args = _validate_extra_args(extra_args)
+    allowed_subs = list(tool.get("allowed_subcommands") or ())
+    if allowed_subs:
+        if not args or args[0] not in allowed_subs:
+            raise ToolError(f"宿主机受控工具「{tool['name']}」仅允许子命令：{', '.join(allowed_subs)}")
+        rest = args[1:]
+    else:
+        rest = args
+    parsed, ok = parse_call_params(
+        rest,
+        declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())],
+        bool_params=tool.get("bool_params") or (),
+        allow_positional=False,
+    )
+    if not ok:
+        raise ToolError(f"宿主机受控工具「{tool['name']}」拒绝未声明参数、短参数、-- 或位置参数")
+    path_set = {norm_param_key(p) for p in (tool.get("path_params") or ()) if str(p or "").strip()}
+    ranges = tool.get("int_ranges") if isinstance(tool.get("int_ranges"), dict) else {}
+    sens_roots = _sensitive_host_roots(state_base=state_base, config_override=config_override) if path_set else ()
+    for k, vals in parsed.items():
+        for raw_v in vals:
+            sv = str(raw_v)
+            if k in path_set or _has_dotdot(sv):
+                if normalize_path_value(sv, label=f"参数 {k}", strict=False) is None:
+                    raise ToolError(f"宿主机受控工具「{tool['name']}」参数 {k} 路径非法或含穿越")
+                if k in path_set:
+                    if not (sv.startswith("/") or sv.startswith("~/")):
+                        raise ToolError(f"宿主机受控工具「{tool['name']}」参数 {k} 必须为绝对路径（/ 或 ~/ 开头）")
+                    real_p = Path(sv).expanduser().resolve(strict=False)
+                    if _is_under_folded(real_p, sens_roots):
+                        raise ToolError(f"宿主机受控工具「{tool['name']}」参数 {k} 禁止指向敏感系统或内核目录")
+                    roots = tool.get("allowed_path_roots") or ()
+                    if not roots or not _is_under_folded(real_p, roots):
+                        raise ToolError(f"宿主机受控工具「{tool['name']}」参数 {k} 越出 allowed_path_roots 白名单")
+            if k in ranges:
+                lo, hi = int(ranges[k][0]), int(ranges[k][1])
+                if not _STRICT_INT_RE.fullmatch(sv) or not (lo <= int(sv) <= hi):
+                    raise ToolError(f"宿主机受控工具「{tool['name']}」参数 {k}={sv!r} 越界，允许区间 [{lo}, {hi}]")
+    return args
+
+
 def _execution_mode(tool):
-    """outward > needs_credentials > sandbox_ok；未声明任何执行属性默认拒绝（None）。"""
-    for flag, mode in (("outward", "outward"), ("needs_credentials", "proxied"), ("sandbox_ok", "local")):
+    """outward > host_internal > needs_credentials > sandbox_ok；未声明任何执行属性默认拒绝（None）。"""
+    for flag, mode in (
+        ("outward", "outward"),
+        ("host_internal", "host_internal"),
+        ("needs_credentials", "proxied"),
+        ("sandbox_ok", "local"),
+    ):
         if tool.get(flag):
             return mode
     return None
@@ -104,9 +275,12 @@ def _expand_env_map(mapping):
 
 def _tool_kernel_env(tool, *, strip_secrets=False):
     blocked = {"DUDU_ROLE", "DUDU_TOKEN", "DUDU_TASK_ID", "DUDU_TASK_LEAF"}
+    drop_proxy = bool(tool.get("strip_proxy")) or str(tool.get("name") or "").startswith("perception-")
     env = {
         k: v for k, v in os.environ.items()
-        if k not in blocked and (not strip_secrets or not any(s in k.upper() for s in ("KEY", "PASSWORD", "SECRET", "TOKEN")))
+        if k not in blocked
+        and (not drop_proxy or k not in _PROXY_ENV_KEYS)
+        and (not strip_secrets or not any(s in k.upper() for s in ("KEY", "PASSWORD", "SECRET", "TOKEN")))
     }
     env.update(_expand_env_map(tool.get("env")))
     return env
@@ -146,11 +320,17 @@ def _is_stale_pending(rec, now, ttl_seconds):
 
 
 class ToolStore:
-    def __init__(self, state_base=None, *, approvals=None, clock=time.time):
-        self.base, self.approvals, self.clock = state_dir(state_base), approvals, clock
+    def __init__(self, state_base=None, *, approvals=None, config_override=None, clock=time.time):
+        self.base, self.approvals, self.config_override, self.clock = state_dir(state_base), approvals, config_override, clock
         self.path, self.lock_path = tools_path(self.base), self.base / "tools.lock"
         self.calls_path, self.pending_path = tool_calls_path(self.base), outward_pending_path(self.base)
         self.pending_lock = self.base / "outward_pending.lock"
+        self._active_lock = threading.Lock()
+        self._active_calls = 0
+
+    def has_active_calls(self):
+        with self._active_lock:
+            return bool(self._active_calls > 0)
 
     def _load_unlocked(self):
         raw = read_json(self.path, {})
@@ -162,7 +342,7 @@ class ToolStore:
         out = {}
         for name, val in pairs:
             try:
-                entry = _normalize_tool_entry(name, val)
+                entry = _normalize_tool_entry(name, val, state_base=self.base, config_override=self.config_override)
                 out[entry["name"]] = entry
             except ToolError:
                 continue
@@ -181,16 +361,21 @@ class ToolStore:
         return copy.deepcopy(item) if item else None
 
     def add_tool(self, name, *, command, cwd="", description="", sandbox_ok=False,
-                 needs_credentials=False, outward=False, irreversible=False,
-                 params=None, path_params=None, free_params=None, tool_dirs=None, state_dirs=None,
-                 env=None, timeout_seconds=None):
+                 host_internal=False, host_readonly=False, needs_credentials=False, outward=False,
+                 irreversible=False, params=None, path_params=None, bool_params=None, free_params=None,
+                 readonly_actions=None, allowed_subcommands=None, int_ranges=None, allowed_path_roots=None,
+                 strip_proxy=False, tool_dirs=None, state_dirs=None, env=None, timeout_seconds=None):
         entry = _normalize_tool_entry(name, {
             "command": command, "cwd": cwd, "description": description, "sandbox_ok": sandbox_ok,
+            "host_internal": host_internal, "host_readonly": host_readonly,
             "needs_credentials": needs_credentials, "outward": outward, "irreversible": irreversible,
-            "params": params or [], "path_params": path_params or [], "free_params": free_params or [],
+            "params": params or [], "path_params": path_params or [], "bool_params": bool_params or [], "free_params": free_params or [],
+            "readonly_actions": readonly_actions or [], "allowed_subcommands": allowed_subcommands or [],
+            "int_ranges": {} if int_ranges is None else int_ranges,
+            "allowed_path_roots": allowed_path_roots or [], "strip_proxy": strip_proxy,
             "tool_dirs": tool_dirs or [], "state_dirs": state_dirs or [], "env": env or {},
             **({"timeout_seconds": timeout_seconds} if timeout_seconds is not None else {}),
-        })
+        }, state_base=self.base, config_override=self.config_override)
         with file_lock(self.lock_path, exclusive=True):
             m = self._load_unlocked()
             m[entry["name"]] = entry
@@ -249,7 +434,7 @@ class ToolStore:
         if tool is None:
             raise ToolError(f"未登记的工具「{name}」（可用 dudu tools list 查看）")
         if (mode := _execution_mode(tool)) is None:
-            raise ToolError(f"工具「{tool['name']}」未声明执行属性（sandbox_ok / needs_credentials / outward），默认拒绝执行")
+            raise ToolError(f"工具「{tool['name']}」未声明执行属性（sandbox_ok / host_internal / needs_credentials / outward），默认拒绝执行")
         args = _validate_extra_args(extra_args)
         full_argv, call_id = [*tool["command"], *args], self.next_call_id()
         ctx = dict(caller_role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id, project=project)
@@ -260,11 +445,20 @@ class ToolStore:
                                     project=project, command=full_argv, cwd=tool.get("cwd") or ""))
             return {"mode": "local", "call_id": call_id, "tool": tool["name"], "command": full_argv,
                     "cwd": tool.get("cwd") or "", "env": _expand_env_map(tool.get("env")), "timeout_seconds": tool["timeout_seconds"]}
+        if mode == "host_internal":
+            validate_host_internal_call(tool, args, state_base=self.base, config_override=self.config_override)
+            return self._execute_proxied(tool, full_argv, call_id=call_id, mode_label="host_internal_proxied", **ctx)
         if mode == "proxied":
             return self._execute_proxied(tool, full_argv, call_id=call_id, **ctx)
 
+        if is_readonly_tool_call(tool, args):
+            return self._execute_proxied(tool, full_argv, call_id=call_id, mode_label="kernel_proxied_readonly", **ctx)
+
         if self.approvals is not None and (matched := self.approvals.find_match(
-            tool["name"], args, caller_role=caller_role, declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())], path_params=tool.get("path_params") or (),
+            tool["name"], args, caller_role=caller_role,
+            declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())],
+            bool_params=tool.get("bool_params") or (),
+            path_params=tool.get("path_params") or (),
         )) is not None:
             res = self._execute_proxied(tool, full_argv, call_id=call_id, mode_label="outward_standing", approval_id=f"rule-{matched['id']}", **ctx)
             updated = self.approvals.record_use(matched["id"]) or matched
@@ -287,25 +481,31 @@ class ToolStore:
     def _execute_proxied(self, tool, full_argv, *, call_id, caller_role, task_id, run_id, letter_id, project, mode_label="kernel_proxied", approval_id=None):
         started = float(self.clock())
         env = _tool_kernel_env(tool, strip_secrets=not tool.get("needs_credentials") and not tool.get("outward"))
+        with self._active_lock:
+            self._active_calls += 1
         try:
-            r = subprocess.run(full_argv, cwd=tool.get("cwd") or None, env=env, capture_output=True, text=True, timeout=tool.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT)
-            rc, out, err, status = int(r.returncode), r.stdout or "", r.stderr or "", ("ok" if r.returncode == 0 else f"exit_{r.returncode}")
-        except subprocess.TimeoutExpired as exc:
-            rc, status = 124, "timeout"
-            out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            err = (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")) + "\n工具执行超时"
-        except FileNotFoundError:
-            rc, out, err, status = 127, "", f"找不到可执行文件：{full_argv[0]}", "not_found"
-        except OSError as exc:
-            rc, out, err, status = 126, "", f"启动工具失败：{exc}", "os_error"
+            try:
+                r = subprocess.run(full_argv, cwd=tool.get("cwd") or None, env=env, capture_output=True, text=True, timeout=tool.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT)
+                rc, out, err, status = int(r.returncode), r.stdout or "", r.stderr or "", ("ok" if r.returncode == 0 else f"exit_{r.returncode}")
+            except subprocess.TimeoutExpired as exc:
+                rc, status = 124, "timeout"
+                out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                err = (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")) + "\n工具执行超时"
+            except FileNotFoundError:
+                rc, out, err, status = 127, "", f"找不到可执行文件：{full_argv[0]}", "not_found"
+            except OSError as exc:
+                rc, out, err, status = 126, "", f"启动工具失败：{exc}", "os_error"
 
-        dur = max(0, int((float(self.clock()) - started) * 1000))
-        extra = {"returncode": rc, "duration_ms": dur, "stdout_preview": _clip(out, 1000), "stderr_preview": _clip(err, 1000),
-                 **({"approval_id": approval_id} if approval_id else {})}
-        self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode=mode_label, status=status, role=caller_role,
-                                task_id=task_id, run_id=run_id, letter_id=letter_id, project=project, command=full_argv, cwd=tool.get("cwd") or "", **extra))
-        return {"mode": "proxied", "call_id": call_id, "tool": tool["name"], "returncode": rc,
-                "stdout": out[:MAX_IPC_OUTPUT], "stderr": err[:MAX_IPC_OUTPUT], "duration_ms": dur}
+            dur = max(0, int((float(self.clock()) - started) * 1000))
+            extra = {"returncode": rc, "duration_ms": dur, "stdout_preview": _clip(out, 1000), "stderr_preview": _clip(err, 1000),
+                     **({"approval_id": approval_id} if approval_id else {})}
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode=mode_label, status=status, role=caller_role,
+                                    task_id=task_id, run_id=run_id, letter_id=letter_id, project=project, command=full_argv, cwd=tool.get("cwd") or "", **extra))
+            return {"mode": "proxied", "call_id": call_id, "tool": tool["name"], "returncode": rc,
+                    "stdout": out[:MAX_IPC_OUTPUT], "stderr": err[:MAX_IPC_OUTPUT], "duration_ms": dur}
+        finally:
+            with self._active_lock:
+                self._active_calls = max(0, self._active_calls - 1)
 
     def record_local_result(self, *, call_id, tool, returncode, duration_ms=0, stdout_preview="", stderr_preview="",
                             caller_role="user", task_id=None, run_id=None, letter_id=None, project=None, command=None, cwd=""):
@@ -327,7 +527,9 @@ class ToolStore:
             "cwd": tool.get("cwd") or "", "env": dict(tool.get("env") or {}),
             "timeout_seconds": tool.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
             "needs_credentials": bool(tool.get("needs_credentials")), "outward": True, "irreversible": bool(tool.get("irreversible")),
-            "declared_params": list(tool.get("params") or ()), "path_params": list(tool.get("path_params") or ()), "free_params": list(tool.get("free_params") or ()),
+            "declared_params": list(tool.get("params") or ()), "path_params": list(tool.get("path_params") or ()),
+            "bool_params": list(tool.get("bool_params") or ()), "free_params": list(tool.get("free_params") or ()),
+            "strip_proxy": bool(tool.get("strip_proxy")),
             "caller_role": caller_role, "task_id": task_id, "run_id": run_id, "letter_id": letter_id,
             "project": project, "status": "pending", "created_at": float(self.clock()), "decided_at": None, "result": None,
         }
@@ -409,7 +611,8 @@ class ToolStore:
     def execute_approved(self, apr):
         spec = {"name": apr["tool"], "cwd": apr.get("cwd") or "", "env": apr.get("env") or {},
                 "timeout_seconds": apr.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
-                "needs_credentials": bool(apr.get("needs_credentials")), "outward": True}
+                "needs_credentials": bool(apr.get("needs_credentials")), "outward": True,
+                "strip_proxy": bool(apr.get("strip_proxy"))}
         res = self._execute_proxied(
             spec, list(apr["command"]), call_id=apr.get("call_id") or self.next_call_id(),
             caller_role=apr.get("caller_role") or "user", task_id=apr.get("task_id"), run_id=apr.get("run_id"),
@@ -429,9 +632,13 @@ class ToolStore:
         if not rows:
             return "当前没有已登记工具。"
         return "\n".join(
-            f"- {t['name']}｜[{','.join(f for f in ('sandbox_ok', 'needs_credentials', 'outward') if t.get(f)) or '未声明(拒绝)'}]"
+            f"- {t['name']}｜[{','.join(f for f in ('sandbox_ok', 'host_internal', 'host_readonly', 'needs_credentials', 'outward', 'strip_proxy') if t.get(f)) or '未声明(拒绝)'}]"
             f"｜命令：{' '.join(t['command'])}"
+            + (f"｜子命令：{','.join(t['allowed_subcommands'])}" if t.get("allowed_subcommands") else "")
             + (f"｜参数：{','.join(t['params'])}" if t.get("params") else "")
+            + (f"｜开关：{','.join(t['bool_params'])}" if t.get("bool_params") else "")
+            + (f"｜区间：{','.join(f'{k}∈[{v[0]},{v[1]}]' for k, v in (t.get('int_ranges') or {}).items())}" if t.get("int_ranges") else "")
+            + (f"｜免审子命令：{','.join(t['readonly_actions'])}" if t.get("readonly_actions") else "")
             + (f"｜{t['description']}" if t.get("description") else "")
             for t in rows
         )

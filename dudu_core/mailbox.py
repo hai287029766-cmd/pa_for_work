@@ -7,12 +7,61 @@ import re
 import time
 import uuid
 
-from .paths import atomic_json, file_lock, fmt_bj, mailbox_root, read_json, state_dir
+from .paths import atomic_json, file_lock, fmt_bj, has_forbidden_char, mailbox_root, read_json, state_dir
 from .roles import normalize_role_name
 
 _SEQ = itertools.count(1)
 _CTRL_CLEAN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
-ACTIVE_STATUSES, TERMINAL_STATUSES = frozenset({"queued", "running"}), frozenset({"done", "failed", "cancelled"})
+ACTIVE_STATUSES, TERMINAL_STATUSES = frozenset({"queued", "running"}), frozenset({"done", "failed", "cancelled", "superseded"})
+_VALID_PRIORITIES = frozenset({"", "high", "normal", "low"})
+
+
+def _letter_tier(letter, lead_name="主理"):
+    """4 级队列优先级：0=user直发 > 1=主理/高优/审批回执/面向user交付 > 2=常规部门协作 > 3=system汇总/routine/notice/low。"""
+    if letter.get("from") == "user":
+        return 0
+    prio = str(letter.get("priority") or "").strip().lower()
+    kind = str(letter.get("kind") or "task")
+    src = str(letter.get("from") or "")
+    if (
+        prio == "high"
+        or bool(letter.get("from_lead"))
+        or (lead_name and src == lead_name)
+        or kind == "tool_result"
+        or (kind in ("result", "task_summary") and letter.get("report_to") == "user")
+    ):
+        return 1
+    if prio != "low" and src not in ("system", "routine") and kind not in ("routine", "task_summary", "notice"):
+        return 2
+    return 3
+
+
+def _is_batchable_internal(letter):
+    return (
+        letter.get("from") != "user"
+        and not letter.get("is_social")
+        and letter.get("report_to") != "user"
+        and not letter.get("channel_tag")
+        and not (letter.get("attachments") or ())
+    )
+
+
+def _anchor_key(letter):
+    return (
+        str(letter.get("reply_chat_id") or "").strip(),
+        str(letter.get("reply_to") or "").strip(),
+        bool(letter.get("reply_in_thread", False)),
+    )
+
+
+def _eff_reply_target(letter, lead_name="主理"):
+    kind = str(letter.get("kind") or "task")
+    if kind == "routine" and not letter.get("report_to"):
+        return None
+    rt = letter.get("report_to") if kind in ("result", "task_summary") else letter.get("from")
+    if not rt:
+        return None
+    return lead_name if rt in ("system", "routine") else str(rt)
 EVENTS_RETENTION_SECONDS = 7 * 86400.0
 
 
@@ -62,9 +111,9 @@ class Mailbox:
         return next(((p, d) for p, d in self._iter_done_unlocked(role_name, newest_first=True) if d.get("id") == letter_id), (None, None))
 
     @staticmethod
-    def _priority_key(item):
+    def _priority_key(item, lead_name="主理"):
         p, l = item
-        return (0 if (l.get("from") == "user" and l.get("kind", "task") == "task") else 1, float(l.get("created") or 0.0), p.name)
+        return (_letter_tier(l, lead_name=lead_name), float(l.get("created") or 0.0), p.name)
 
     def _prune_events_unlocked(self, now):
         seen = read_json(self.events_path, {})
@@ -100,8 +149,16 @@ class Mailbox:
                 kind="task", report_to=None, event_key=None, source_message_id=None,
                 reply_chat_id=None, reply_to=None, reply_in_thread=False, is_team=False,
                 is_social=False, hide_signature=False, social_policy=None,
-                channel_tag=None, origin_query=None, origin_created=None):
+                channel_tag=None, origin_query=None, origin_created=None,
+                priority=None, supersede_key=None, from_lead=False):
         trole, now, seq, short = normalize_role_name(to_role), float(self.clock()), next(_SEQ), uuid.uuid4().hex[:8]
+        prio = str(priority or "").strip().lower()
+        if prio not in _VALID_PRIORITIES:
+            raise ValueError(f"信件 priority 无效：{priority!r}（可选：high / normal / low）")
+        raw_skey = str(supersede_key or "")
+        if raw_skey and (has_forbidden_char(raw_skey) or "\0" in raw_skey):
+            raise ValueError("信件 supersede_key 不能包含控制字符")
+        skey = raw_skey.strip()[:120]
         ch_tag = _CTRL_CLEAN_RE.sub(" ", str(channel_tag or "")).replace("】", "").replace("【", "").replace("｜", "").replace("|", "").strip()[:24]
         orig_q = " ".join(_CTRL_CLEAN_RE.sub(" ", str(origin_query or "")).split())[:300]
         orig_ts = (
@@ -121,6 +178,9 @@ class Mailbox:
             "kind": kind, "report_to": report_to, "stall_count": 0, "started_at": None,
             "reply_chat_id": str(reply_chat_id or "").strip(), "reply_to": str(reply_to or "").strip(),
             "reply_in_thread": bool(reply_in_thread), "is_team": bool(is_team),
+            **({"priority": prio} if prio and prio != "normal" else {}),
+            **({"from_lead": True} if from_lead else {}),
+            **({"supersede_key": skey} if skey and not is_social else {}),
             **({"is_social": True} if is_social else {}),
             **({"hide_signature": True} if hide_signature else {}),
             **({"social_policy": dict(social_policy)} if isinstance(social_policy, dict) else {}),
@@ -137,28 +197,61 @@ class Mailbox:
                     return None
                 seen[event_key] = now
                 atomic_json(self.events_path, seen)
+            if skey and not is_social:
+                _prank = {"low": 0, "": 1, "normal": 1, "high": 2}
+                new_anchor = _anchor_key(letter)
+                new_rank = _prank.get(str(letter.get("priority") or "normal"), 1)
+                sup_ids, sup_cnt = [], 0
+                for old_p, old_l in self._iter_active_unlocked(trole):
+                    if (
+                        old_l.get("status") == "queued"
+                        and old_l.get("supersede_key") == skey
+                        and old_l.get("from") != "user"
+                        and not old_l.get("is_social")
+                        and old_l.get("from") == letter["from"]
+                        and old_l.get("kind") == letter["kind"]
+                        and old_l.get("report_to") == letter["report_to"]
+                        and old_l.get("project") == letter["project"]
+                        and bool(old_l.get("from_lead")) == bool(letter.get("from_lead"))
+                        and bool(old_l.get("is_team")) == bool(letter.get("is_team"))
+                        and (old_l.get("channel_tag") or "") == (letter.get("channel_tag") or "")
+                        and not (old_l.get("attachments") or ())
+                        and not (letter.get("attachments") or ())
+                        and _anchor_key(old_l) == new_anchor
+                        and new_rank >= _prank.get(str(old_l.get("priority") or "normal"), 1)
+                    ):
+                        upd_old = dict(
+                            old_l, status="superseded", superseded_by=letter["id"], finished_at=now,
+                            result=f"已被同类新信件 {letter['id']} 覆盖折叠",
+                        )
+                        self._archive_file_unlocked(trole, old_p, upd_old)
+                        sup_ids.append(old_l["id"])
+                        sup_cnt += 1 + int(old_l.get("superseded_count") or 0)
+                if sup_cnt:
+                    letter["superseded_ids"] = sup_ids[-20:]
+                    letter["superseded_count"] = sup_cnt
             atomic_json(self.role_dir(trole) / f"{int(now * 1000):013d}-{seq:04d}-{short}.json", letter)
         return copy.deepcopy(letter)
 
-    def list_letters(self, role_name, *, statuses=None):
+    def list_letters(self, role_name, *, statuses=None, lead_name="主理"):
         allowed = set(statuses) if statuses is not None else None
         need_done = allowed is None or not allowed.issubset(ACTIVE_STATUSES)
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name) + (self._iter_done_unlocked(role_name) if need_done else [])
         if allowed is not None:
             items = [(p, d) for p, d in items if d.get("status") in allowed]
-        items.sort(key=self._priority_key if allowed == {"queued"} else (lambda x: (float(x[1].get("created") or 0.0), x[0].name)))
+        items.sort(key=(lambda x: self._priority_key(x, lead_name=lead_name)) if allowed == {"queued"} else (lambda x: (float(x[1].get("created") or 0.0), x[0].name)))
         return [copy.deepcopy(d) for _, d in items]
 
     def recent_finished(self, role_name, *, limit=5):
         found = []
         with file_lock(self.lock_path, exclusive=False):
-            found.extend(d for _, d in self._iter_active_unlocked(role_name) if d.get("status") in ("done", "failed"))
+            found.extend(d for _, d in self._iter_active_unlocked(role_name) if d.get("status") in ("done", "failed") and not d.get("bundled_into"))
             ddir = self.root / normalize_role_name(role_name) / "done"
             if ddir.is_dir():
                 for mdir in sorted((p for p in ddir.iterdir() if p.is_dir() and not p.name.startswith(".")), reverse=True):
                     for p in sorted(mdir.glob("*.json"), reverse=True):
-                        if not p.name.startswith(".") and isinstance(d := read_json(p), dict) and d.get("status") in ("done", "failed"):
+                        if not p.name.startswith(".") and isinstance(d := read_json(p), dict) and d.get("status") in ("done", "failed") and not d.get("bundled_into"):
                             found.append(d)
                             if len(found) >= limit * 2:
                                 break
@@ -172,18 +265,26 @@ class Mailbox:
             _, data = self._find_unlocked(role_name, letter_id, include_done=True)
             return copy.deepcopy(data) if data else None
 
-    def role_snapshot(self, role_name):
+    def role_snapshot(self, role_name, *, lead_name="主理"):
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name)
-        running = next((copy.deepcopy(d) for _, d in items if d.get("status") == "running"), None)
-        queued = sorted(((p, d) for p, d in items if d.get("status") == "queued"), key=self._priority_key)
+        running = next((copy.deepcopy(d) for _, d in items if d.get("status") == "running" and not d.get("bundled_into")), None)
+        queued = sorted(((p, d) for p, d in items if d.get("status") == "queued"), key=lambda x: self._priority_key(x, lead_name=lead_name))
         return running, [copy.deepcopy(d) for _, d in queued]
 
     def running_count(self, role_name):
         with file_lock(self.lock_path, exclusive=False):
-            return sum(1 for _, d in self._iter_active_unlocked(role_name) if d.get("status") == "running")
+            return sum(1 for _, d in self._iter_active_unlocked(role_name) if d.get("status") == "running" and not d.get("bundled_into"))
 
     def claim_next(self, role_name, run_id=None, *, allow_parallel_social=False):
+        return self.claim_next_batch(
+            role_name, run_id=run_id, max_letters=1, max_chars=0, allow_parallel_social=allow_parallel_social,
+        )
+
+    def claim_next_batch(self, role_name, run_id=None, *, max_letters=6, max_chars=15000,
+                         lead_name="主理", is_lead=False, allow_parallel_social=False):
+        lim_n = max(1, int(max_letters or 1))
+        lim_c = max(0, int(max_chars or 0))
         with file_lock(self.lock_path, exclusive=True):
             items = self._iter_active_unlocked(role_name)
             running = [d for _, d in items if d.get("status") == "running"]
@@ -191,42 +292,117 @@ class Mailbox:
                 return None
             queued = sorted(
                 ((p, d) for p, d in items if d.get("status") == "queued" and (not running or d.get("is_social"))),
-                key=self._priority_key,
+                key=lambda x: self._priority_key(x, lead_name=lead_name),
             )
             if not queued:
                 return None
-            p, l = queued[0]
-            runs = list(l.get("runs") or [])
+            p1, l1 = queued[0]
+            now = float(self.clock())
+            selected = [(p1, l1)]
+            resolved_rt = None if is_lead else _eff_reply_target(l1, lead_name=lead_name)
+            if lim_n > 1 and not running and _is_batchable_internal(l1):
+                anchor1 = _anchor_key(l1)
+                tier1 = _letter_tier(l1, lead_name=lead_name)
+                is_rt1 = l1.get("kind") == "routine"
+                total_chars = len(str(l1.get("text") or ""))
+                blocked_senders = set()
+                for pc, lc in queued[1:]:
+                    if len(selected) >= lim_n:
+                        break
+                    src = str(lc.get("from") or "")
+                    if (
+                        src in blocked_senders
+                        or not _is_batchable_internal(lc)
+                        or _anchor_key(lc) != anchor1
+                        or _letter_tier(lc, lead_name=lead_name) != tier1
+                        or (lc.get("kind") == "routine") != is_rt1
+                    ):
+                        if src:
+                            blocked_senders.add(src)
+                        continue
+                    cand_rt = None if is_lead else _eff_reply_target(lc, lead_name=lead_name)
+                    if not is_lead and cand_rt != resolved_rt:
+                        if src:
+                            blocked_senders.add(src)
+                        continue
+                    cand_len = len(str(lc.get("text") or ""))
+                    if lim_c > 0 and (total_chars + cand_len) > lim_c:
+                        if src:
+                            blocked_senders.add(src)
+                        continue
+                    selected.append((pc, lc))
+                    total_chars += cand_len
+            if len(selected) == 1:
+                runs = list(l1.get("runs") or [])
+                if run_id and run_id not in runs:
+                    runs.append(run_id)
+                updated = dict(l1, status="running", started_at=now, runs=runs)
+                atomic_json(p1, updated)
+                return copy.deepcopy(updated)
+            batched_ids = [lc["id"] for _, lc in selected[1:]]
+            bundled_meta = [
+                {
+                    "id": lc["id"], "from": lc.get("from") or "", "kind": lc.get("kind") or "task",
+                    "title": lc.get("title") or "", "project": lc.get("project"),
+                    "created": float(lc.get("created") or 0.0), "text": str(lc.get("text") or ""),
+                    "superseded_count": int(lc.get("superseded_count") or 0),
+                }
+                for _, lc in selected
+            ]
+            for pc, lc in selected[1:]:
+                cruns = list(lc.get("runs") or [])
+                if run_id and run_id not in cruns:
+                    cruns.append(run_id)
+                atomic_json(pc, dict(lc, status="running", started_at=now, runs=cruns, bundled_into=l1["id"]))
+            runs = list(l1.get("runs") or [])
             if run_id and run_id not in runs:
                 runs.append(run_id)
-            updated = dict(l, status="running", started_at=float(self.clock()), runs=runs)
-            atomic_json(p, updated)
+            updated = dict(
+                l1, status="running", started_at=now, runs=runs,
+                project=l1.get("project") or next((m["project"] for m in bundled_meta if m.get("project")), None),
+                batched_letter_ids=batched_ids,
+                batched_letters=bundled_meta,
+                batch_reply_target=resolved_rt,
+            )
+            atomic_json(p1, updated)
             return copy.deepcopy(updated)
 
-    def _mutate(self, role_name, letter_id, mutator, *, archive_if_terminal=False):
+    def _mutate(self, role_name, letter_id, mutator, *, archive_if_terminal=False, sync_companions=None):
         with file_lock(self.lock_path, exclusive=True):
             p, l = self._find_unlocked(role_name, letter_id, include_done=False)
             if p is None:
                 return None
+            comp_ids = list(l.get("batched_letter_ids") or ())
             mutator(l)
             self._archive_file_unlocked(role_name, p, l) if (archive_if_terminal and l.get("status") in TERMINAL_STATUSES) else atomic_json(p, l)
+            if sync_companions is not None and comp_ids:
+                for cid in comp_ids:
+                    cp, cl = self._find_unlocked(role_name, cid, include_done=False)
+                    if cp is None:
+                        continue
+                    sync_companions(cl)
+                    self._archive_file_unlocked(role_name, cp, cl) if (archive_if_terminal and cl.get("status") in TERMINAL_STATUSES) else atomic_json(cp, cl)
             return copy.deepcopy(l)
 
     def append_run(self, role_name, letter_id, run_id):
-        return self._mutate(role_name, letter_id, lambda l: l.__setitem__("runs", list(dict.fromkeys([*(l.get("runs") or ()), *([run_id] if run_id else ())]))))
+        _fn = lambda l: l.__setitem__("runs", list(dict.fromkeys([*(l.get("runs") or ()), *([run_id] if run_id else ())])))
+        return self._mutate(role_name, letter_id, _fn, sync_companions=_fn)
 
     def update_stall_count(self, role_name, letter_id, stall_count):
         return self._mutate(role_name, letter_id, lambda l: l.update(stall_count=int(stall_count)))
 
     def complete(self, role_name, letter_id, result_text, *, card_updated=None):
+        now = float(self.clock())
         def _apply(l):
             if l.get("status") != "cancelled":
-                l.update(status="done", result=str(result_text or ""), finished_at=float(self.clock()),
+                l.update(status="done", result=str(result_text or ""), finished_at=now,
                          **({"card_updated": bool(card_updated)} if card_updated is not None else {}))
-        return self._mutate(role_name, letter_id, _apply, archive_if_terminal=True)
+        return self._mutate(role_name, letter_id, _apply, archive_if_terminal=True, sync_companions=_apply)
 
     def fail(self, role_name, letter_id, error_text):
-        return self._mutate(role_name, letter_id, lambda l: l.get("status") != "cancelled" and l.update(status="failed", result=str(error_text or ""), finished_at=float(self.clock())), archive_if_terminal=True)
+        now = float(self.clock())
+        _apply = lambda l: l.get("status") != "cancelled" and l.update(status="failed", result=str(error_text or ""), finished_at=now)
+        return self._mutate(role_name, letter_id, _apply, archive_if_terminal=True, sync_companions=_apply)
 
     def _role_folders(self):
         return [d for d in sorted(self.root.iterdir()) if d.is_dir() and not d.name.startswith(".")] if self.root.is_dir() else []
@@ -252,8 +428,18 @@ class Mailbox:
                     prev = l.get("status")
                     if prev not in ACTIVE_STATUSES:
                         return f.name, copy.deepcopy(l), prev
-                    upd = dict(l, status="cancelled", result="已取消", finished_at=float(self.clock()))
+                    if prev == "running" and (parent_id := l.get("bundled_into")):
+                        pp, pl = self._find_unlocked(f.name, parent_id, include_done=False)
+                        if pp is not None and pl.get("status") == "running":
+                            raise ValueError(f"信件 {tid} 已合并至主批信件 {parent_id} 运行中，不可单独取消；如需中止整批请取消 {parent_id}")
+                    now = float(self.clock())
+                    comp_ids = list(l.get("batched_letter_ids") or ())
+                    upd = dict(l, status="cancelled", result="已取消", finished_at=now)
                     self._archive_file_unlocked(f.name, p, upd)
+                    for cid in comp_ids:
+                        cp, cl = self._find_unlocked(f.name, cid, include_done=False)
+                        if cp is not None and cl.get("status") in ACTIVE_STATUSES:
+                            self._archive_file_unlocked(f.name, cp, dict(cl, status="cancelled", result="已随主批信件取消", finished_at=now))
                     return f.name, copy.deepcopy(upd), prev
             for f in self._role_folders():
                 _, l = self._find_unlocked(f.name, tid, include_done=True)
@@ -266,7 +452,15 @@ class Mailbox:
             return [(f.name, copy.deepcopy(l)) for f in self._role_folders() for _, l in self._iter_active_unlocked(f.name) if l.get("status") == "running"]
 
     def mark_stalled_requeue(self, role_name, letter_id):
-        return self._mutate(role_name, letter_id, lambda l: l.update(status="queued", started_at=None, stall_count=int(l.get("stall_count") or 0) + 1, recovered=True))
+        def _primary(l):
+            l.update(status="queued", started_at=None, stall_count=int(l.get("stall_count") or 0) + 1, recovered=True)
+            for k in ("batched_letter_ids", "batched_letters", "batch_reply_target", "bundled_into"):
+                l.pop(k, None)
+        def _companion(l):
+            if l.get("status") == "running":
+                l.update(status="queued", started_at=None, stall_count=int(l.get("stall_count") or 0) + 1, recovered=True)
+                l.pop("bundled_into", None)
+        return self._mutate(role_name, letter_id, _primary, sync_companions=_companion)
 
     def transfer_unprocessed(self, from_role, to_role):
         """删除角色时仅将 queued 状态的信转给主理，不重复转移 running 中的信。"""

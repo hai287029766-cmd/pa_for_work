@@ -203,13 +203,29 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
     if role_skills:
         parts.append("\n".join(["【本角色技能】（按需先读对应 SKILL.md）：", *(f"- {s['name']}: {s['path'] or '（尚未在 skills.json 登记路径）'}" for s in role_skills)]))
 
-    meta = [f"信件编号：{letter['id']}", f"来源：{letter.get('from', 'user')}"]
-    meta.extend(f"{lbl}：{letter[k]}" for lbl, k in (("来源消息号", "source_message_id"), ("回复会话", "reply_chat_id"), ("原话题消息号", "reply_to"), ("标题", "title"), ("项目", "project")) if letter.get(k))
-    if letter.get("attachments"):
-        meta.append("附件：" + json.dumps(letter["attachments"], ensure_ascii=False))
-        if img_block := format_enriched_images_block(letter["attachments"], include_local_path=not is_ro_role):
-            meta.append("\n" + img_block)
-    parts.append("\n".join(meta) + "\n\n信件正文：\n" + str(letter.get("text") or ""))
+    batched = list(letter.get("batched_letters") or ())
+    if len(batched) > 1:
+        b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"]
+        for idx, it in enumerate(batched, 1):
+            it_meta = [f"编号：{it.get('id', '')}", f"来源：{it.get('from', 'system')}", f"类型：{it.get('kind', 'task')}"]
+            if it.get("title"):
+                it_meta.append(f"标题：{it['title']}")
+            if it.get("project"):
+                it_meta.append(f"项目：{it['project']}")
+            if int(it.get("superseded_count") or 0) > 0:
+                it_meta.append(f"已折叠同类旧信：{int(it['superseded_count'])} 封")
+            b_lines.append(f"--- 信件 {idx}/{len(batched)}（{'｜'.join(it_meta)}） ---\n{str(it.get('text') or '')}")
+        parts.append("\n\n".join(b_lines))
+    else:
+        meta = [f"信件编号：{letter['id']}", f"来源：{letter.get('from', 'user')}"]
+        meta.extend(f"{lbl}：{letter[k]}" for lbl, k in (("来源消息号", "source_message_id"), ("回复会话", "reply_chat_id"), ("原话题消息号", "reply_to"), ("标题", "title"), ("项目", "project")) if letter.get(k))
+        if int(letter.get("superseded_count") or 0) > 0:
+            meta.append(f"已折叠同类旧信：{int(letter['superseded_count'])} 封")
+        if letter.get("attachments"):
+            meta.append("附件：" + json.dumps(letter["attachments"], ensure_ascii=False))
+            if img_block := format_enriched_images_block(letter["attachments"], include_local_path=not is_ro_role):
+                meta.append("\n" + img_block)
+        parts.append("\n".join(meta) + "\n\n信件正文：\n" + str(letter.get("text") or ""))
 
     if is_ro_role:
         cmds = [
@@ -335,8 +351,10 @@ class Runner:
         if self.projects is None:
             return []
         found = {} if role.get("lead") else {p["id"]: p for p in self.projects.projects_for_role(role["name"], role.get("projects"))}
-        if letter.get("project") and (p := self.projects.get_project(letter["project"])) is not None:
-            found[p["id"]] = p
+        proj_ids = [letter.get("project"), *(it.get("project") for it in (letter.get("batched_letters") or ()) if isinstance(it, dict))]
+        for raw_pid in proj_ids:
+            if raw_pid and (p := self.projects.get_project(raw_pid)) is not None:
+                found[p["id"]] = p
         return list(found.values())
 
     def next_run_id(self):

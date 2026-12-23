@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from .approvals import (
     ApprovalError, ApprovalsStore, build_rule_from_approval,
-    extract_approval_dir_targets, format_match_brief,
+    extract_approval_dir_targets, format_match_brief, validate_match,
 )
 from .backends import active_role_for_pid, clean_protocol_residue, kill_active_matching, kill_all_active, pid_belongs_to_pgid
 from .board import (
@@ -35,7 +35,7 @@ from .ipc import IPCServer
 from .mailbox import Mailbox
 from .media import enrich_image_attachments, format_enriched_images_block
 from .pairing import PairingError, PairingStore, is_paired
-from .paths import state_dir
+from .paths import has_forbidden_char, state_dir
 from .projects import ProjectError, ProjectStore
 from .roles import RoleError, RoleStore
 from .routines import RoutineManager
@@ -43,8 +43,8 @@ from .runner import Runner, TokenRegistry
 from .skills import SkillStore
 from .social_fast import fast_social_triage
 from .social_memory import SocialMemoryStore
-from .tasks import TASK_BACKENDS, TaskStore, format_batch_summary
-from .tools_reg import ToolStore
+from .tasks import TASK_BACKENDS, TaskStore, format_batch_summary, format_multi_batch_summary
+from .tools_reg import ToolStore, is_readonly_tool_call
 from .voice_format import _safe_created_ts, _safe_pos_ts, humanize_for_voice, sanitize_line, should_include_spoken_preview
 from .worktree import remove_worktree
 
@@ -62,11 +62,11 @@ _DM_ONLY_PREFIXES = ("/绑定", "/授权", "/同意", "/拒绝", "/同意目录"
 # S1：集中式 IPC 权限矩阵（无令牌默认仅允许只读操作）
 READ_ONLY_OPS = frozenset({
     "status", "board_url", "board_snapshot", "project_list", "project_show",
-    "roles_list", "skills_list", "tools_list", "routines_list", "approvals_list", "approvals_show", "config_get",
+    "roles_list", "skills_list", "tools_list", "tool_meta", "routines_list", "approvals_list", "approvals_show", "config_get",
 })
-TASK_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tools_list"})
-SOCIAL_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "ask_owner", "social_memo"})
-ROLE_RO_ALLOWED_OPS = frozenset({"status", "roles_list", "tools_list", "tool_plan", "tool_record"})
+TASK_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tools_list", "tool_meta"})
+SOCIAL_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tool_meta", "ask_owner", "social_memo"})
+ROLE_RO_ALLOWED_OPS = frozenset({"status", "roles_list", "tools_list", "tool_meta", "tool_plan", "tool_record"})
 MAX_ASK_OWNER_PER_RUN = 3
 MAX_SOCIAL_MEMO_PER_RUN = 2
 SOCIAL_MEME_LOW_MIN_REPLIES = 4
@@ -471,13 +471,15 @@ class Kernel:
         self._bot_reply_history, self._bot_circuit_dm = {}, {}
         self._social_meme_state = {}
         self._explicit_deliveries = set()
+        self._flush_lock = threading.Lock()
+        self._last_task_flush_at = {}
         self._last_artifact_prune_at = 0.0
 
         self.roles = RoleStore(self.base, config_override=config_override)
         self.projects = ProjectStore(self.base, config_override=config_override, clock=wall_clock)
         self.skills, self.approvals = SkillStore(self.base), ApprovalsStore(self.base, clock=wall_clock)
         self.pairing = PairingStore(self.base, clock=wall_clock)
-        self.tools = ToolStore(self.base, approvals=self.approvals, clock=wall_clock)
+        self.tools = ToolStore(self.base, approvals=self.approvals, config_override=config_override, clock=wall_clock)
         self.mailbox = Mailbox(self.base, clock=wall_clock)
         self.social_memory = SocialMemoryStore(self.base, clock=wall_clock)
         self.tasks = TaskStore(self.base, config_override=config_override, projects=self.projects, clock=wall_clock)
@@ -529,10 +531,13 @@ class Kernel:
         return {"routine_runs": r_cnt, "runs": run_cnt}
 
     def _recover_on_startup(self):
+        all_running_letters = self.mailbox.list_running()
+        primary_letters = [(rn, lt) for rn, lt in all_running_letters if not lt.get("bundled_into")]
+        companion_letters = [(rn, lt) for rn, lt in all_running_letters if lt.get("bundled_into")]
         items = [
             ("letter", rn, lt, (r["backend"] if (r := self.roles.get_role(rn)) else None),
              (r.get("session") if r else None), ((r.get("model") or "") if r else ""))
-            for rn, lt in self.mailbox.list_running()
+            for rn, lt in primary_letters
         ] + [("task", None, t, t.get("backend"), t.get("session"), t.get("model") or "") for t in self.tasks.list_running()]
         for kind, rn, obj, db, ds, dm in items:
             runs = list(obj.get("runs") or [])
@@ -545,6 +550,13 @@ class Kernel:
                     self.recovered_letters.append(req)
             elif (req := self.tasks.mark_stalled_requeue(obj["id"])) is not None:
                 self.recovered_tasks.append(req)
+        takeover_primaries = {obj["id"] for kind, _rn, obj, _meta in self._pending_takeovers if kind == "letter"}
+        for rn, lt in companion_letters:
+            if lt.get("bundled_into") not in takeover_primaries:
+                cur = self.mailbox.get_letter(rn, lt["id"])
+                if cur is not None and cur.get("status") == "running":
+                    if (req := self.mailbox.mark_stalled_requeue(rn, lt["id"])) is not None:
+                        self.recovered_letters.append(req)
         self.routines.recover_on_startup(now=float(self.wall_clock()))
 
     def _start_takeovers(self):
@@ -1021,18 +1033,27 @@ class Kernel:
         if always or directory_scope:
             oid = str((load_config(self.config_override).get("owner") or {}).get("open_id") or "").strip()
             ev_id = str(evidence_id or f"apr-ev-{apr['id']}")
-            self.feishu.record_approval_evidence(ev_id, tool=apr["tool"], sender_id=sender_id or oid, excerpt=evidence_text or ("同意并按目录长期放行" if directory_scope else "同意并以后这类不再问"),
-                                                 kind="message", chat_id=chat_id, approval_id=apr["id"])
             te = self.tools.get_tool(apr["tool"]) or {}
-            declared = apr.get("declared_params") if "declared_params" in apr else (te.get("params") or ())
-            path_p = apr.get("path_params") if "path_params" in apr else (te.get("path_params") or ())
-            free_p = apr.get("free_params") if "free_params" in apr else (te.get("free_params") or ())
+            apr_bools = set(apr.get("bool_params") or ())
+            te_bools = set(te.get("bool_params") or ())
+            bool_mismatch = bool(te) and (te_bools != apr_bools)
+            free_expanded = bool(te) and bool(set(te.get("free_params") or ()) - set(apr.get("free_params") or ()))
+            declared = list(dict.fromkeys([*(apr.get("declared_params") or ()), *(te.get("params") or ())]))
+            path_p = list(dict.fromkeys([*(apr.get("path_params") or ()), *(te.get("path_params") or ())]))
+            bool_p = list(dict.fromkeys([*(apr.get("bool_params") or ()), *(te.get("bool_params") or ())]))
+            free_p = list(apr.get("free_params") or ())
             dir_opts = self._approval_dir_options(apr) if directory_scope else {}
             try:
+                if bool_mismatch:
+                    raise ApprovalError("工具布尔开关定义已更新，请重新触发审批或使用 approvals add 显式写入")
+                if free_expanded:
+                    raise ApprovalError("工具自由参数定义已更新，请重新触发审批或使用 approvals add 显式写入")
                 draft = build_rule_from_approval(
-                    apr, declared_params=declared, path_params=path_p, free_params=free_p,
+                    apr, declared_params=declared, path_params=path_p, free_params=free_p, bool_params=bool_p,
                     directory_scope=bool(directory_scope), custom_dir=custom_dir, **dir_opts,
                 )
+                self.feishu.record_approval_evidence(ev_id, tool=apr["tool"], sender_id=sender_id or oid, excerpt=evidence_text or ("同意并按目录长期放行" if directory_scope else "同意并以后这类不再问"),
+                                                     kind="message", chat_id=chat_id, approval_id=apr["id"])
                 verified = self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True)
                 if verified is None:
                     raise ApprovalError("本人同意依据核验失败")
@@ -1149,7 +1170,17 @@ class Kernel:
                 anchor["channel_tag"] = str(body["channel_tag"]).strip()[:24]
             if body.get("origin_query") and not anchor.get("origin_query"):
                 anchor["origin_query"] = str(body["origin_query"]).strip()[:300]
-        lt = self.mailbox.enqueue(target["name"], text, sender=auth["role"], project=proj, title=eff_title, report_to=rt, **anchor)
+        raw_skey = str(body.get("supersede_key") or "")
+        if raw_skey and (has_forbidden_char(raw_skey) or "\0" in raw_skey):
+            raise ValueError("supersede_key 不能包含控制字符")
+        clean_skey = raw_skey.strip()
+        if clean_skey.lower().startswith(("routine:", "routine-breaker:")):
+            raise PermissionError("禁止占用内核保留的 supersede_key 前缀（routine:/routine-breaker:）")
+        lt = self.mailbox.enqueue(
+            target["name"], text, sender=auth["role"], project=proj, title=eff_title, report_to=rt,
+            priority=body.get("priority") or None, supersede_key=clean_skey or None,
+            from_lead=bool(auth.get("lead")), **anchor,
+        )
         if auth.get("letter_id"):
             with self._active_lock:
                 self._explicit_deliveries.add((auth["letter_id"], target["name"]))
@@ -1164,19 +1195,32 @@ class Kernel:
                                 f"【派活】{auth['role']} → {target['name']}（{spec}）{proj_part}：{brief}")
         return {"letter": lt, "text": f"已投信至「{target['name']}」（{lt['id']}）"}
 
-    def _ipc_approvals_add(self, body, _auth):
+    def _ipc_approvals_add(self, body, auth):
         ev_id = str(body.get("evidence_message_id") or "").strip()
         if not ev_id:
             raise ApprovalError("新增长期授权必须提供本人针对该工具同意的依据编号（--evidence）")
-        m_obj = body.get("match")
-        tname = str((m_obj or {}).get("tool") or "").strip() if isinstance(m_obj, dict) else ""
-        if not tname:
-            raise ApprovalError("match.tool 不能为空")
+        scope = str(body.get("scope") or "").strip()
+        if not scope or has_forbidden_char(scope):
+            raise ApprovalError("长期授权范围（--scope）必须为非空字符串且不含控制字符")
+        m_obj = validate_match(body.get("match"))
+        tname = m_obj["tool"]
         verified = self.feishu.verify_owner_evidence(ev_id, tool=tname, consume=True)
         if verified is None:
-            raise PermissionError(f"依据核对失败：编号「{ev_id}」并非本人 24 小时内针对「{tname}」未消费的同意依据")
+            if auth.get("is_owner"):
+                if has_forbidden_char(ev_id):
+                    raise ApprovalError("依据编号包含非法控制字符")
+                owner_oid = str((load_config(self.config_override).get("owner") or {}).get("open_id") or "host_owner").strip() or "host_owner"
+                verified = {
+                    "message_id": ev_id,
+                    "sender_id": owner_oid,
+                    "excerpt": str(body.get("evidence_excerpt") or "宿主机本人 owner.key 直接写入长期授权").strip()[:500],
+                    "kind": "host_owner_cli",
+                    "tool": tname,
+                }
+            else:
+                raise PermissionError(f"依据核对失败：编号「{ev_id}」并非本人 24 小时内针对「{tname}」未消费的同意依据")
         irrev = bool(body.get("irreversible_notify", False)) or bool((self.tools.get_tool(tname) or {}).get("irreversible"))
-        rule = self.approvals.add(body.get("scope"), m_obj, evidence={
+        rule = self.approvals.add(scope, m_obj, evidence={
             "message_id": verified["message_id"], "sender_id": verified["sender_id"],
             "excerpt": verified.get("excerpt") or str(body.get("evidence_excerpt") or "").strip(),
             "kind": verified.get("kind") or "approve_always", "tool": tname,
@@ -1194,8 +1238,8 @@ class Kernel:
             tool = self.tools.get_tool(tname)
             if tool is None:
                 raise PermissionError(f"外部普通群未登记工具：{tname}")
-            if tool.get("outward"):
-                raise PermissionError("外部普通群禁止调用对外写操作工具")
+            if tool.get("outward") or (tool.get("host_internal") and not tool.get("host_readonly")):
+                raise PermissionError("外部普通群禁止调用对外写操作或宿主机状态修改工具")
             policy = auth.get("social_policy") or {}
             allowed = {str(x).strip() for x in (policy.get("allowed_tools") or ()) if str(x).strip()}
             if tool["name"] not in allowed:
@@ -1234,10 +1278,16 @@ class Kernel:
             tool = self.tools.get_tool(tname)
             if tool is None:
                 raise PermissionError(f"只读角色未登记工具：{tname}")
-            if tool.get("outward"):
+            if tool.get("outward") and not is_readonly_tool_call(tool, call_args):
                 raise PermissionError("只读角色禁止调用对外写操作工具")
+            if tool.get("host_internal") and not (tool.get("host_readonly") or is_readonly_tool_call(tool, call_args)):
+                raise PermissionError("只读角色禁止调用宿主机状态修改工具")
             _reject_privileged_tool_flags(call_args, "只读角色")
         elif auth.get("is_task"):
+            tname = str(body.get("name") or "").strip()
+            tool = self.tools.get_tool(tname)
+            if tool is not None and tool.get("host_internal") and not (tool.get("host_readonly") or is_readonly_tool_call(tool, call_args)):
+                raise PermissionError("一次性任务会话禁止调用宿主机状态修改工具")
             _reject_privileged_tool_flags(call_args, "一次性任务会话")
         plan = self.tools.plan_call(body.get("name"), call_args, caller_role=auth["role"],
                                     task_id=auth.get("task_id"), run_id=auth.get("run_id"), letter_id=auth.get("letter_id"), project=auth.get("project"))
@@ -1248,6 +1298,7 @@ class Kernel:
                 declared_params=apr.get("declared_params") or (),
                 path_params=apr.get("path_params") or (),
                 free_params=apr.get("free_params") or (),
+                bool_params=apr.get("bool_params") or (),
                 **self._approval_dir_options(apr),
             )
             self.feishu.send_card(
@@ -1652,7 +1703,14 @@ class Kernel:
             return {"rule": rule, "changed": ch, "text": txt}
 
         def _apr_tighten(b, _a):
-            rule, before = self.approvals.tighten(b.get("id"), new_match=b.get("new_match"), patch=b.get("patch"), scope=b.get("scope"), irreversible_notify=b.get("irreversible_notify"))
+            cur = self.approvals.get(b.get("id"))
+            te = self.tools.get_tool(((cur or {}).get("match") or {}).get("tool")) if cur else None
+            rule, before = self.approvals.tighten(
+                b.get("id"), new_match=b.get("new_match"), patch=b.get("patch"),
+                scope=b.get("scope"), irreversible_notify=b.get("irreversible_notify"),
+                allowed_bool_params=(te or {}).get("bool_params") or (),
+                path_params=(te or {}).get("path_params") or (),
+            )
             txt = f"已收紧第 {rule['id']} 条长期授权：{rule['scope']}｜新条件：{format_match_brief(rule['match'])}（原条件：{format_match_brief(before['match'])}）"
             self.feishu.send(f"approval-tightened-{rule['id']}-{int(rule['updated'] * 1000)}", txt)
             return {"rule": rule, "before": before, "text": txt}
@@ -1684,6 +1742,15 @@ class Kernel:
             res = self.routines.remove_row(b.get("id"), missing_ok=bool(b.get("missing_ok", False)))
             return {**res, "text": f"已移除例行任务「{res['id']}」" if res["removed"] else f"例行任务「{res['id']}」不存在，未改动。"}
 
+        def _tool_meta(b, a):
+            tname = str(b.get("name") or "").strip()
+            if a.get("is_social"):
+                allowed = {str(x).strip() for x in ((a.get("social_policy") or {}).get("allowed_tools") or ()) if str(x).strip()}
+                if tname not in allowed:
+                    return {"exists": False, "timeout_seconds": None}
+            t = self.tools.get_tool(tname)
+            return {"exists": t is not None, "timeout_seconds": t["timeout_seconds"] if t else None}
+
         return {
             "status": lambda _b, _a: {"text": self.format_status()},
             "board_url": _board_url,
@@ -1696,12 +1763,19 @@ class Kernel:
             "skills_add": lambda b, _a: (lambda r: {"skill": r, "text": f"已登记技能「{r['name']}」→ {r['path']}"})(self.skills.add_skill(b.get("name"), b.get("path"))),
             "skills_remove": lambda b, _a: (lambda r: {"skill": r, "text": f"已移除技能「{r['name']}」"})(self.skills.remove_skill(b.get("name"))),
             "tools_list": lambda _b, _a: {"tools": self.tools.list_tools(), "text": self.tools.format_list()},
+            "tool_meta": _tool_meta,
             "tools_add": lambda b, _a: (lambda r: {"tool": r, "text": f"已登记工具「{r['name']}」"})(self.tools.add_tool(
                 b.get("name"), command=b.get("command"), cwd=b.get("cwd") or "", description=b.get("description") or "",
-                sandbox_ok=bool(b.get("sandbox_ok", False)), needs_credentials=bool(b.get("needs_credentials", False)),
-                outward=bool(b.get("outward", False)), irreversible=bool(b.get("irreversible", False)),
-                params=b.get("params") or [], path_params=b.get("path_params") or [], free_params=b.get("free_params") or [],
+                sandbox_ok=b.get("sandbox_ok", False), host_internal=b.get("host_internal", False),
+                host_readonly=b.get("host_readonly", False), needs_credentials=b.get("needs_credentials", False),
+                outward=b.get("outward", False), irreversible=b.get("irreversible", False),
+                params=b.get("params") or [], path_params=b.get("path_params") or [],
+                bool_params=b.get("bool_params") or [], free_params=b.get("free_params") or [],
+                readonly_actions=b.get("readonly_actions") or [], allowed_subcommands=b.get("allowed_subcommands") or [],
+                int_ranges=b.get("int_ranges"), allowed_path_roots=b.get("allowed_path_roots") or [],
+                strip_proxy=b.get("strip_proxy", False),
                 tool_dirs=b.get("tool_dirs") or [], state_dirs=b.get("state_dirs") or [], env=b.get("env") or {},
+                timeout_seconds=b.get("timeout_seconds"),
             )),
             "tools_remove": lambda b, _a: (lambda r: {"tool": r, "text": f"已移除工具「{r['name']}」"})(self.tools.remove_tool(b.get("name"))),
             "tool_plan": self._ipc_tool_plan,
@@ -1809,14 +1883,26 @@ class Kernel:
         t.start()
 
     def schedule_mailboxes(self):
-        limit = max_parallel(load_config(self.config_override))
+        with self._active_lock:
+            if self._pending_restart_keys:
+                return
+        cfg = load_config(self.config_override)
+        limit = max_parallel(cfg)
+        batch_n = int(get_setting("mailbox.batch_max_letters", 6, config=cfg) or 6)
+        batch_c = int(get_setting("mailbox.batch_max_chars", 15000, config=cfg) or 15000)
+        lead_name = self.roles.get_lead()["name"]
         for role in self.roles.list_roles():
             while not self.stop_event.is_set():
                 with self._active_lock:
                     total_busy = len(self._active_roles) + len(self._active_social) + len(self._active_tasks)
                     if role["name"] in self._active_roles or (not role.get("lead") and total_busy >= limit):
                         break
-                lt = self.mailbox.claim_next(role["name"], run_id=self.runner.next_run_id(), allow_parallel_social=True)
+                lt = self.mailbox.claim_next_batch(
+                    role["name"], run_id=self.runner.next_run_id(),
+                    max_letters=batch_n, max_chars=batch_c,
+                    lead_name=lead_name, is_lead=bool(role.get("lead")),
+                    allow_parallel_social=True,
+                )
                 if lt is None:
                     break
                 self._spawn_worker("letter", lt, role_name=role["name"])
@@ -1824,6 +1910,9 @@ class Kernel:
                     break
 
     def schedule_tasks(self):
+        with self._active_lock:
+            if self._pending_restart_keys:
+                return
         limit = max_parallel(load_config(self.config_override))
         while not self.stop_event.is_set():
             with self._active_lock:
@@ -1833,28 +1922,92 @@ class Kernel:
                 break
             self._spawn_worker("task", task)
 
-    def flush_task_batches(self):
+    def _task_coalesce_groups(self):
         with self._active_lock:
             active_parents = {
                 *(e["letter_id"] for e in self._active_roles.values() if e.get("letter_id")),
                 *(e["letter_id"] for e in self._active_social.values() if e.get("letter_id")),
             }
+        groups = {}
         for bid, owner_role, rt, proj, tasks in self.tasks.ready_batches(active_parent_letters=active_parents, mailbox=self.mailbox):
             tgt = self.roles.get_role(owner_role) or self.roles.get_lead()
             pid = next((t.get("parent_letter_id") for t in tasks if t.get("parent_letter_id")), None)
             parent_lt = self.mailbox.find_any(pid)[1] if pid else None
-            self.mailbox.enqueue(tgt["name"], format_batch_summary(bid, tasks), sender="system", project=proj,
-                                 title=(parent_lt.get("title") if isinstance(parent_lt, dict) else None),
-                                 kind="task_summary", report_to=None if tgt.get("lead") else rt,
-                                 event_key=f"task-batch:{bid}", **_reply_anchor(parent_lt))
-            self.tasks.mark_batch_notified(bid)
-            for t in tasks:
-                if t.get("worktree"):
-                    if not t.get("commit") and not t.get("commits"):
-                        remove_worktree(t.get("repo"), t["worktree"], branch=t.get("branch"))
-                elif (wd := str(t.get("work_dir") or "")) and wd.startswith("/private/tmp/dudu-task-"):
-                    shutil.rmtree(wd, ignore_errors=True)
-            self.wake()
+            eff_rt = None if tgt.get("lead") else rt
+            anchor = _reply_anchor(parent_lt)
+            akey = (anchor.get("reply_chat_id", ""), anchor.get("reply_to", ""), bool(anchor.get("reply_in_thread", False)), anchor.get("channel_tag", ""))
+            gkey = (tgt["name"], eff_rt, akey)
+            groups.setdefault(gkey, {"tgt": tgt, "eff_rt": eff_rt, "anchor": anchor, "items": []})["items"].append(
+                {"bid": bid, "owner_role": owner_role, "proj": proj, "parent_lt": parent_lt, "tasks": tasks}
+            )
+        return groups
+
+    def _next_task_coalesce_timeout(self, default=5.0):
+        window_s = float(get_setting("tasks.batch_coalesce_seconds", 20, path=self.config_override) or 0)
+        if window_s <= 0:
+            return default
+        if not self._flush_lock.acquire(blocking=False):
+            return min(float(default), 0.5)
+        try:
+            now_ts = float(self.wall_clock())
+            groups = self._task_coalesce_groups()
+            if not groups:
+                return default
+            best = float(default)
+            active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
+            for gkey, grp in groups.items():
+                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in grp["items"] for t in it["tasks"])
+                last_flush = self._last_task_flush_at.get(gkey)
+                recently = last_flush is not None and (now_ts - last_flush) < window_s
+                busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in grp["items"])
+                if (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
+                    rem = max(0.05, window_s - (now_ts - first_at))
+                    if rem < best:
+                        best = rem
+            return best
+        finally:
+            self._flush_lock.release()
+
+    def flush_task_batches(self, *, force=False):
+        with self._flush_lock:
+            window_s = 0.0 if force else float(get_setting("tasks.batch_coalesce_seconds", 20, path=self.config_override) or 0)
+            now_ts = float(self.wall_clock())
+            stale_cut = now_ts - max(window_s * 4.0, 300.0)
+            self._last_task_flush_at = {k: ts for k, ts in self._last_task_flush_at.items() if ts >= stale_cut}
+            groups = self._task_coalesce_groups()
+            if not groups:
+                return
+            active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
+            for gkey, grp in groups.items():
+                items = grp["items"]
+                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in items for t in it["tasks"])
+                last_flush = self._last_task_flush_at.get(gkey)
+                recently = last_flush is not None and (now_ts - last_flush) < window_s
+                busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in items)
+                if window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
+                    continue
+                tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
+                body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in items])
+                proj = next((it["proj"] for it in items if it.get("proj")), None)
+                title = next((it["parent_lt"].get("title") for it in items if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
+                ek = (
+                    f"task-batch:{items[0]['bid']}" if len(items) == 1
+                    else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                )
+                self.mailbox.enqueue(
+                    tgt["name"], body, sender="system", project=proj, title=title,
+                    kind="task_summary", report_to=eff_rt, event_key=ek, **anchor,
+                )
+                for it in items:
+                    self.tasks.mark_batch_notified(it["bid"])
+                    for t in it["tasks"]:
+                        if t.get("worktree"):
+                            if not t.get("commit") and not t.get("commits"):
+                                remove_worktree(t.get("repo"), t["worktree"], branch=t.get("branch"))
+                        elif (wd := str(t.get("work_dir") or "")) and wd.startswith("/private/tmp/dudu-task-"):
+                            shutil.rmtree(wd, ignore_errors=True)
+                self._last_task_flush_at[gkey] = now_ts
+                self.wake()
 
     def _project_label(self, proj_id):
         pid = str(proj_id or "").strip()
@@ -1995,12 +2148,15 @@ class Kernel:
             if is_bot_sender and cid and sid and sent_any:
                 self._note_bot_reply_sent(cid, sid)
             return
+        batched = list(lt.get("batched_letters") or ())
+        is_batched = len(batched) > 1
+        is_result_lt = (lt.get("kind") == "result") or (is_batched and any(x.get("kind") == "result" for x in batched))
         pending_children = self._letter_has_pending_tasks(lt["id"], rn)
         has_children = pending_children or (bool(explicit_targets) and bool(outcome.get("lead")))
         action_tag, meta_topic, body_clean = _parse_meta_and_classify(
             cleaned,
             has_pending_children=has_children,
-            is_result_letter=(lt.get("kind") == "result"),
+            is_result_letter=is_result_lt,
         )
         if _is_no_reply(body_clean):
             if lt.get("from") != "user":
@@ -2012,9 +2168,12 @@ class Kernel:
         if outcome.get("lead"):
             self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
-        if lt.get("kind") == "routine" and not lt.get("report_to"):
-            return
-        reply_target = lt.get("report_to") if lt.get("kind") in ("result", "task_summary") else lt.get("from")
+        if is_batched:
+            reply_target = lt.get("batch_reply_target")
+        else:
+            if lt.get("kind") == "routine" and not lt.get("report_to"):
+                return
+            reply_target = lt.get("report_to") if lt.get("kind") in ("result", "task_summary") else lt.get("from")
         if not reply_target:
             return
         if reply_target == "user":
@@ -2055,7 +2214,7 @@ class Kernel:
                 return False
             self._outward_threads = [t for t in self._outward_threads if t.is_alive()]
             busy, keys = bool(self._active_roles or self._active_social or self._active_tasks or self._outward_threads), list(self._pending_restart_keys)
-        if busy or self.routines.has_active_commands():
+        if busy or self.routines.has_active_commands() or self.tools.has_active_calls():
             return False
         self.feishu.wait_outbox(timeout=2.0)
         logging.info("配置项（%s）需重启生效，内核当前空闲，准备优雅退出以由 launchd 自动拉起", ", ".join(keys))
@@ -2068,7 +2227,10 @@ class Kernel:
         self._start_takeovers()
         for msg in self.feishu.step_receive():
             self.route_inbound(msg)
-        self.routines.step(now=float(self.wall_clock()))
+        with self._active_lock:
+            restarting = bool(self._pending_restart_keys)
+        if not restarting:
+            self.routines.step(now=float(self.wall_clock()))
         self.drain_completions()
         self.flush_task_batches()
         self.schedule_mailboxes()
@@ -2091,7 +2253,7 @@ class Kernel:
             while not self.stop_event.is_set():
                 self.wake_event.clear()
                 self.step()
-                self.wake_event.wait(timeout=5.0)
+                self.wake_event.wait(timeout=self._next_task_coalesce_timeout(5.0))
         finally:
             self.stop()
             for sig, prev in prior.items():

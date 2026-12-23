@@ -551,6 +551,36 @@ class Lark:
     def patch_card(self, message_id, card):
         return self.api("PATCH", f"{IM_PATH}/{message_id}", data={"content": json.dumps(card, ensure_ascii=False)}, timeout=20)
 
+    def message_read_users(self, message_id, *, timeout=10):
+        mid = str(message_id or "").strip()
+        if not mid or mid.startswith("sent-"):
+            return []
+        users, page_token, seen_tokens, completed = [], "", set(), False
+        for _ in range(5):
+            params = {"user_id_type": "open_id", "page_size": 50}
+            if page_token:
+                params["page_token"] = page_token
+            res = self.api("GET", f"{IM_PATH}/{mid}/read_users", params=params, timeout=timeout)
+            if not isinstance(res, dict):
+                raise RuntimeError("飞书已读接口返回结构异常")
+            chunk = res.get("items")
+            if not isinstance(chunk, list):
+                chunk = res.get("read_user_list")
+            if not isinstance(chunk, list):
+                raise RuntimeError("飞书已读接口缺少 items 列表")
+            users.extend(u for u in chunk if isinstance(u, dict))
+            if not res.get("has_more"):
+                completed = True
+                break
+            next_token = str(res.get("page_token") or "").strip()
+            if not next_token or next_token in seen_tokens:
+                raise RuntimeError("飞书已读接口分页游标异常")
+            seen_tokens.add(next_token)
+            page_token = next_token
+        if not completed:
+            raise RuntimeError("飞书已读接口分页超过上限")
+        return users
+
     def pin_message(self, message_id):
         return self.api("POST", PINS_PATH, data={"message_id": str(message_id)}, timeout=15)
 
@@ -1335,7 +1365,7 @@ class FeishuChannel:
                 accepted.extend(self.poll_once(social_only=True))
         return accepted
 
-    def _stage_delivery(self, key, *, kind, chat_id, text="", card=None, patch_message_id="", reply_to="", reply_in_thread=False):
+    def _stage_delivery(self, key, *, kind, chat_id, text="", card=None, patch_message_id="", reply_to="", reply_in_thread=False, enqueue_only=False):
         cid, rto = str(chat_id or "").strip(), str(reply_to or "").strip()
         if not cid and not patch_message_id and not rto:
             return False
@@ -1377,6 +1407,8 @@ class FeishuChannel:
 
         if self._mutate_state(_stage):
             return True
+        if enqueue_only:
+            return True
         if self._outbox_thread is not None and self._outbox_thread.is_alive():
             self._outbox_wake.set()
             return True
@@ -1388,8 +1420,8 @@ class FeishuChannel:
     def send(self, key, text):
         return self._stage_delivery(key, kind="text", chat_id=self._dm_chat(), text=text)
 
-    def send_md(self, key, text):
-        return self._stage_delivery(key, kind="post_md", chat_id=self._dm_chat(), text=text)
+    def send_md(self, key, text, *, enqueue_only=False):
+        return self._stage_delivery(key, kind="post_md", chat_id=self._dm_chat(), text=text, enqueue_only=enqueue_only)
 
     def send_to_chat(self, key, chat_id, text):
         return self._stage_delivery(key, kind="text", chat_id=chat_id, text=text)
@@ -1400,8 +1432,8 @@ class FeishuChannel:
     def send_reply(self, key, chat_id, reply_to, text, *, reply_in_thread=True):
         return self._stage_delivery(key, kind="text", chat_id=chat_id, text=text, reply_to=reply_to, reply_in_thread=reply_in_thread)
 
-    def send_reply_md(self, key, chat_id, reply_to, text, *, reply_in_thread=True):
-        return self._stage_delivery(key, kind="post_md", chat_id=chat_id, text=text, reply_to=reply_to, reply_in_thread=reply_in_thread)
+    def send_reply_md(self, key, chat_id, reply_to, text, *, reply_in_thread=True, enqueue_only=False):
+        return self._stage_delivery(key, kind="post_md", chat_id=chat_id, text=text, reply_to=reply_to, reply_in_thread=reply_in_thread, enqueue_only=enqueue_only)
 
     def send_reply_image(self, key, chat_id, reply_to, image_url, *, reply_in_thread=False):
         return self._stage_delivery(key, kind="image", chat_id=chat_id, text=image_url, reply_to=reply_to, reply_in_thread=reply_in_thread)
@@ -1527,6 +1559,19 @@ class FeishuChannel:
             self.flush_outbox()
             time.sleep(0.02)
         return False
+
+    def is_message_read_by(self, message_id, user_open_id):
+        """查询某条机器人发出消息是否已被指定用户阅读；接口异常或占位编号返回 None（fail-closed）。"""
+        mid = str(message_id or "").strip()
+        uid = str(user_open_id or "").strip()
+        if not mid or mid.startswith("sent-") or not uid:
+            return None
+        try:
+            users = self.lark.message_read_users(mid, timeout=10)
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+            logging.warning("查询飞书消息已读状态失败（%s）：%s", mid, exc)
+            return None
+        return any(str(u.get("user_id") or "").strip() == uid for u in users if isinstance(u, dict))
 
     def send_echo_parts(self, token, parts, *, operation="install"):
         hint = "未写入" if operation == "install" else "未启用"

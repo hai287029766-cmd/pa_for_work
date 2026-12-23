@@ -259,3 +259,26 @@ def format_batch_summary(batch_id, tasks):
                 lines.append("   - diff --stat：\n     " + "\n     ".join(t["diff_stat"].splitlines()))
         lines.append(f"   - 结论：{t.get('result') or '（空）'}" if t.get("status") == "done" else f"   - 失败原因：{t.get('error') or '未知原因'}")
     return "\n".join(lines)
+
+
+def format_multi_batch_summary(batch_items):
+    items = [(bid, list(ts)) for bid, ts in (batch_items or ()) if ts]
+    if not items:
+        return "【任务会话全部结束汇总】（无任务）"
+    if len(items) == 1:
+        return format_batch_summary(items[0][0], items[0][1])
+    all_tasks = [(bid, t) for bid, ts in items for t in ts]
+    cnt = lambda st: sum(1 for _, t in all_tasks if t.get("status") == st)
+    bnames = ", ".join(bid for bid, _ in items)
+    lines = [f"【任务会话全部结束汇总】（短窗合并 {len(items)} 个批次：{bnames}｜共 {len(all_tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}）"]
+    labels = {"done": "完成", "failed": "失败", "cancelled": "已取消"}
+    for idx, (bid, t) in enumerate(all_tasks, 1):
+        title = f"「{t['title']}」" if t.get("title") else ""
+        proj = f"｜项目：{t['project']}" if t.get("project") else ""
+        lines.append(f"\n{idx}. {t['id']}{title}｜批次：{bid}｜底座：{t['backend']}｜状态：{labels.get(t['status'], t['status'])}{proj}")
+        if t.get("worktree"):
+            lines.extend([f"   - 工作树：{t['worktree']}", f"   - 分支：{t.get('branch') or '无'}", f"   - 提交号：{t['commit'] or '无新增提交'}"])
+            if t.get("diff_stat"):
+                lines.append("   - diff --stat：\n     " + "\n     ".join(t["diff_stat"].splitlines()))
+        lines.append(f"   - 结论：{t.get('result') or '（空）'}" if t.get("status") == "done" else f"   - 失败原因：{t.get('error') or '未知原因'}")
+    return "\n".join(lines)

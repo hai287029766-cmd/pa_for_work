@@ -1,6 +1,7 @@
 """dudu 命令行客户端：表驱动分发、经 Unix Socket 调内核、本机写操作附带 owner.key（S1）。"""
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -117,7 +118,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name, description="pa_for_work（dudu-core）命令行接口", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     _ap = lambda sp, name: sp.add_parser(name, allow_abbrev=False)
-    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("task", {})))
+    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("task", {})))
     _add_args(_ap(sub, "ask-owner"), (("--title", {"default": ""}), ("message", {})))
     _add_args(_ap(sub, "social-memo"), (("--nickname", {"default": None}), ("--persona", {"default": None}), ("--note", {"default": None}), ("--open-id", {"default": None, "dest": "open_id"})))
     _ap(sub, "cancel").add_argument("id")
@@ -144,7 +145,7 @@ def build_parser():
 
     ts = _ap(sub, "tools").add_subparsers(dest="subcmd", required=True)
     _ap(ts, "list")
-    _add_args(_ap(ts, "add"), (("name", {}), ("--cmd", {"required": True, "nargs": "+"}), ("--cwd", {"default": ""}), ("--desc", {"default": ""}), ("--sandbox-ok", {"action": "store_true", "dest": "sandbox_ok"}), ("--needs-credentials", {"action": "store_true", "dest": "needs_credentials"}), ("--outward", {"action": "store_true"}), ("--irreversible", {"action": "store_true"}), ("--param-name", {"action": "append", "default": [], "dest": "params"}), ("--path-param", {"action": "append", "default": [], "dest": "path_params"}), ("--free-param", {"action": "append", "default": [], "dest": "free_params"}), ("--tool-dir", {"action": "append", "default": [], "dest": "tool_dirs"}), ("--state-dir", {"action": "append", "default": [], "dest": "state_dirs"})))
+    _add_args(_ap(ts, "add"), (("name", {}), ("--cmd", {"required": True, "nargs": "+"}), ("--cwd", {"default": ""}), ("--desc", {"default": ""}), ("--sandbox-ok", {"action": "store_true", "dest": "sandbox_ok"}), ("--host-internal", {"action": "store_true", "dest": "host_internal"}), ("--host-readonly", {"action": "store_true", "dest": "host_readonly"}), ("--needs-credentials", {"action": "store_true", "dest": "needs_credentials"}), ("--outward", {"action": "store_true"}), ("--irreversible", {"action": "store_true"}), ("--strip-proxy", {"action": "store_true", "dest": "strip_proxy"}), ("--param-name", {"action": "append", "default": [], "dest": "params"}), ("--path-param", {"action": "append", "default": [], "dest": "path_params"}), ("--bool-param", {"action": "append", "default": [], "dest": "bool_params"}), ("--free-param", {"action": "append", "default": [], "dest": "free_params"}), ("--readonly-action", {"action": "append", "default": [], "dest": "readonly_actions"}), ("--subcmd", {"action": "append", "default": [], "dest": "allowed_subcommands"}), ("--int-range", {"action": "append", "default": [], "dest": "int_ranges"}), ("--allowed-path-root", {"action": "append", "default": [], "dest": "allowed_path_roots"}), ("--tool-dir", {"action": "append", "default": [], "dest": "tool_dirs"}), ("--state-dir", {"action": "append", "default": [], "dest": "state_dirs"}), ("--timeout", {"type": int, "default": None, "dest": "timeout_seconds"})))
     _ap(ts, "remove").add_argument("name")
     _add_args(_ap(sub, "tool"), (("name", {}), ("tool_args", {"nargs": argparse.REMAINDER})))
 
@@ -159,7 +160,7 @@ def build_parser():
     aps = _ap(sub, "approvals").add_subparsers(dest="subcmd", required=True)
     _ap(aps, "list").add_argument("--all", action="store_true", dest="include_revoked")
     _ap(aps, "show").add_argument("id", type=int)
-    _add_args(_ap(aps, "add"), (("--scope", {"required": True}), ("--evidence", {"required": True, "dest": "evidence_id"}), ("--irreversible-notify", {"action": "store_true", "dest": "irreversible_notify"}), *match_flags))
+    _add_args(_ap(aps, "add"), (("--scope", {"required": True}), ("--evidence", {"required": True, "dest": "evidence_id"}), ("--excerpt", {"default": "", "dest": "evidence_excerpt"}), ("--irreversible-notify", {"action": "store_true", "dest": "irreversible_notify"}), *match_flags))
     _add_args(_ap(aps, "revoke"), (("id", {"type": int}), ("--reason", {"default": ""})))
     _add_args(_ap(aps, "tighten"), (("id", {"type": int}), ("--scope", {"default": None}), ("--irreversible-notify", {"action": "store_true", "default": None, "dest": "irreversible_notify"}), *match_flags))
 
@@ -171,8 +172,49 @@ def build_parser():
     return parser
 
 
+def _parse_int_ranges(items):
+    out = {}
+    for item in items or ():
+        s = str(item or "").strip()
+        if "=" not in s or ".." not in s:
+            raise IPCError(f"--int-range 格式须为 key=min..max：{item}")
+        k, rng = s.split("=", 1)
+        lo_s, hi_s = rng.split("..", 1)
+        try:
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+        except ValueError:
+            raise IPCError(f"--int-range 区间须为整数：{item}") from None
+        if not k.strip() or lo > hi:
+            raise IPCError(f"--int-range 键值无效或 min > max：{item}")
+        out[k.strip()] = [lo, hi]
+    return out
+
+
+def _resolve_tool_ipc_timeout(tool_name, state_base, auth=None):
+    raw_env = os.environ.get("DUDU_TOOL_IPC_TIMEOUT")
+    if raw_env is not None and raw_env.strip():
+        try:
+            val = float(raw_env.strip())
+        except ValueError:
+            raise IPCError(f"无效的 DUDU_TOOL_IPC_TIMEOUT：{raw_env!r}") from None
+        if not math.isfinite(val) or not (1.0 <= val <= 86400.0):
+            raise IPCError(f"无效的 DUDU_TOOL_IPC_TIMEOUT：{raw_env!r}")
+        return val
+    try:
+        meta = request("tool_meta", state_base=state_base, timeout=10.0, name=tool_name, **(auth or {}))
+    except (IPCError, OSError) as exc:
+        if "超时" in str(exc) or "timeout" in str(exc).lower():
+            print(f"提示：查询工具「{tool_name}」超时配置失败，回退默认 190s IPC 超时（可设 DUDU_TOOL_IPC_TIMEOUT 覆盖）", file=sys.stderr)
+        meta = {}
+    cfg_to = meta.get("timeout_seconds") if isinstance(meta, dict) else None
+    if type(cfg_to) is int and cfg_to > 0:
+        return min(86400.0, max(190.0, float(cfg_to) + 15.0))
+    return 190.0
+
+
 def _run_tool_command(tool_name, tool_args, *, state_base, auth, out, err):
-    plan = request("tool_plan", state_base=state_base, timeout=190.0, name=tool_name, args=list(tool_args), **auth)
+    ipc_timeout = _resolve_tool_ipc_timeout(tool_name, state_base, auth=auth)
+    plan = request("tool_plan", state_base=state_base, timeout=ipc_timeout, name=tool_name, args=list(tool_args), **auth)
     mode = plan.get("mode")
     if mode == "pending_approval":
         print(plan.get("text") or "对外工具已提交本人确认，等待私聊同意。", file=out)
@@ -232,7 +274,7 @@ def _dispatch_table():
     return {
         ("status", None): lambda a, s, au, o: print(req("status", s, au), file=o),
         ("cancel", None): lambda a, s, au, o: print(req("cancel", s, au, id=a.id), file=o),
-        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, model=a.model, effort=a.effort, text=a.task), file=o),
+        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), text=a.task), file=o),
         ("ask-owner", None): lambda a, s, au, o: print(req("ask_owner", s, au, title=a.title, message=a.message), file=o),
         ("social-memo", None): lambda a, s, au, o: print(req("social_memo", s, au, nickname=a.nickname, persona=a.persona, note=a.note, open_id=a.open_id), file=o),
         ("board", None): lambda a, s, au, o: (print(request("board_url", state_base=s, **au)["url"], file=o) if a.url else (lambda d: print(json.dumps(d["snapshot"], ensure_ascii=False, indent=2) if a.as_json else d["text"], file=o))(request("board_snapshot", state_base=s, project=a.project, **au))),
@@ -249,7 +291,7 @@ def _dispatch_table():
         ("skills", "add"): lambda a, s, au, o: print(req("skills_add", s, au, name=a.name, path=a.path), file=o),
         ("skills", "remove"): lambda a, s, au, o: print(req("skills_remove", s, au, name=a.name), file=o),
         ("tools", "list"): lambda a, s, au, o: print(req("tools_list", s, au), file=o),
-        ("tools", "add"): lambda a, s, au, o: print(req("tools_add", s, au, name=a.name, command=list(a.cmd), cwd=a.cwd, description=a.desc, sandbox_ok=a.sandbox_ok, needs_credentials=a.needs_credentials, outward=a.outward, irreversible=a.irreversible, params=_split_multi(a.params), path_params=_split_multi(a.path_params), free_params=_split_multi(a.free_params), tool_dirs=_split_multi(a.tool_dirs), state_dirs=_split_multi(a.state_dirs)), file=o),
+        ("tools", "add"): lambda a, s, au, o: print(req("tools_add", s, au, name=a.name, command=list(a.cmd), cwd=a.cwd, description=a.desc, sandbox_ok=a.sandbox_ok, host_internal=a.host_internal, host_readonly=a.host_readonly, needs_credentials=a.needs_credentials, outward=a.outward, irreversible=a.irreversible, strip_proxy=bool(a.strip_proxy), params=_split_multi(a.params), path_params=_split_multi(a.path_params), bool_params=_split_multi(a.bool_params), free_params=_split_multi(a.free_params), readonly_actions=_split_multi(a.readonly_actions), allowed_subcommands=_split_multi(a.allowed_subcommands), int_ranges=_parse_int_ranges(a.int_ranges), allowed_path_roots=_split_multi(a.allowed_path_roots), tool_dirs=_split_multi(a.tool_dirs), state_dirs=_split_multi(a.state_dirs), **({"timeout_seconds": a.timeout_seconds} if a.timeout_seconds is not None else {})), file=o),
         ("tools", "remove"): lambda a, s, au, o: print(req("tools_remove", s, au, name=a.name), file=o),
         ("routines", "list"): lambda a, s, au, o: print(req("routines_list", s, au), file=o),
         ("routines", "install"): lambda a, s, au, o: print(req("routines_install", s, au, file=str(Path(a.file).expanduser().absolute())), file=o),
@@ -259,7 +301,7 @@ def _dispatch_table():
         ("routines", "disable"): lambda a, s, au, o: print(req("routines_disable", s, au, id=a.id), file=o),
         ("approvals", "list"): lambda a, s, au, o: print(req("approvals_list", s, au, include_revoked=a.include_revoked), file=o),
         ("approvals", "show"): lambda a, s, au, o: print(req("approvals_show", s, au, id=a.id), file=o),
-        ("approvals", "add"): lambda a, s, au, o: print(req("approvals_add", s, au, scope=a.scope, match=_build_approval_match(a, is_patch=False)[0], evidence_message_id=a.evidence_id, irreversible_notify=bool(a.irreversible_notify)), file=o),
+        ("approvals", "add"): lambda a, s, au, o: print(req("approvals_add", s, au, scope=a.scope, match=_build_approval_match(a, is_patch=False)[0], evidence_message_id=a.evidence_id, evidence_excerpt=a.evidence_excerpt, irreversible_notify=bool(a.irreversible_notify)), file=o),
         ("approvals", "revoke"): lambda a, s, au, o: print(req("approvals_revoke", s, au, id=a.id, reason=a.reason), file=o),
         ("approvals", "tighten"): lambda a, s, au, o: (lambda m, full: print(req("approvals_tighten", s, au, id=a.id, scope=a.scope, irreversible_notify=a.irreversible_notify, **({"new_match": m} if full else {"patch": m})), file=o))(*_build_approval_match(a, is_patch=True)),
         ("config", "get"): lambda a, s, au, o: print(req("config_get", s, au, key=a.key), file=o),
