@@ -4366,10 +4366,12 @@ table.data-table {
     });
 
     let body = "";
-    if (!activeTasks.length) {
-      body = '<div class="rail-empty">当前无进行中任务会话</div>';
+    const activeJobs = Array.isArray(snap.active_jobs) ? snap.active_jobs : [];
+    const totalCount = activeTasks.length + activeJobs.length;
+    if (!totalCount) {
+      body = '<div class="rail-empty">当前无进行中任务会话或后台作业</div>';
     } else {
-      body = '<div class="rail-task-list">' + activeTasks.map(function (entry) {
+      const taskHtml = activeTasks.map(function (entry) {
         const t = entry.task;
         const isRun = t.status === "running";
         const isOpen = state.drawer && state.drawer.type === "task" && state.drawer.key === t.id;
@@ -4390,13 +4392,33 @@ table.data-table {
             '<div class="rail-task-sub truncate">' + escapeHtml(entry.role) + ' · ' + escapeHtml(projName) + '</div>' +
           '</article>'
         );
-      }).join("") + '</div>';
+      }).join("");
+      const jobHtml = activeJobs.map(function (j) {
+        const isOpen = state.drawer && state.drawer.type === "job" && state.drawer.key === j.id;
+        const dotCls = j.status === "running" ? "dot-running" : "dot-warn";
+        const baseSec = j.started_at ? Math.max(0, Math.floor(nowSec - Number(j.started_at))) : Math.max(0, Math.floor(nowSec - Number(j.created || nowSec)));
+        const mg = Array.isArray(j.mutex_groups) && j.mutex_groups.length ? (" · 锁:" + j.mutex_groups.join(",")) : "";
+        const stLbl = j.status === "draining" ? "收尾中" : (j.status === "running" ? "作业" : "排队");
+        return (
+          '<article class="rail-task-row' + (isOpen ? " is-open" : "") + '" data-action="open-drawer" data-drawer-type="job" data-drawer-key="' + escapeHtml(j.id) + '">' +
+            '<div class="rail-task-top">' +
+              '<div class="rail-task-left">' +
+                '<span class="dot ' + dotCls + '"></span>' +
+                '<span class="rail-task-title truncate" title="' + escapeHtml(j.title || j.id) + '">[' + stLbl + '] ' + escapeHtml(j.title || j.tool_name || j.id) + '</span>' +
+              '</div>' +
+              '<span class="rail-task-time tnum" data-live-base-sec="' + escapeHtml(baseSec) + '" data-live-format="compact">' + escapeHtml(fmtCompactDuration(baseSec)) + '</span>' +
+            '</div>' +
+            '<div class="rail-task-sub truncate">' + escapeHtml(j.owner_role || "系统") + (j.pid ? (' · PID ' + escapeHtml(j.pid)) : '') + escapeHtml(mg) + '</div>' +
+          '</article>'
+        );
+      }).join("");
+      body = '<div class="rail-task-list">' + taskHtml + jobHtml + '</div>';
     }
 
     panel.innerHTML =
       '<div class="rail-head">' +
-        '<span class="rail-title">进行中任务会话</span>' +
-        '<span class="rail-count tnum">' + escapeHtml(activeTasks.length) + '</span>' +
+        '<span class="rail-title">进行中任务与作业</span>' +
+        '<span class="rail-count tnum">' + escapeHtml(totalCount) + '</span>' +
       '</div>' +
       body;
   }
@@ -4578,9 +4600,41 @@ table.data-table {
         '</div>' +
       '</div>' +
 
+      renderTaskDispatchCard(snap.task_dispatch) +
       renderBreakdownTable("按角色拆分（含派出任务会话）", u.by_role, "agent") +
       renderBreakdownTable("按项目拆分", u.by_project, "project") +
       renderBreakdownTable("按底座 / 模型拆分", u.by_model, "model");
+  }
+
+  function renderTaskDispatchCard(td) {
+    if (!td || !Number(td.total || 0)) return "";
+    const items = Array.isArray(td.by_model_effort) ? td.by_model_effort : [];
+    const maxCnt = items.reduce(function (mx, it) { return Math.max(mx, Number(it.count || 0)); }, 0);
+    const rows = items.map(function (it) {
+      const pct = maxCnt > 0 ? Math.max(2, Math.round((Number(it.count || 0) / maxCnt) * 100)) : 0;
+      return (
+        '<tr>' +
+          '<td><strong>' + escapeHtml(it.key || it.model || it.backend) + '</strong>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div>' +
+          '</td>' +
+          '<td class="num-col tnum">' + escapeHtml(it.count || 0) + '</td>' +
+          '<td class="num-col tnum">' + escapeHtml(it.pct_text || "0.0%") + '</td>' +
+        '</tr>'
+      );
+    }).join("");
+    const warnHtml = td.astra_warning
+      ? '<div style="padding:10px 14px;font-size:12px;color:#d97706;background:rgba(217,119,6,0.12);border-bottom:1px solid var(--border-default)">' + escapeHtml(td.astra_warning_text || "gpt-6.3-astra 占比超过 20%") + '</div>'
+      : "";
+    return (
+      '<div class="table-card">' +
+        '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">今日外派任务分档分布（Model × Effort）</span><span class="panel-count tnum">' + escapeHtml(td.total || 0) + ' 单</span></div><span style="font-size:12px;color:var(--text-muted)">gpt-6.3-astra ' + escapeHtml(td.astra_count || 0) + '/' + escapeHtml(td.total || 0) + '（' + escapeHtml(td.astra_pct_text || "0.0%") + '）</span></div>' +
+        warnHtml +
+        '<div class="table-wrap"><table class="data-table">' +
+          '<thead><tr><th>模型 × 强度</th><th class="num-col">单数</th><th class="num-col">占比</th></tr></thead>' +
+          '<tbody>' + rows + '</tbody>' +
+        '</table></div>' +
+      '</div>'
+    );
   }
 
   /* ==================== 10. Approvals & Tools View ==================== */
@@ -4671,10 +4725,44 @@ table.data-table {
         }).join("")
       : '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px">暂无工具调用记录</td></tr>';
 
+    const activeJobs = Array.isArray(snap.active_jobs) ? snap.active_jobs : [];
+    const recentJobs = Array.isArray(snap.recent_jobs) ? snap.recent_jobs : [];
+    const resLocks = snap.resource_locks || {};
+    const lockGroups = Array.isArray(resLocks.groups) ? resLocks.groups : [];
+    const lockMeta = (resLocks.load_per_cpu !== null && resLocks.load_per_cpu !== undefined ? ("负载/核 " + resLocks.load_per_cpu) : "负载 —")
+      + " · " + (resLocks.free_gb !== null && resLocks.free_gb !== undefined ? ("可用空间 " + resLocks.free_gb + " GiB") : "空间 —");
+    const lockRows = lockGroups.length
+      ? lockGroups.map(function (g) {
+          const hs = (g.holders || []).map(function (h) { return escapeHtml(h.label || h.holder_id) + "(" + escapeHtml(h.mode || "") + ")"; }).join("、") || "—";
+          const ws = (g.waiters || []).map(function (w) { return escapeHtml(w.label || w.holder_id) + "(" + escapeHtml(w.waited_seconds || 0) + "s)"; }).join("、") || "无";
+          return '<tr><td class="mono"><strong>' + escapeHtml(g.group) + '</strong></td><td><span class="tag">' + escapeHtml(g.mode || "idle") + '</span></td><td>' + hs + '</td><td>' + ws + '</td></tr>';
+        }).join("")
+      : '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:14px">当前无活跃互斥租约（' + escapeHtml(lockMeta) + '）</td></tr>';
+    const jobRows = activeJobs.concat(recentJobs.slice(0, 5)).map(function (j) {
+      const mg = (j.mutex_groups || []).join(",") || "无";
+      return '<tr class="clickable-row" data-action="open-drawer" data-drawer-type="job" data-drawer-key="' + escapeHtml(j.id) + '">' +
+        '<td class="mono">' + escapeHtml(j.id) + '</td>' +
+        '<td>' + escapeHtml(j.title || j.tool_name || "—") + '</td>' +
+        '<td><span class="tag">' + escapeHtml(j.status || "—") + '</span></td>' +
+        '<td>' + escapeHtml(j.owner_role || "—") + '</td>' +
+        '<td class="mono">' + escapeHtml(mg) + '</td>' +
+        '<td class="tnum">' + escapeHtml(j.pid || "—") + '</td></tr>';
+    }).join("") || '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:14px">暂无后台托管作业</td></tr>';
+
     root.innerHTML =
       '<div class="table-card">' +
         '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">待本人确认的对外动作</span><span class="panel-count tnum">' + escapeHtml(pending.length) + '</span></div><span style="font-size:12px;color:var(--text-muted)">本看板严格只读，审批仅限飞书私聊</span></div>' +
         '<div class="panel-body">' + pendingHtml + '</div>' +
+      '</div>' +
+
+      '<div class="table-card">' +
+        '<div class="panel-header"><div class="panel-title-wrap"><span class="panel-title">后台托管作业与资源互斥锁</span><span class="panel-count tnum">活跃 ' + escapeHtml(activeJobs.length) + ' · 锁组 ' + escapeHtml(lockGroups.length) + '</span></div><span class="tnum" style="font-size:12px;color:var(--text-muted)">' + escapeHtml(lockMeta) + '</span></div>' +
+        '<div class="table-wrap"><table class="data-table">' +
+          '<thead><tr><th>互斥组</th><th>模式</th><th>持有者</th><th>久候队列</th></tr></thead><tbody>' + lockRows + '</tbody>' +
+        '</table></div>' +
+        '<div class="table-wrap"><table class="data-table">' +
+          '<thead><tr><th>作业编号</th><th>标题</th><th>状态</th><th>归属</th><th>互斥组</th><th>PID</th></tr></thead><tbody>' + jobRows + '</tbody>' +
+        '</table></div>' +
       '</div>' +
 
       '<div class="table-card">' +
@@ -5046,6 +5134,37 @@ table.data-table {
         '</div>';
 
       bodyEl.innerHTML = html;
+      return;
+    }
+
+    if (type === "job") {
+      const allJobs = (snap.active_jobs || []).concat(snap.recent_jobs || []);
+      let job = allJobs.find(function (x) { return String(x.id) === key; });
+      if (job) state.drawer.lastEntity = job;
+      else if (state.drawer.lastEntity) job = state.drawer.lastEntity;
+      if (!job) {
+        titleEl.textContent = "后台托管作业";
+        subEl.textContent = key;
+        bodyEl.innerHTML = '<div class="empty-state">未找到该作业记录</div>';
+        return;
+      }
+      titleEl.textContent = job.title || job.tool_name || job.id;
+      subEl.textContent = job.id + " · " + (job.status || "—");
+      bodyEl.innerHTML =
+        '<div><div class="drawer-sec-title">作业概况</div><div class="kv-grid">' +
+          '<div class="kv-k">状态 / 返回码</div><div class="kv-v"><span class="tag">' + escapeHtml(job.status || "—") + '</span> ' + escapeHtml(job.returncode !== null && job.returncode !== undefined ? ("rc=" + job.returncode) : "") + '</div>' +
+          '<div class="kv-k">归属 / 回调</div><div class="kv-v">' + escapeHtml(job.owner_role || "—") + ' → ' + escapeHtml(job.callback_role || "—") + '</div>' +
+          '<div class="kv-k">工具</div><div class="kv-v mono">' + escapeHtml(job.tool_name || "（纳管进程）") + '</div>' +
+          '<div class="kv-k">PID / PGID</div><div class="kv-v tnum">' + escapeHtml(job.pid || "—") + ' / ' + escapeHtml(job.pgid || "—") + '</div>' +
+          '<div class="kv-k">互斥组</div><div class="kv-v mono">' + escapeHtml((job.mutex_groups || []).join(",") || "无") + ' (' + escapeHtml(job.mutex_mode || "—") + ')</div>' +
+          '<div class="kv-k">软止损</div><div class="kv-v">' + (job.soft_deadline_triggered ? "已触发" : (job.soft_deadline_at ? escapeHtml(fmtBjTime(job.soft_deadline_at)) : "未设置")) + '</div>' +
+        '</div></div>' +
+        (job.queue_reason ? ('<div><div class="drawer-sec-title">排队原因</div><div class="drawer-item">' + escapeHtml(job.queue_reason) + '</div></div>') : '') +
+        '<div><div class="drawer-sec-title">文件与回执</div>' +
+          renderCopyableRow("控制文件", job.control_file || "") +
+          renderCopyableRow("回执文件", job.receipt_file || "") +
+        '</div>' +
+        (job.receipt ? ('<div><div class="drawer-sec-title">统一回执摘要</div><pre class="code-chip" style="display:block;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto">' + escapeHtml(JSON.stringify(job.receipt, null, 2)) + '</pre></div>') : '');
       return;
     }
 

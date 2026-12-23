@@ -397,17 +397,30 @@ class TestM4bPlugins(IsolatedDuduTestCase):
         self.assertEqual(dry["items"][0]["action"], "@你")
         self.assertEqual(len(self.read_lark_store().get("sent_messages") or []), 0)
 
-        # 2) 正式推送 + 落盘游标（纯展示卡片）
+        # 2) 正式推送 + 落盘游标（默认纯提醒模式：纯展示卡片，不含建议/回复草稿/外发命令）
         real = triage_meego.run_triage(config_path=self.config_path, state_base=self.state_dir, meegle_bin=str(fake_meegle), dry_run=False)
         self.assertEqual(real["count"], 1)
+        self.assertEqual(real["notify_mode"], "reminder")
+        self.assertTrue(real["items"][0]["reminder_only"])
+        self.assertEqual(real["items"][0]["provider"], "excerpt")
+        self.assertEqual(real["items"][0]["reply_hint"], "")
         sent = _sent_items(self.read_lark_store())
         self.assertEqual(len(sent), 1)
         self.assertTrue(all(x["msg_type"] == "interactive" for x in sent))
         joined = "\n".join(json.dumps(x["content"], ensure_ascii=False) for x in sent)
+        dm_txt = real["items"][0]["dm_text"]
+        for rendered in (joined, dm_txt):
+            self.assertIn("https://project.feishu.cn/demo_eval/issue/detail/1001", rendered)
+            self.assertIn("#1001", rendered)
+            self.assertIn("王同事", rendered)
+            self.assertIn("处理中", rendered)
+            self.assertIn("原评论摘录", rendered)
+            self.assertNotIn("建议", rendered)
+            self.assertNotIn("回复草稿", rendered)
+            self.assertNotIn("外发命令", rendered)
+            self.assertNotIn("meego-reply", rendered)
+            self.assertNotIn("【规则摘要】", rendered)
         self.assertIn("Meego · @你", joined)
-        self.assertIn("https://project.feishu.cn/demo_eval/issue/detail/1001", joined)
-        self.assertIn("meego-reply --space perception --work-item-id 1001", joined)
-        self.assertNotIn("【规则摘要】", joined)
 
         # 3) 二次运行游标去重
         again = triage_meego.run_triage(config_path=self.config_path, state_base=self.state_dir, meegle_bin=str(fake_meegle), dry_run=False)
@@ -1013,6 +1026,7 @@ class TestM4bPlugins(IsolatedDuduTestCase):
         res = triage_meego.run_triage(config_path=self.config_path, state_base=self.state_dir, meegle_bin=str(fake_meegle), dry_run=True)
         self.assertEqual(len(res["items"]), 1)
         item = res["items"][0]
+        self.assertEqual(item["notify_mode"], "reminder")
         self.assertEqual(item["space_or_repo"], "核心研发空间")
         self.assertEqual(item["author"], "林同事")
         self.assertIn("林同事", item["summary"])
@@ -1021,7 +1035,18 @@ class TestM4bPlugins(IsolatedDuduTestCase):
         self.assertIn("**空间**：核心研发空间", card_json)
         self.assertIn("**触发人**：林同事", card_json)
         self.assertIn("林同事：", card_json)
-        self.assertIn("--space space_demo_01 --work-item-id 9000001", item["reply_hint"])
+        self.assertEqual(item["reply_hint"], "")
+        self.assertNotIn("回复草稿", card_json)
+        self.assertNotIn("外发命令", card_json)
+        self.assertNotIn("meego-reply", card_json)
+
+        # 向后兼容：显式 full 模式仍保留原始空间 ID 的 reply_hint
+        res_full = triage_meego.run_triage(
+            config_path=self.config_path, state_base=self.state_dir, meegle_bin=str(fake_meegle),
+            dry_run=True, notify_mode="full",
+        )
+        self.assertEqual(res_full["items"][0]["notify_mode"], "full")
+        self.assertIn("--space space_demo_01 --work-item-id 9000001", res_full["items"][0]["reply_hint"])
 
         dash = meego_dashboard.collect_meego_data(config_path=self.config_path, state_base=self.state_dir, meegle_bin=str(fake_meegle))
         self.assertEqual(dash["items"][0]["space_name"], "核心研发空间")
@@ -1186,6 +1211,285 @@ class TestM4bPlugins(IsolatedDuduTestCase):
         self.assertEqual(captured.get("auth"), "Bearer sk-keychain-triage")
         self.assertEqual(captured.get("ua"), "dudu-core-triage/1.0")
         self.assertTrue(any("dudu-core.deepseek" in a for a in mrun.call_args[0][0]))
+
+    def test_triage_pure_reminder_mode_skips_deepseek_and_supports_config_and_cli_switches(self):
+        """纯提醒模式：Meego 默认零 LLM 调用且隐去建议/草稿/外发命令；GitLab 默认完整并兼容切换；敏感键受保护。"""
+        from dudu_core.config import ConfigError, set_config_value
+
+        base_ref = {"gl_url": "", "dsh_url": ""}
+        dsh_hits = []
+
+        def dsh_handler(req):
+            dsh_hits.append(req["path"])
+            return 200, {
+                "choices": [{
+                    "message": {
+                        "content": '{"summary": "模型生成摘要", "suggestion": "模型建议动作", "draft": "模型回复草稿"}',
+                    },
+                }],
+            }, {}
+
+        def gl_handler(req):
+            base = base_ref["gl_url"]
+            if req["path"] == "/api/v4/todos":
+                return 200, [{
+                    "id": 901,
+                    "action_name": "mentioned",
+                    "target_type": "MergeRequest",
+                    "target_url": f"{base}/org/core/-/merge_requests/42#note_1",
+                    "body": "麻烦看下这里的边界处理",
+                    "created_at": "2026-12-16T08:00:00Z",
+                    "author": {"name": "赵同事", "username": "zhaocol"},
+                    "project": {"path_with_namespace": "org/core"},
+                    "target": {"iid": 42, "title": "边界条件修复", "state": "opened"},
+                }], {"X-Next-Page": ""}
+            if req["path"].endswith("/notes"):
+                return 200, [], {}
+            if "/merge_requests/" in req["path"]:
+                return 200, {"iid": 42, "state": "opened", "merged_at": None}, {}
+            return 404, {}, {}
+
+        meego_data = self.root / "meego_rem_data.json"
+        meego_writes = self.root / "meego_rem_writes.jsonl"
+        meego_data.write_text(json.dumps({
+            "todos": [{
+                "todo_id": "td-r1",
+                "project_key": "perception",
+                "work_item_id": "5001",
+                "title": "纯提醒测试单",
+                "status": "待处理",
+                "created_at": "2026-12-16T09:00:00Z",
+            }],
+            "workitems": {
+                "perception:5001": {
+                    "work_item_attribute": {"work_item_id": "5001", "work_item_name": "纯提醒测试单", "work_item_status": "待处理"},
+                    "work_item_fields": [{"field_key": "description", "value": "客观工单描述内容"}],
+                },
+            },
+            "comments": {
+                "perception:5001": [{
+                    "comment_id": "cm-r1",
+                    "creator": {"user_key": "uk_col", "name_cn": "孙同事"},
+                    "content": "@测试用户 请核对日志时间窗",
+                    "created_at": "2026-12-16T09:05:00Z",
+                }],
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        fake_meegle = _make_fake_meegle(self.fake_bin, meego_data, meego_writes)
+
+        # build_reminder_summary 边界：去重作者前缀、跨作者回退 recent_comments、排除本人评论、空正文兜底
+        s_dup = pcommon.build_reminder_summary({
+            "source": "meego", "action": "新评论", "author": "孙同事", "body": "孙同事：已经补充日志",
+        })
+        self.assertEqual(s_dup["summary"], "孙同事：已经补充日志")
+        self.assertEqual(s_dup["suggestion"], "")
+        self.assertEqual(s_dup["draft"], "")
+        self.assertTrue(s_dup["reminder_only"])
+        s_rc = pcommon.build_reminder_summary({
+            "source": "gitlab", "action": "新待办", "author": "Alice", "body": "",
+            "recent_comments": [{"author": "Bob", "text": "请补边界测试"}],
+        })
+        self.assertEqual(s_rc["summary"], "Bob：请补边界测试")
+        self.assertNotIn("Alice", s_rc["summary"])
+        s_rc_excl = pcommon.build_reminder_summary({
+            "source": "meego", "action": "新待办", "author": "Alice", "status": "处理中", "body": "",
+            "recent_comments": [
+                {"author": "测试用户", "author_key": "uk_owner_1", "text": "本人旧评论"},
+                {"author": "王同事", "text": "他人最新评论"},
+            ],
+        }, exclude_authors={"uk_owner_1", "测试用户"})
+        self.assertEqual(s_rc_excl["summary"], "王同事：他人最新评论")
+        s_empty = pcommon.build_reminder_summary({
+            "source": "meego", "action": "新待办", "author": "周同事", "status": "处理中", "body": "",
+        })
+        self.assertIn("周同事 触发「新待办」（状态：处理中）", s_empty["summary"])
+        # _is_comment_like_entry 对无正文的 gitlab @你 不误标「原评论摘录」
+        empty_mention_card = pcommon.build_triage_card({
+            "inbox_id": "I7", "source": "gitlab", "event_type": "gitlab.mentioned",
+            "title": "无正文提及", "action": "@你", "author": "Alice",
+            "summary": "Alice 触发「@你」，请打开原链查看详情。", "reminder_only": True,
+        })
+        self.assertIn("**客观摘要**", json.dumps(empty_mention_card, ensure_ascii=False))
+        # 非法 mode / 非 bool reminder_only 必须显式报错
+        for bad_kwargs in (
+            {"mode": ""},
+            {"mode": "   "},
+            {"reminder_only": "false"},
+            {"cfg": {"gitlab": {"reminder_only": "true"}}},
+            {"cfg": {"meego": {"reminder_only": 1}}},
+        ):
+            with self.assertRaises(pcommon.PluginError, msg=str(bad_kwargs)):
+                pcommon.resolve_triage_notify_mode(
+                    "gitlab" if "gitlab" in str(bad_kwargs) else "meego",
+                    bad_kwargs.get("cfg"),
+                    mode=bad_kwargs.get("mode"),
+                    reminder_only=bad_kwargs.get("reminder_only"),
+                )
+
+        with _StubHTTPServer(dsh_handler) as dsh_srv, _StubHTTPServer(gl_handler) as gl_srv:
+            base_ref["gl_url"] = gl_srv.base_url
+            base_ref["dsh_url"] = dsh_srv.base_url
+            self._gitlab_cfg(gl_srv.base_url)
+            cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+            cfg["dsh"] = {"model": "deepseek-chat", "base_url": f"{dsh_srv.base_url}/v1", "api_key_env": "TEST_DSH_KEY"}
+            self.write_config(cfg)
+
+            with patch.dict(os.environ, {"TEST_DSH_KEY": "sk-test-reminder"}, clear=False):
+                # 1) Meego 默认 CLI 运行：零 DeepSeek 调用、无建议/草稿/外发命令
+                buf = io.StringIO()
+                with patch("sys.stdout", buf):
+                    rc = triage_meego.main([
+                        "--config", str(self.config_path), "--state", str(self.state_dir),
+                        "--meegle-bin", str(fake_meegle), "--dry-run", "--json",
+                    ])
+                self.assertEqual(rc, 0)
+                rep_m = json.loads(buf.getvalue())
+                self.assertEqual(rep_m["notify_mode"], "reminder")
+                self.assertEqual(len(dsh_hits), 0)
+                it_m = rep_m["items"][0]
+                self.assertEqual(it_m["provider"], "excerpt")
+                self.assertEqual(it_m["suggestion"], "")
+                self.assertEqual(it_m["draft"], "")
+                self.assertEqual(it_m["reply_hint"], "")
+                self.assertNotIn("模型建议动作", it_m["dm_text"])
+                self.assertNotIn("回复草稿", json.dumps(it_m["dm_card"], ensure_ascii=False))
+                self.assertNotIn("外发命令", json.dumps(it_m["dm_card"], ensure_ascii=False))
+                self.assertIn("请核对日志时间窗", it_m["dm_text"])
+
+                # 2) 参数冲突必须报错（含 --mode full --reminder-only 与互斥参数 --reminder-only --full）
+                for bad_flags in (["--mode", "full", "--reminder-only"], ["--reminder-only", "--full"]):
+                    err_buf = io.StringIO()
+                    with patch("sys.stderr", err_buf):
+                        try:
+                            rc_bad = triage_meego.main([
+                                "--config", str(self.config_path), "--state", str(self.state_dir),
+                                "--meegle-bin", str(fake_meegle), *bad_flags, "--dry-run",
+                            ])
+                        except SystemExit as exc:
+                            rc_bad = exc.code
+                    self.assertNotEqual(rc_bad, 0, msg=bad_flags)
+
+                # 2b) CLI --full 显式切到完整模式调用 DeepSeek
+                mbuf_full = io.StringIO()
+                with patch("sys.stdout", mbuf_full):
+                    rc_mf = triage_meego.main([
+                        "--config", str(self.config_path), "--state", str(self.state_dir),
+                        "--meegle-bin", str(fake_meegle), "--full", "--dry-run", "--json",
+                    ])
+                self.assertEqual(rc_mf, 0)
+                rep_cli_full = json.loads(mbuf_full.getvalue())
+                self.assertEqual(rep_cli_full["notify_mode"], "full")
+                self.assertEqual(len(dsh_hits), 1)
+                self.assertIn("meego-reply", rep_cli_full["items"][0]["reply_hint"])
+
+                # 2c) reminder_only=False 覆盖 notify_mode="reminder"
+                cfg_rf = json.loads(self.config_path.read_text(encoding="utf-8"))
+                cfg_rf["meego"]["notify_mode"] = "reminder"
+                cfg_rf["meego"]["reminder_only"] = False
+                self.write_config(cfg_rf)
+                rep_rf = triage_meego.run_triage(
+                    config_path=self.config_path, state_base=self.state_dir,
+                    meegle_bin=str(fake_meegle), dry_run=True,
+                )
+                self.assertEqual(rep_rf["notify_mode"], "full")
+                self.assertEqual(len(dsh_hits), 2)
+                cfg_rf["meego"].pop("reminder_only", None)
+                self.write_config(cfg_rf)
+
+                # 3) Meego 显式配置 meego.notify_mode="full" 恢复调用 DeepSeek 与完整展示
+                res_set = set_config_value("meego.notify_mode", "full", path=self.config_path)
+                self.assertEqual(res_set["new_value"], "full")
+                rep_m_full = triage_meego.run_triage(
+                    config_path=self.config_path, state_base=self.state_dir,
+                    meegle_bin=str(fake_meegle), dry_run=True,
+                )
+                self.assertEqual(rep_m_full["notify_mode"], "full")
+                self.assertEqual(len(dsh_hits), 3)
+                self.assertIn("模型建议动作", rep_m_full["items"][0]["dm_text"])
+                self.assertIn("模型回复草稿", rep_m_full["items"][0]["dm_text"])
+                self.assertIn("meego-reply", rep_m_full["items"][0]["reply_hint"])
+
+                # 3b) reminder_only=True 优先级高于 notify_mode="full"，且 dry_run=False 落盘 notify_mode/reminder_only
+                cfg2 = json.loads(self.config_path.read_text(encoding="utf-8"))
+                cfg2["meego"]["reminder_only"] = True
+                self.write_config(cfg2)
+                rep_m_ovr = triage_meego.run_triage(
+                    config_path=self.config_path, state_base=self.state_dir,
+                    meegle_bin=str(fake_meegle), dry_run=False,
+                )
+                self.assertEqual(rep_m_ovr["notify_mode"], "reminder")
+                self.assertEqual(len(dsh_hits), 3)
+                st_m = json.loads((self.state_dir / "plugins" / "triage_state.json").read_text(encoding="utf-8"))
+                saved_m = st_m["items"][rep_m_ovr["items"][0]["inbox_id"]]
+                self.assertEqual(saved_m["notify_mode"], "reminder")
+                self.assertTrue(saved_m["reminder_only"])
+
+                # 4) GitLab 默认保持完整模式，CLI --reminder-only 与配置开关均可切至纯提醒
+                rep_g_full = triage_gitlab.run_triage(
+                    config_path=self.config_path, state_base=self.state_dir, dry_run=True,
+                )
+                self.assertEqual(rep_g_full["notify_mode"], "full")
+                self.assertEqual(len(dsh_hits), 4)
+                self.assertIn("gitlab-reply", rep_g_full["items"][0]["reply_hint"])
+
+                gbuf = io.StringIO()
+                with patch("sys.stdout", gbuf):
+                    rc_g = triage_gitlab.main([
+                        "--config", str(self.config_path), "--state", str(self.state_dir),
+                        "--reminder-only", "--dry-run", "--json",
+                    ])
+                self.assertEqual(rc_g, 0)
+                rep_g_rem = json.loads(gbuf.getvalue())
+                self.assertEqual(rep_g_rem["notify_mode"], "reminder")
+                self.assertEqual(len(dsh_hits), 4)
+                self.assertEqual(rep_g_rem["items"][0]["reply_hint"], "")
+                for rendered_g in (rep_g_rem["items"][0]["dm_text"], json.dumps(rep_g_rem["items"][0]["dm_card"], ensure_ascii=False)):
+                    self.assertNotIn("建议", rendered_g)
+                    self.assertNotIn("回复草稿", rendered_g)
+                    self.assertNotIn("外发命令", rendered_g)
+                    self.assertNotIn("gitlab-reply", rendered_g)
+
+                # GitLab 互斥参数冲突校验
+                with patch("sys.stderr", io.StringIO()):
+                    try:
+                        rc_gb = triage_gitlab.main([
+                            "--config", str(self.config_path), "--state", str(self.state_dir),
+                            "--reminder-only", "--full", "--dry-run",
+                        ])
+                    except SystemExit as exc:
+                        rc_gb = exc.code
+                self.assertNotEqual(rc_gb, 0)
+
+                set_config_value("gitlab.notify_mode", "reminder", path=self.config_path)
+                rep_g_cfg_rem = triage_gitlab.run_triage(
+                    config_path=self.config_path, state_base=self.state_dir, dry_run=False,
+                )
+                self.assertEqual(rep_g_cfg_rem["notify_mode"], "reminder")
+                self.assertEqual(len(dsh_hits), 4)
+                st_g = json.loads((self.state_dir / "plugins" / "triage_state.json").read_text(encoding="utf-8"))
+                saved_g = st_g["items"][rep_g_cfg_rem["items"][0]["inbox_id"]]
+                self.assertEqual(saved_g["notify_mode"], "reminder")
+                self.assertTrue(saved_g["reminder_only"])
+
+        # 5) 安全护栏：敏感执行/代理/身份/链接/监控键不可经 set_config_value 越权篡改
+        for bad_key, bad_val in (
+            ("meego.cli", "/tmp/evil"),
+            ("meego.profile", "evil"),
+            ("meego.use_proxy", True),
+            ("meego.owner_key", "999"),
+            ("meego.owner_name", "evil"),
+            ("meego.overview_url", "https://evil.example.com"),
+            ("meego.space_slug", "../../evil"),
+            ("meego.watch", 123),
+            ("gitlab.use_proxy", True),
+            ("gitlab.design_preview_prefix", "/evil"),
+            ("gitlab.design_repos", ["evil/repo"]),
+            ("gitlab.review_bots", ["evil-bot"]),
+            ("gitlab.owner_usernames", ["alice"]),
+            ("gitlab.owner_names", ["Alice"]),
+        ):
+            with self.assertRaises(ConfigError, msg=bad_key):
+                set_config_value(bad_key, bad_val, path=self.config_path)
 
 
 if __name__ == "__main__":

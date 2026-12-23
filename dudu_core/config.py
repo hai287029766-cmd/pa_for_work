@@ -21,8 +21,12 @@ PROTECTED_EXACT_KEYS = frozenset({
     "dm_escrow", "dm_escrow.enabled", "dm_escrow.role", "dm_escrow.read_profile", "dm_escrow.send_profile",
     "dm_escrow.send_identity", "dm_escrow.contacts", "dm_escrow.read_paths", "dm_escrow.fun_guide",
     "dm_escrow.default_window_minutes", "dm_escrow.max_window_minutes",
-    "gitlab.host", "gitlab.base_url", "gitlab.design_preview_host", "gitlab.pat_file",
-    "meego.host", "web_read", "web_read.allow_private_network",
+    "gitlab.host", "gitlab.base_url", "gitlab.design_preview_host", "gitlab.design_preview_prefix",
+    "gitlab.pat_file", "gitlab.use_proxy", "gitlab.design_repos", "gitlab.review_bots",
+    "gitlab.owner_usernames", "gitlab.owner_names",
+    "meego.host", "meego.cli", "meego.profile", "meego.use_proxy", "meego.owner_key", "meego.owner_name",
+    "meego.overview_url", "meego.space_slug", "meego.watch",
+    "web_read", "web_read.allow_private_network",
     "release.kubeconfig", "meego.users_config", "relay.keychain_items", "credentials",
     "paths", "proxy", "agy.sandbox", "agy.sandbox_lead", "agy.sandbox_departments", "routines.echo_commands",
 })
@@ -62,6 +66,8 @@ DEFAULT_CONFIG = {
         "verify_delivery": True,
     },
     "memecub": {"api_key_env": "MEMECUB_API_KEY", "api_key_file": "", "base_url": "https://memecub.com"},
+    "meego": {"notify_mode": "reminder"},
+    "gitlab": {"notify_mode": "full"},
     "web_read": {"allow_private_network": False},
     "voice": {
         "mirror_fast_status": False,
@@ -79,7 +85,33 @@ DEFAULT_CONFIG = {
         "breaker_cooldown_seconds": 3600,
     },
     "mailbox": {"batch_max_letters": 6, "batch_max_chars": 15000},
-    "tasks": {"batch_coalesce_seconds": 20},
+    "tasks": {
+        "batch_coalesce_seconds": 20,
+        "default_tier": "",
+        "defaults": {},
+        "tiers": {
+            "light": {
+                "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
+                "gemini": {"model": "gemini-4-carbon-medium", "effort": "medium"},
+                "claude": {"model": "claude-sonnet-5-5-medium", "effort": "medium"},
+                "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "medium"},
+            },
+            "standard": {
+                "codex": {"model": "gpt-6.2-sol", "effort": "high"},
+                "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
+                "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
+                "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "high"},
+            },
+            "heavy": {
+                "codex": {"model": "gpt-6.2-sol", "effort": "xhigh"},
+                "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
+                "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
+                "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "max"},
+            },
+        },
+    },
+    "resources": {"default_max_defer_seconds": 21600, "exclusive_aging_seconds": 1800, "default_disk_path": ""},
+    "jobs": {"retention_days": 7, "max_concurrent": 8},
     "dm_escrow": {
         "enabled": False,
         "role": "私聊托管",
@@ -357,6 +389,14 @@ _VALIDATION_RULES = (
     ("mailbox.batch_max_letters", lambda v: type(v) is int and 1 <= v <= 20, "mailbox.batch_max_letters 必须为 1–20 之间的整数"),
     ("mailbox.batch_max_chars", lambda v: type(v) is int and 1000 <= v <= 100000, "mailbox.batch_max_chars 必须为 1000–100000 之间的整数"),
     ("tasks.batch_coalesce_seconds", lambda v: type(v) is int and 0 <= v <= 300, "tasks.batch_coalesce_seconds 必须为 0–300 之间的整数"),
+    ("tasks.default_tier", lambda v: v in ("", "light", "standard", "heavy"), "tasks.default_tier 无效（可选：light、standard、heavy 或空字符串）"),
+    ("tasks.defaults", lambda v: isinstance(v, dict), "tasks.defaults 必须为 JSON 对象"),
+    ("tasks.tiers", lambda v: isinstance(v, dict), "tasks.tiers 必须为 JSON 对象"),
+    ("resources.default_max_defer_seconds", lambda v: type(v) is int and 0 <= v <= 86400, "resources.default_max_defer_seconds 必须为 0–86400 之间的整数"),
+    ("resources.exclusive_aging_seconds", lambda v: type(v) is int and 10 <= v <= 86400, "resources.exclusive_aging_seconds 必须为 10–86400 之间的整数"),
+    ("resources.default_disk_path", lambda v: isinstance(v, str) and (not v.strip() or Path(v.strip()).expanduser().is_absolute()), "resources.default_disk_path 必须为空字符串或合法绝对路径"),
+    ("jobs.retention_days", lambda v: type(v) is int and 1 <= v <= 90, "jobs.retention_days 必须为 1–90 之间的整数"),
+    ("jobs.max_concurrent", lambda v: type(v) is int and 1 <= v <= 64, "jobs.max_concurrent 必须为 1–64 之间的整数"),
     ("agy.sandbox_departments", _BOOL, "agy.sandbox_departments 必须为布尔值（true/false）"),
     ("agy.sandbox_lead", _BOOL, "agy.sandbox_lead 必须为布尔值（true/false）"),
     ("agy.claude_model", _STR, "agy.claude_model 必须为字符串"),
@@ -388,6 +428,10 @@ _VALIDATION_RULES = (
     ("memecub.api_key_file", _STR, "memecub.api_key_file 必须为字符串"),
     ("memecub.base_url", _STR, "memecub.base_url 必须为字符串"),
     ("web_read.allow_private_network", _BOOL, "web_read.allow_private_network 必须为布尔值（true/false）"),
+    ("meego.notify_mode", lambda v: v in ("reminder", "full"), "meego.notify_mode 无效（可选：reminder、full）"),
+    ("meego.reminder_only", lambda v: v is None or isinstance(v, bool), "meego.reminder_only 必须为布尔值（true/false）"),
+    ("gitlab.notify_mode", lambda v: v in ("reminder", "full"), "gitlab.notify_mode 无效（可选：reminder、full）"),
+    ("gitlab.reminder_only", lambda v: v is None or isinstance(v, bool), "gitlab.reminder_only 必须为布尔值（true/false）"),
     ("board.enabled", _BOOL, "board.enabled 必须为布尔值（true/false）"),
     ("board.port", lambda v: type(v) is int and 0 <= v <= 65535, "board.port 必须为 0–65535 之间的整数"),
     ("subscription_backends", lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v), "subscription_backends 必须为字符串数组"),
@@ -499,7 +543,52 @@ def validate_config(cfg):
                     raise ConfigError(f"dm_escrow.contacts[{cid}].{sk} 必须为字符串")
             if "aliases" in centry and centry["aliases"] is not None and not (isinstance(centry["aliases"], list) and all(isinstance(x, str) for x in centry["aliases"])):
                 raise ConfigError(f"dm_escrow.contacts[{cid}].aliases 必须为字符串数组")
+    _validate_tasks_tier_config(cfg)
     return True
+
+
+def _validate_task_spec_entry(label, spec, backend):
+    if not isinstance(spec, dict):
+        raise ConfigError(f"{label} 必须为 JSON 对象")
+    unknown = set(spec) - {"model", "effort"}
+    if unknown:
+        raise ConfigError(f"{label} 包含不支持的字段：{', '.join(sorted(str(x) for x in unknown))}")
+    if "model" in spec and not isinstance(spec["model"], str):
+        raise ConfigError(f"{label}.model 必须为字符串")
+    if "effort" in spec:
+        if not isinstance(spec["effort"], str):
+            raise ConfigError(f"{label}.effort 必须为字符串")
+        eff = spec["effort"].strip().lower()
+        allowed = (
+            ("", "low", "medium", "high", "xhigh") if backend == "codex"
+            else (("", "low", "medium", "high", "max") if backend == "deepseek" else (("", "low", "medium", "high") if backend == "claude" else ("", "low", "medium", "high", "xhigh")))
+        )
+        if eff not in allowed:
+            raise ConfigError(f"{label}.effort 无效（{backend} 可选：{', '.join(x for x in allowed if x)} 或空字符串）")
+
+
+def _validate_tasks_tier_config(cfg):
+    tcfg = cfg.get("tasks") if isinstance(cfg.get("tasks"), dict) else {}
+    unknown_top = set(tcfg) - {"batch_coalesce_seconds", "default_tier", "defaults", "tiers"}
+    if unknown_top:
+        raise ConfigError(f"tasks 包含不支持的配置项：{', '.join(sorted(str(x) for x in unknown_top))}")
+    defaults_map = tcfg.get("defaults")
+    if defaults_map is not None:
+        for bk, spec in defaults_map.items():
+            if bk not in VALID_BACKENDS:
+                raise ConfigError(f"tasks.defaults.{bk} 底座无效（可选：{', '.join(sorted(VALID_BACKENDS))}）")
+            _validate_task_spec_entry(f"tasks.defaults.{bk}", spec, bk)
+    tiers_map = tcfg.get("tiers")
+    if tiers_map is not None:
+        for tier_name, bmap in tiers_map.items():
+            if tier_name not in ("light", "standard", "heavy"):
+                raise ConfigError(f"tasks.tiers.{tier_name} 档位无效（可选：light、standard、heavy）")
+            if not isinstance(bmap, dict):
+                raise ConfigError(f"tasks.tiers.{tier_name} 必须为 JSON 对象")
+            for bk, spec in bmap.items():
+                if bk not in VALID_BACKENDS:
+                    raise ConfigError(f"tasks.tiers.{tier_name}.{bk} 底座无效（可选：{', '.join(sorted(VALID_BACKENDS))}）")
+                _validate_task_spec_entry(f"tasks.tiers.{tier_name}.{bk}", spec, bk)
 
 
 def _write_config_atomic(target, data):

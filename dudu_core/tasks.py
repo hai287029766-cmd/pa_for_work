@@ -7,18 +7,133 @@ import time
 import uuid
 from pathlib import Path
 
-from .config import get_setting, knowledge_dir, load_config
+from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_backend
+from .config import DEFAULT_CONFIG, get_setting, knowledge_dir, load_config
 from .paths import atomic_json, file_lock, fmt_bj, read_json, state_dir, tasks_root
 from .permissions import resolved
+from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode
 from .worktree import prepare_worktree
 
 TASK_BACKENDS = ("codex", "gemini", "claude", "deepseek")
+VALID_TASK_TIERS = ("light", "standard", "heavy")
+VALID_TASK_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_AGY_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low")
 ACTIVE_STATUSES, TERMINAL_STATUSES = frozenset({"queued", "running"}), frozenset({"done", "failed", "cancelled"})
 _TASK_SEQ = itertools.count(1)
 
 
 class TaskError(ValueError):
     """任务会话创建或管理错误。"""
+
+
+def normalize_task_tier(tier):
+    if tier is None:
+        return ""
+    if not isinstance(tier, str):
+        raise TaskError(f"任务档位须为字符串（可选：{', '.join(VALID_TASK_TIERS)}）")
+    norm = tier.strip().lower()
+    if not norm:
+        return ""
+    if norm not in VALID_TASK_TIERS:
+        raise TaskError(f"无效的任务档位：{tier!r}（可选：{', '.join(VALID_TASK_TIERS)}）")
+    return norm
+
+
+def _agy_suffix_effort(model_name):
+    low = str(model_name or "").strip().lower()
+    return next((s[1:] for s in _AGY_EFFORT_SUFFIXES if low.endswith(s)), "")
+
+
+def _tier_spec_from_cfg(tier_name, backend, cfg):
+    builtin = ((DEFAULT_CONFIG.get("tasks") or {}).get("tiers") or {}).get(tier_name) or {}
+    tcfg = cfg.get("tasks") if isinstance(cfg, dict) and isinstance(cfg.get("tasks"), dict) else {}
+    custom_tier = ((tcfg.get("tiers") or {}).get(tier_name) if isinstance(tcfg.get("tiers"), dict) else None) or {}
+    b_def = builtin.get(backend) if isinstance(builtin.get(backend), dict) else {}
+    c_def = custom_tier.get(backend) if (isinstance(custom_tier, dict) and isinstance(custom_tier.get(backend), dict)) else {}
+    b_model = str(b_def.get("model") or "").strip()
+    b_effort = str(b_def.get("effort") or "").strip().lower()
+    model = str(c_def.get("model") if ("model" in c_def and c_def.get("model") is not None) else b_model).strip()
+    effort = str(c_def.get("effort") if ("effort" in c_def and c_def.get("effort") is not None) else b_effort).strip().lower()
+    eff_only = bool(effort and model == b_model and effort != b_effort)
+    return model, effort, eff_only
+
+
+def resolve_task_spec(backend, *, tier="", model="", effort="", cfg=None, allow_task_defaults=True):
+    """按严格四级优先级解析一次性任务底座规格：显式 model/effort > tier > 任务默认档 > 后端兜底默认。"""
+    cb = str(backend or "").strip().lower()
+    if cb not in TASK_BACKENDS:
+        raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
+    req_tier = normalize_task_tier(tier)
+    if model is not None and not isinstance(model, str):
+        raise TaskError("任务模型名（--model）必须为字符串")
+    if effort is not None and not isinstance(effort, str):
+        raise TaskError("任务推理强度（--effort）必须为字符串")
+    exp_model = str(model or "").strip()
+    exp_effort = str(effort or "").strip().lower()
+    if exp_effort:
+        if exp_effort not in VALID_TASK_EFFORTS:
+            raise TaskError(f"无效的推理强度：{effort!r}（可选：{', '.join(VALID_TASK_EFFORTS)}）")
+        if cb == "codex" and exp_effort == "max":
+            raise TaskError("codex 底座不支持 effort=max（可选：low、medium、high、xhigh）")
+        if cb == "claude" and exp_effort not in ("low", "medium", "high"):
+            raise TaskError("claude 底座不支持 effort=" + exp_effort + "（可选：low、medium、high）")
+        if cb == "deepseek" and exp_effort not in ("low", "medium", "high", "max"):
+            raise TaskError("deepseek 底座不支持 effort=" + exp_effort + "（可选：low、medium、high、max）")
+
+    tcfg = cfg.get("tasks") if isinstance(cfg, dict) and isinstance(cfg.get("tasks"), dict) else {}
+    eff_tier, base_model, base_effort, eff_only_override = "", "", "", False
+    if req_tier:
+        eff_tier = req_tier
+        base_model, base_effort, eff_only_override = _tier_spec_from_cfg(req_tier, cb, cfg)
+    elif allow_task_defaults:
+        def_tier = normalize_task_tier(tcfg.get("default_tier") or "")
+        tier_m, tier_e, tier_eo = _tier_spec_from_cfg(def_tier, cb, cfg) if def_tier else ("", "", False)
+        dmap = tcfg.get("defaults") if isinstance(tcfg.get("defaults"), dict) else {}
+        d_entry = dmap.get(cb) if isinstance(dmap.get(cb), dict) else None
+        d_model = str(d_entry.get("model") or "").strip() if d_entry else ""
+        d_effort = str(d_entry.get("effort") or "").strip().lower() if d_entry else ""
+        if d_entry is not None and (d_model or d_effort):
+            base_model = d_model or tier_m
+            base_effort = d_effort or tier_e
+            eff_only_override = bool(d_effort and not d_model)
+        elif def_tier:
+            eff_tier = "" if exp_model else def_tier
+            base_model, base_effort, eff_only_override = tier_m, tier_e, tier_eo
+
+    if cb in ("claude", "gemini"):
+        if exp_model:
+            resolved_model = exp_model
+            resolved_effort = "" if agy_backend.is_no_effort_model(resolved_model) else (_agy_suffix_effort(resolved_model) or exp_effort or base_effort or "high")
+        elif exp_effort:
+            if base_model:
+                resolved_model = agy_backend.adapt_model_effort(cb, base_model, exp_effort, cfg=cfg)
+            else:
+                resolved_model = agy_backend.resolve_model(cb, model=None, effort=exp_effort, cfg=cfg)
+            resolved_effort = "" if agy_backend.is_no_effort_model(resolved_model) else (_agy_suffix_effort(resolved_model) or exp_effort)
+        else:
+            if base_model:
+                resolved_model = agy_backend.adapt_model_effort(cb, base_model, base_effort, cfg=cfg) if (eff_only_override and base_effort) else base_model
+                resolved_effort = "" if agy_backend.is_no_effort_model(resolved_model) else (_agy_suffix_effort(resolved_model) or base_effort or "high")
+            else:
+                eff_in = base_effort or "high"
+                resolved_model = agy_backend.resolve_model(cb, model=None, effort=eff_in, cfg=cfg)
+                resolved_effort = "" if agy_backend.is_no_effort_model(resolved_model) else (_agy_suffix_effort(resolved_model) or eff_in)
+    elif cb == "codex":
+        resolved_model = exp_model or base_model or codex_backend.resolve_model(model=None, cfg=cfg)
+        resolved_effort = exp_effort or base_effort or codex_backend.resolve_effort(effort=None, cfg=cfg)
+    else:
+        resolved_model = exp_model or base_model or dsh_backend.resolve_model(model=None, cfg=cfg)
+        cand_eff = exp_effort or base_effort
+        resolved_effort = cand_eff if cand_eff in ("low", "medium", "high", "max") else "high"
+
+    return {
+        "tier": req_tier,
+        "effective_tier": eff_tier,
+        "requested_model": exp_model,
+        "requested_effort": exp_effort,
+        "model": resolved_model,
+        "effort": resolved_effort,
+    }
 
 
 def _validate_project(project):
@@ -46,7 +161,19 @@ class TaskStore:
         return self.root / f"{task_id}.json"
 
     def _iter_active_unlocked(self):
-        return [(p, d) for p in sorted(self.root.glob("*.json")) if not p.name.startswith(".") and isinstance(d := read_json(p), dict) and isinstance(d.get("id"), str)] if self.root.is_dir() else []
+        if not self.root.is_dir():
+            return []
+        out = []
+        for p in sorted(self.root.glob("*.json")):
+            if p.name.startswith("."):
+                continue
+            try:
+                d = read_json(p)
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict) and isinstance(d.get("id"), str):
+                out.append((p, d))
+        return out
 
     def _iter_done_unlocked(self, *, newest_first=False):
         ddir = self.root / "done"
@@ -78,16 +205,24 @@ class TaskStore:
         return moved
 
     def create(self, *, owner_role, backend, text, batch_id=None, parent_letter_id=None,
-               report_to=None, repo=None, project=None, title=None, model="", effort=""):
+               report_to=None, repo=None, project=None, title=None, tier="", model="", effort="",
+               mutex_groups=None, mutex_mode="exclusive", gate=None):
         if (cb := str(backend or "").strip().lower()) not in TASK_BACKENDS:
             raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
         if not (body := str(text or "").strip()):
             raise TaskError("任务内容不能为空")
+        try:
+            norm_mg = validate_mutex_groups(mutex_groups) if mutex_groups is not None else []
+            norm_mm = validate_mutex_mode(mutex_mode) if norm_mg else "exclusive"
+            norm_gate = validate_gate(gate) if gate is not None else {}
+        except ValueError as exc:
+            raise TaskError(str(exc)) from exc
         cproj = _validate_project(project)
         pobj = self.projects.get_project(cproj) if (self.projects is not None and cproj) else None
         if pobj is not None:
             cproj = pobj["id"]
         cfg, now, seq, short = load_config(self.config_override), float(self.clock()), next(_TASK_SEQ), uuid.uuid4().hex[:8]
+        spec = resolve_task_spec(cb, tier=tier, model=model, effort=effort, cfg=cfg)
         tid = f"t-{dt.datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}"
 
         wt = None
@@ -126,7 +261,9 @@ class TaskStore:
             "id": tid, "owner_role": str(owner_role), "batch_id": str(batch_id or tid),
             "parent_letter_id": str(parent_letter_id) if parent_letter_id else None, "report_to": report_to,
             "backend": cb, "original_backend": cb, "fallback": _default_fallback(cb, cfg),
-            "model": str(model or "").strip(), "effort": str(effort or "").strip().lower(),
+            "tier": spec["tier"], "effective_tier": spec["effective_tier"],
+            "requested_model": spec["requested_model"], "requested_effort": spec["requested_effort"],
+            "model": spec["model"], "effort": spec["effort"],
             "title": str(title or "").strip()[:80], "project": cproj,
             "repo": wt["repo_root"] if wt else None, "worktree": wt["worktree"] if wt else None,
             "branch": wt["branch"] if wt else None, "base_sha": wt["base_sha"] if wt else None,
@@ -134,22 +271,30 @@ class TaskStore:
             "text": body, "status": "queued", "created": now, "started_at": None, "finished_at": None,
             "session": None, "stall_count": 0, "runs": [], "result": None, "error": None,
             "commit": None, "commits": [], "diff_stat": "", "batch_notified": False,
+            **({"mutex_groups": norm_mg, "mutex_mode": norm_mm} if norm_mg else {}),
+            **({"gate": norm_gate} if norm_gate else {}),
         }
         with file_lock(self.lock_path, exclusive=True):
             self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             atomic_json(self._task_path(tid), rec)
         return copy.deepcopy(rec)
 
+    def _get_unlocked(self, task_id):
+        if not isinstance(task_id, str) or not (tid := task_id.strip()) or "/" in tid or ".." in tid:
+            return None
+        if isinstance(d := read_json(self._task_path(tid)), dict):
+            return copy.deepcopy(d)
+        if (ddir := self.root / "done").is_dir():
+            for md in sorted((x for x in ddir.iterdir() if x.is_dir()), reverse=True):
+                if isinstance(d := read_json(md / f"{tid}.json"), dict):
+                    return copy.deepcopy(d)
+        return None
+
     def get(self, task_id):
         if not isinstance(task_id, str) or not (tid := task_id.strip()) or "/" in tid or ".." in tid:
             return None
         with file_lock(self.lock_path, exclusive=False):
-            if isinstance(d := read_json(self._task_path(tid)), dict):
-                return copy.deepcopy(d)
-            if (ddir := self.root / "done").is_dir():
-                for md in sorted((x for x in ddir.iterdir() if x.is_dir()), reverse=True):
-                    if isinstance(d := read_json(md / f"{tid}.json"), dict):
-                        return copy.deepcopy(d)
+            return self._get_unlocked(tid)
         return None
 
     def list_tasks(self, *, statuses=None, batch_id=None, owner_role=None):
@@ -160,6 +305,27 @@ class TaskStore:
         items = [d for d in items if (allowed is None or d.get("status") in allowed) and (batch_id is None or d.get("batch_id") == batch_id) and (owner_role is None or d.get("owner_role") == owner_role)]
         items.sort(key=lambda d: (float(d.get("created") or 0.0), str(d.get("id") or "")))
         return [copy.deepcopy(d) for d in items]
+
+    def list_tasks_since(self, cutoff_ts):
+        cutoff = float(cutoff_ts)
+        min_month = fmt_bj(cutoff, "%Y-%m")
+        with file_lock(self.lock_path, exclusive=False):
+            items = [d for _, d in self._iter_active_unlocked()]
+            ddir = self.root / "done"
+            if ddir.is_dir():
+                for md in sorted(x for x in ddir.iterdir() if x.is_dir() and not x.name.startswith(".") and x.name >= min_month):
+                    for p in sorted(md.glob("*.json")):
+                        if p.name.startswith("."):
+                            continue
+                        try:
+                            d = read_json(p)
+                        except (OSError, ValueError):
+                            continue
+                        if isinstance(d, dict) and isinstance(d.get("id"), str):
+                            items.append(d)
+        filtered = [copy.deepcopy(d) for d in items if isinstance(d.get("created"), (int, float)) and not isinstance(d.get("created"), bool) and float(d["created"]) >= cutoff]
+        filtered.sort(key=lambda d: (float(d.get("created") or 0.0), str(d.get("id") or "")))
+        return filtered
 
     def list_running(self):
         return self.list_tasks(statuses=("running",))
@@ -173,15 +339,31 @@ class TaskStore:
             atomic_json(p, d)
             return copy.deepcopy(d)
 
-    def claim_next(self, run_id):
+    def claim_next(self, run_id, *, acquire_fn=None, release_fn=None):
         with file_lock(self.lock_path, exclusive=True):
             queued = sorted(((p, d) for p, d in self._iter_active_unlocked() if d.get("status") == "queued"), key=lambda x: (float(x[1].get("created") or 0.0), x[0].name))
             if not queued:
                 return None
-            p, t = queued[0]
-            upd = dict(t, status="running", started_at=float(self.clock()), runs=list(dict.fromkeys([*(t.get("runs") or ()), *([run_id] if run_id else ())])))
-            atomic_json(p, upd)
-            return copy.deepcopy(upd)
+            for p, t in queued:
+                acquired = False
+                if (t.get("mutex_groups") or t.get("gate")) and callable(acquire_fn):
+                    ok, reason = acquire_fn(t)
+                    if not ok:
+                        if t.get("defer_reason") != reason:
+                            t = dict(t, defer_reason=reason)
+                            atomic_json(p, t)
+                        continue
+                    acquired = True
+                upd = dict(t, status="running", started_at=float(self.clock()), runs=list(dict.fromkeys([*(t.get("runs") or ()), *([run_id] if run_id else ())])))
+                upd.pop("defer_reason", None)
+                try:
+                    atomic_json(p, upd)
+                except Exception:
+                    if acquired and callable(release_fn):
+                        release_fn(t)
+                    raise
+                return copy.deepcopy(upd)
+            return None
 
     def append_run(self, task_id, run_id):
         return self._mutate(task_id, lambda t: t.__setitem__("runs", list(dict.fromkeys([*(t.get("runs") or ()), *([run_id] if run_id else ())]))))
@@ -209,7 +391,7 @@ class TaskStore:
         with file_lock(self.lock_path, exclusive=True):
             p = self._task_path(task_id)
             if not isinstance(d := read_json(p), dict):
-                archived = self.get(task_id)
+                archived = self._get_unlocked(task_id)
                 return (archived, archived.get("status")) if archived else (None, None)
             prev = d.get("status")
             if prev not in ACTIVE_STATUSES:
@@ -252,7 +434,8 @@ def format_batch_summary(batch_id, tasks):
     for idx, t in enumerate(tasks, 1):
         title = f"「{t['title']}」" if t.get("title") else ""
         proj = f"｜项目：{t['project']}" if t.get("project") else ""
-        lines.append(f"\n{idx}. {t['id']}{title}｜底座：{t['backend']}｜状态：{labels.get(t['status'], t['status'])}{proj}")
+        tier_lbl = f"｜档位：{t.get('effective_tier') or t.get('tier')}" if (t.get("effective_tier") or t.get("tier")) else ""
+        lines.append(f"\n{idx}. {t['id']}{title}｜底座：{t['backend']}{tier_lbl}｜状态：{labels.get(t['status'], t['status'])}{proj}")
         if t.get("worktree"):
             lines.extend([f"   - 工作树：{t['worktree']}", f"   - 分支：{t.get('branch') or '无'}", f"   - 提交号：{t['commit'] or '无新增提交'}"])
             if t.get("diff_stat"):
@@ -275,7 +458,8 @@ def format_multi_batch_summary(batch_items):
     for idx, (bid, t) in enumerate(all_tasks, 1):
         title = f"「{t['title']}」" if t.get("title") else ""
         proj = f"｜项目：{t['project']}" if t.get("project") else ""
-        lines.append(f"\n{idx}. {t['id']}{title}｜批次：{bid}｜底座：{t['backend']}｜状态：{labels.get(t['status'], t['status'])}{proj}")
+        tier_lbl = f"｜档位：{t.get('effective_tier') or t.get('tier')}" if (t.get("effective_tier") or t.get("tier")) else ""
+        lines.append(f"\n{idx}. {t['id']}{title}｜批次：{bid}｜底座：{t['backend']}{tier_lbl}｜状态：{labels.get(t['status'], t['status'])}{proj}")
         if t.get("worktree"):
             lines.extend([f"   - 工作树：{t['worktree']}", f"   - 分支：{t.get('branch') or '无'}", f"   - 提交号：{t['commit'] or '无新增提交'}"])
             if t.get("diff_stat"):

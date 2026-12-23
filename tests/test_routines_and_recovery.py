@@ -542,7 +542,7 @@ class TestRoutinesAndRecovery(IsolatedDuduTestCase):
             kernel.mailbox.append_run("主理", lt["id"], "run-active-2")
 
             stats = kernel.prune_runtime_artifacts(now=wall())
-            self.assertEqual(stats, {"routine_runs": 1, "runs": 1})
+            self.assertEqual(stats, {"routine_runs": 1, "runs": 1, "job_runs": 0})
             self.assertFalse(rr_old.exists())
             self.assertTrue(rr_new.exists())
             self.assertFalse(run_old.exists())

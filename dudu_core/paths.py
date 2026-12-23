@@ -36,6 +36,7 @@ def _sub(name):
 
 
 roles_path, mailbox_root, runs_root, tasks_root = _sub("roles.json"), _sub("mailbox"), _sub("runs"), _sub("tasks")
+jobs_root, job_runs_root = _sub("jobs"), _sub("job-runs")
 routines_path, routines_state_path, usage_root = _sub("routines.json"), _sub("routines_state.json"), _sub("usage")
 projects_state_path, skills_path, tools_path = _sub("projects.json"), _sub("skills.json"), _sub("tools.json")
 health_log_path, tool_calls_path = _sub("health.jsonl"), _sub("tool_calls.jsonl")

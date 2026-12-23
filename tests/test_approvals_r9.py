@@ -955,6 +955,145 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 else:
                     os.environ[k] = old_v
 
+    def test_reject_all_pending_clears_queue_logs_audit_and_blocks_bulk_approve(self):
+        """校验 /拒绝全部 与 /拒绝 全部 批量清废单、写 rejected 审计、聚合通知角色，并严禁群聊误触或批量同意。"""
+        from dudu_core.tools_reg import PENDING_APPROVAL_TTL_SECONDS
+
+        hit_log = self.root / "bulk_reject_hits.log"
+        tool_bin = write_executable(
+            self.root / "fake_bulk_out",
+            f"""
+            import sys
+            from pathlib import Path
+            with Path({json.dumps(str(hit_log))}).open("a", encoding="utf-8") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            """,
+        )
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False) as kernel:
+            kernel.roles.add_role("研发部", backend="codex", duty="研发测试")
+            kernel.tools.add_tool("bulk-out", command=[str(tool_bin)], description="批量拒批测试工具", outward=True)
+
+            # 1) 创建有效 pending（主理 x2 跨项目、研发部 x1、已不存在角色 x1、user x1）+ 1 条超 24h 超期旧单
+            a1 = kernel.tools.plan_call("bulk-out", ["--token", "customtok123456", "m1"], caller_role="主理", project="proj-a")["approval"]["id"]
+            a2 = kernel.tools.plan_call("bulk-out", ["--password", "MyPass99!", "m2"], caller_role="主理", project="proj-b")["approval"]["id"]
+            a3 = kernel.tools.plan_call("bulk-out", ["d1"], caller_role="研发部", project="proj-c")["approval"]["id"]
+            a_ghost = kernel.tools.plan_call("bulk-out", ["g1"], caller_role="已删除角色")["approval"]["id"]
+            a_user = kernel.tools.plan_call("bulk-out", ["u1"], caller_role="user")["approval"]["id"]
+            a_old = kernel.tools.plan_call("bulk-out", ["stale"], caller_role="主理")["approval"]["id"]
+            raw_p = json.loads(kernel.tools.pending_path.read_text(encoding="utf-8"))
+            raw_p[a_old]["created_at"] = raw_p[a_old]["created_at"] - PENDING_APPROVAL_TTL_SECONDS - 60.0
+            kernel.tools.pending_path.write_text(json.dumps(raw_p, ensure_ascii=False), encoding="utf-8")
+
+            # 2) 团队群 / 普通群 / 非本人私聊 / 无斜杠 / 带多余参数 / 批量同意 均不得触发
+            team_msg = {
+                "message_id": "om_team_bulk_rej",
+                "chat_id": "oc_team_test",
+                "chat_type": "group",
+                "is_team": True,
+                "sender_id": "ou_owner_test",
+                "text": "/拒绝全部",
+                "attachments": [],
+                "reply_target_id": "om_team_bulk_rej",
+            }
+            kernel.route_inbound(team_msg)
+            non_owner_dm = {
+                "message_id": "om_other_owner",
+                "chat_id": "oc_dm_test",
+                "chat_type": "p2p",
+                "is_team": False,
+                "is_social": False,
+                "sender_id": "ou_stranger",
+                "text": "/拒绝全部",
+                "attachments": [],
+            }
+            kernel.route_inbound(non_owner_dm)
+            for idx, txt in enumerate(("拒绝全部", "/拒绝全部 extra", "/拒绝 全部 extra", "/同意全部", "/同意 全部", "/同意 all"), 1):
+                msg = kernel.feishu.accept_raw(_dm_msg(f"om_guard_{idx}", txt, ts_ms=1765872000000 + idx * 1000))
+                kernel.route_inbound(msg)
+            self.assertEqual(len(kernel.tools.list_approvals(statuses=("pending",))), 5)
+            self.assertFalse(hit_log.exists())
+
+            # 3) 多条待批缺编号提示含 /拒绝全部 快捷提示
+            msg_hint = kernel.feishu.accept_raw(_dm_msg("om_mp_hint", "/拒绝", ts_ms=1765872010000))
+            kernel.route_inbound(msg_hint)
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+            hint_texts = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"]
+            self.assertTrue(any("/拒绝全部" in t for t in hint_texts), msg=hint_texts)
+
+            # 4) 私聊 /拒绝全部：清空 5 条 pending、清理 1 条超期旧单、写 5 条 rejected 审计、跨项目聚合 project=None、脱敏空格分隔密钥
+            raw_p2 = json.loads(kernel.tools.pending_path.read_text(encoding="utf-8"))
+            raw_p2[a_old]["status"] = "pending"
+            raw_p2[a_old]["decided_at"] = None
+            kernel.tools.pending_path.write_text(json.dumps(raw_p2, ensure_ascii=False), encoding="utf-8")
+
+            msg_clear = kernel.feishu.accept_raw(_dm_msg("om_bulk_rej_1", "/拒绝全部", ts_ms=1765872020000))
+            kernel.route_inbound(msg_clear)
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+
+            self.assertEqual(kernel.tools.list_approvals(statuses=("pending",)), [])
+            for aid in (a1, a2, a3, a_ghost, a_user):
+                self.assertEqual(kernel.tools.get_approval(aid)["status"], "rejected")
+            self.assertEqual(kernel.tools.get_approval(a_old)["status"], "expired")
+            self.assertFalse(hit_log.exists())
+
+            audit_rows = [
+                json.loads(line) for line in kernel.tools.calls_path.read_text(encoding="utf-8").splitlines() if line.strip()
+            ]
+            rej_rows = [r for r in audit_rows if r.get("status") == "rejected"]
+            self.assertEqual({r.get("approval_id") for r in rej_rows}, {a1, a2, a3, a_ghost, a_user})
+
+            lead_letters = [lt for lt in kernel.mailbox.list_letters("主理") if lt.get("kind") == "tool_result"]
+            dev_letters = [lt for lt in kernel.mailbox.list_letters("研发部") if lt.get("kind") == "tool_result"]
+            self.assertEqual(len(lead_letters), 1)
+            self.assertIsNone(lead_letters[0].get("project"))
+            self.assertIn(a1, lead_letters[0]["text"])
+            self.assertIn("proj-a", lead_letters[0]["text"])
+            self.assertIn(a2, lead_letters[0]["text"])
+            self.assertIn("proj-b", lead_letters[0]["text"])
+            self.assertEqual(len(dev_letters), 1)
+            self.assertEqual(dev_letters[0].get("project"), "proj-c")
+            self.assertIn(a3, dev_letters[0]["text"])
+            self.assertIsNone(kernel.roles.get_role("已删除角色"))
+
+            sent_texts = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"]
+            last_msg = sent_texts[-1]
+            self.assertIn("批量拒绝 5 条待确认申请", last_msg)
+            self.assertIn("另有 1 条超期旧单", last_msg)
+            self.assertNotIn("customtok123456", last_msg)
+            self.assertNotIn("MyPass99!", last_msg)
+            self.assertIn("[REDACTED]", last_msg)
+
+            # 5) 仅剩超期旧单（有效待审 0 条）时 /拒绝全部 明确提示已清理超期单
+            a_only_exp = kernel.tools.plan_call("bulk-out", ["exp"], caller_role="主理")["approval"]["id"]
+            raw_p3 = json.loads(kernel.tools.pending_path.read_text(encoding="utf-8"))
+            raw_p3[a_only_exp]["created_at"] = raw_p3[a_only_exp]["created_at"] - PENDING_APPROVAL_TTL_SECONDS - 60.0
+            kernel.tools.pending_path.write_text(json.dumps(raw_p3, ensure_ascii=False), encoding="utf-8")
+            kernel.route_inbound(kernel.feishu.accept_raw(_dm_msg("om_bulk_rej_only_exp", "/拒绝全部", ts_ms=1765872025000)))
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+            only_exp_msg = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"][-1]
+            self.assertIn("已顺带清理 1 条超期旧单", only_exp_msg)
+
+            # 6) 队列为空时再次 /拒绝 全部 幂等回复
+            kernel.route_inbound(kernel.feishu.accept_raw(_dm_msg("om_bulk_rej_empty", "/拒绝 全部", ts_ms=1765872030000)))
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+            empty_msg = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"][-1]
+            self.assertIn("审批队列已为空", empty_msg)
+
+            # 7) 全部别名（/拒绝 全部、/拒绝所有、/清空审批、/拒绝 --all、/拒绝 *）与 >10 条截断
+            for idx, cmd in enumerate(("/拒绝 全部", "/拒绝所有", "/清空审批", "/拒绝 --all", "/拒绝 *"), 1):
+                cid = kernel.tools.plan_call("bulk-out", [f"alias-{idx}"], caller_role="主理")["approval"]["id"]
+                kernel.route_inbound(kernel.feishu.accept_raw(_dm_msg(f"om_alias_{idx}", cmd, ts_ms=1765872040000 + idx * 1000)))
+                self.assertEqual(kernel.tools.get_approval(cid)["status"], "rejected", msg=cmd)
+            many_ids = [kernel.tools.plan_call("bulk-out", [f"m-{i}"], caller_role="主理")["approval"]["id"] for i in range(12)]
+            kernel.route_inbound(kernel.feishu.accept_raw(_dm_msg("om_bulk_many", "/拒绝全部", ts_ms=1765872060000)))
+            self.assertTrue(kernel.feishu.wait_outbox(timeout=3.0))
+            self.assertTrue(all(kernel.tools.get_approval(mid)["status"] == "rejected" for mid in many_ids))
+            many_msg = [x["content"].get("text", "") for x in _sent_items(self.read_lark_store()) if x["msg_type"] == "text"][-1]
+            self.assertIn("批量拒绝 12 条待确认申请", many_msg)
+            self.assertIn("其余 2 条已一并拒绝", many_msg)
+            self.assertEqual(kernel.tools.list_approvals(statuses=("pending",)), [])
+            self.assertFalse(hit_log.exists())
+
 
 if __name__ == "__main__":
     import unittest

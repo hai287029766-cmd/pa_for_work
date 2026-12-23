@@ -27,7 +27,7 @@ def _letter_tier(letter, lead_name="主理"):
         prio == "high"
         or bool(letter.get("from_lead"))
         or (lead_name and src == lead_name)
-        or kind == "tool_result"
+        or kind in ("tool_result", "job_result")
         or (kind in ("result", "task_summary") and letter.get("report_to") == "user")
     ):
         return 1
@@ -58,7 +58,7 @@ def _eff_reply_target(letter, lead_name="主理"):
     kind = str(letter.get("kind") or "task")
     if kind == "routine" and not letter.get("report_to"):
         return None
-    rt = letter.get("report_to") if kind in ("result", "task_summary") else letter.get("from")
+    rt = letter.get("report_to") if kind in ("result", "task_summary", "job_result") else letter.get("from")
     if not rt:
         return None
     return lead_name if rt in ("system", "routine") else str(rt)

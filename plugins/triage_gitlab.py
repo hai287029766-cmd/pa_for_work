@@ -13,9 +13,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from plugins.common import (  # noqa: E402
-    PluginError, TriageStateStore, build_triage_card, deliver_triage_dm, format_triage_dm, gitlab_api_json,
+    PluginError, TriageStateStore, VALID_TRIAGE_MODES, build_reminder_summary, build_triage_card,
+    deliver_triage_dm, format_triage_dm, gitlab_api_json,
     gitlab_base_url, load_plugin_config, load_project_scopes, owner_gitlab_identities,
-    read_gitlab_pat, scrub_text, short_text, summarize_with_deepseek, timestamp_ms,
+    read_gitlab_pat, resolve_triage_notify_mode, scrub_text, short_text, summarize_with_deepseek, timestamp_ms,
 )
 
 TERMINAL_STATES = frozenset({"merged", "closed"})
@@ -168,8 +169,11 @@ def normalize_todo(row, cfg, *, token="", scopes=None):
 
 
 def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_cursor=False,
-               init_baseline=False, limit=20, clock=time.time, opener=None, llm_opener=None, lark=None):
+               init_baseline=False, limit=20, clock=time.time, opener=None, llm_opener=None, lark=None,
+               notify_mode=None, reminder_only=None):
     cfg = load_plugin_config(config_path)
+    eff_mode = resolve_triage_notify_mode("gitlab", cfg, mode=notify_mode, reminder_only=reminder_only)
+    is_reminder = eff_mode == "reminder"
     store = TriageStateStore(state_base, clock=clock)
     token = read_gitlab_pat(cfg)
     owners = owner_gitlab_identities(cfg)
@@ -184,7 +188,7 @@ def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_curs
         now = float(clock())
         keys = [f"gitlab:todo:{r['id']}" for r in raw_todos if isinstance(r.get("id"), int) and r["id"] > 0]
         store.mutate(lambda st, t: (st["seen"].update({k: t for k in keys}), st["cursors"]["gitlab"].update(initialized=True, last_sync=t)))
-        return {"source": "gitlab", "fetched": len(raw_todos), "baseline_marked": len(keys), "filtered": 0, "skipped_seen": 0, "items": []}
+        return {"source": "gitlab", "notify_mode": eff_mode, "fetched": len(raw_todos), "baseline_marked": len(keys), "filtered": 0, "skipped_seen": 0, "items": []}
 
     filtered_out, skipped_seen, mr_cache, results = [], [], {}, []
     for row in raw_todos:
@@ -224,14 +228,14 @@ def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_curs
         if len(results) >= max(1, int(limit)):
             break
 
-        ai = summarize_with_deepseek(item, cfg, opener=llm_opener)
+        ai = build_reminder_summary(item, exclude_authors=owners) if is_reminder else summarize_with_deepseek(item, cfg, opener=llm_opener)
         reply_hint = ""
-        if item["is_mr"] and item["repo"] and item["iid"]:
+        if (not is_reminder) and item["is_mr"] and item["repo"] and item["iid"]:
             reply_hint = f'dudu tool gitlab-reply --repo {item["repo"]} --iid {item["iid"]} --body "{ai["draft"]}"'
 
         persist_now = (not dry_run) or advance_cursor
         if persist_now:
-            def _register(st, now, it=item, s=ai, rh=reply_hint):
+            def _register(st, now, it=item, s=ai, rh=reply_hint, nm=eff_mode, rm=is_reminder):
                 iid_str = store.allocate_inbox_id(st)
                 rec = {
                     "id": iid_str,
@@ -250,6 +254,8 @@ def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_curs
                     "suggestion": s["suggestion"],
                     "draft": s["draft"],
                     "degraded": s["degraded"],
+                    "notify_mode": nm,
+                    "reminder_only": rm,
                     "reply_hint": rh,
                     "created_at": now,
                     "updated_at": now,
@@ -281,6 +287,8 @@ def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_curs
             "degraded": ai["degraded"],
             "degrade_reason": ai["degrade_reason"],
             "provider": ai["provider"],
+            "notify_mode": eff_mode,
+            "reminder_only": is_reminder,
             "reply_hint": reply_hint,
         }
         entry["dm_text"] = format_triage_dm(entry)
@@ -311,6 +319,7 @@ def run_triage(*, config_path=None, state_base=None, dry_run=False, advance_curs
 
     return {
         "source": "gitlab",
+        "notify_mode": eff_mode,
         "dry_run": bool(dry_run),
         "fetched": len(raw_todos),
         "filtered": len(filtered_out),
@@ -325,6 +334,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="GitLab 待办分诊插件", allow_abbrev=False)
     parser.add_argument("--config", default=None, help="配置文件路径（默认读取 DUDU_CONFIG）")
     parser.add_argument("--state", default=None, help="状态目录路径（默认读取 DUDU_STATE）")
+    parser.add_argument("--mode", choices=VALID_TRIAGE_MODES, default=None, help="通知模式：reminder（纯提醒，不生成建议与草稿）或 full（完整模式）")
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument("--reminder-only", dest="reminder_only", action="store_true", default=None, help="开启纯提醒模式（仅保留基础信息与客观摘录）")
+    mode_grp.add_argument("--full", dest="reminder_only", action="store_false", help="开启完整分诊模式（调用轻量模型生成建议与回复草稿）")
     parser.add_argument("--dry-run", action="store_true", help="只预览不发送飞书（默认不推进游标）")
     parser.add_argument("--advance-cursor", action="store_true", help="配合 --dry-run 使用时同步写入游标去重状态")
     parser.add_argument("--init-baseline", action="store_true", help="将当前全部待办记为已见基线，不推送")
@@ -339,6 +352,8 @@ def main(argv=None):
             advance_cursor=args.advance_cursor,
             init_baseline=args.init_baseline,
             limit=args.limit,
+            notify_mode=args.mode,
+            reminder_only=args.reminder_only,
         )
     except Exception as exc:
         print(f"GitLab 分诊失败：{scrub_text(exc, limit=300)}", file=sys.stderr)
@@ -353,7 +368,8 @@ def main(argv=None):
         return 0
 
     mode_lbl = "预览模式（--dry-run）" if args.dry_run else "推送模式"
-    print(f"GitLab 分诊完成（{mode_lbl}）：拉取 {report['fetched']} 条，过滤 {report['filtered']} 条，游标跳过 {report['skipped_seen']} 条，新增分诊 {report['count']} 条。")
+    notify_lbl = "纯提醒" if report.get("notify_mode") == "reminder" else "完整模式"
+    print(f"GitLab 分诊完成（{mode_lbl}｜{notify_lbl}）：拉取 {report['fetched']} 条，过滤 {report['filtered']} 条，游标跳过 {report['skipped_seen']} 条，新增分诊 {report['count']} 条。")
     for it in report["items"]:
         print("\n" + "-" * 48)
         print(it["dm_text"])

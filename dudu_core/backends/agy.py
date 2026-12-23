@@ -15,11 +15,40 @@ _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|perm
 
 NO_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_MODEL_FAMILY_EFFORTS = (
+    ("gemini-4-neon-", ("low", "medium", "high", "xhigh")),
+    ("gemini-helium-", ("low", "medium", "high", "xhigh")),
+    ("gemini-4-hydrogen-", ("low", "medium", "high", "xhigh")),
+    ("gemini-4-carbon-", ("low", "medium", "high")),
+    ("claude-opus-5-5-", ("low", "medium", "high")),
+    ("claude-sonnet-5-5-", ("low", "medium", "high")),
+)
 DEFAULT_MODELS = {
     "claude": {"low": "claude-opus-5-5-low", "medium": "claude-opus-5-5-medium", "high": "claude-opus-5-5-high"},
-    "gemini": {"medium": "gemini-4-carbon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"},
+    "gemini": {"low": "gemini-4-carbon-low", "medium": "gemini-4-carbon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"},
 }
 NON_EXEC_TOOLS = frozenset({"todo_list", "todo", "update_steps"})
+
+
+def is_no_effort_model(model):
+    m = str(model or "").strip().lower()
+    if not m:
+        return False
+    tail = m.rsplit("/", 1)[-1]
+    return tail in NO_EFFORT_MODELS or tail.startswith("gemini-pro-orchestrator")
+
+
+def adapt_model_effort(backend, base_model, effort, *, cfg=None):
+    eff = str(effort or "").strip().lower()
+    m = str(base_model or "").strip()
+    if eff and m and not is_no_effort_model(m):
+        low_tail = m.lower().rsplit("/", 1)[-1]
+        for pref, supported in _MODEL_FAMILY_EFFORTS:
+            if low_tail.startswith(pref):
+                if eff in supported:
+                    return f"{pref}{eff}"
+                break
+    return resolve_model(backend, model=None, effort=eff or "high", cfg=cfg)
 
 
 def resolve_binary(cfg=None):
@@ -108,8 +137,8 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
 
 
 def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(), settings_path=None, use_sandbox=False):
-    eff = str(effort or "").strip().lower() or "high"
-    inc_eff = bool(eff) and model not in NO_EFFORT_MODELS and not model.startswith("gemini-pro-orchestrator") and not model.endswith(EFFORT_SUFFIXES)
+    eff = "" if is_no_effort_model(model) else (str(effort or "").strip().lower() or "high")
+    inc_eff = bool(eff) and not is_no_effort_model(model) and not str(model or "").strip().lower().endswith(EFFORT_SUFFIXES)
     dir_args = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in add_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     return [
         binary, "--model", model, *(["--effort", eff] if inc_eff else []),
@@ -125,8 +154,9 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None):
-    eff = str(effort or "").strip().lower() or "high"
-    rmodel, binary = resolve_model(backend, model=model, effort=eff, cfg=cfg), resolve_binary(cfg)
+    eff_in = str(effort or "").strip().lower() or "high"
+    rmodel, binary = resolve_model(backend, model=model, effort=eff_in, cfg=cfg), resolve_binary(cfg)
+    eff = "" if is_no_effort_model(rmodel) else eff_in
     if not binary:
         return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
     w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)

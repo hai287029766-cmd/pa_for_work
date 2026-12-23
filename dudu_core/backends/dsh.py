@@ -14,7 +14,8 @@ from . import EMPTY_REPLY_TEXT, _resolve_exec, child_env, classify_error, exec_b
 
 DEFAULT_MODEL = "deepseek-v4-pro"
 NON_EXEC_TOOLS = frozenset({"todo_list", "todo"})
-_RELAY_BASE_MODELS = ("deepseek-v4-pro", "deepseek-v4.1-flash")
+VALID_EFFORTS = ("low", "medium", "high", "max")
+_RELAY_BASE_MODELS = ("deepseek-v4-pro", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214")
 
 
 def _build_relay_yml(base_url, model):
@@ -22,7 +23,7 @@ def _build_relay_yml(base_url, model):
     mlines = []
     for mid in models:
         mlines.append(f"          - id: {json.dumps(mid, ensure_ascii=False)}")
-        mlines.append("            reasoningEfforts: {low: low, high: high, max: max}")
+        mlines.append("            reasoningEfforts: {low: low, medium: medium, high: high, max: max}")
     return "\n".join([
         "- id: llm-pi-ai",
         "  config:",
@@ -183,7 +184,7 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
     dirs = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in raw_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     base_url = _resolve_base_url(cfg)
     cand_eff = str(effort or "").strip().lower()
-    eff = cand_eff if cand_eff in ("low", "high", "max") else "high"
+    eff = cand_eff if cand_eff in VALID_EFFORTS else "high"
     explicit_model = bool((isinstance(model, str) and model.strip()) or str(get_setting("dsh.model", "", config=cfg) or "").strip())
 
     with tempfile.TemporaryDirectory(prefix="dudu-dsh-") as tmp_raw:

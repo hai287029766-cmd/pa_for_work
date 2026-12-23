@@ -21,6 +21,7 @@ from .board import record_health_event
 from .config import get_setting
 from .paths import BEIJING, atomic_json, file_lock, fmt_bj, has_forbidden_char, read_json, routines_path, routines_state_path, state_dir
 from .permissions import is_under, protected_paths
+from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode, validate_on_conflict
 
 CATCHUP_SECONDS, ECHO_CHUNK_LIMIT, MAX_FILE_BYTES = 30 * 60, 3500, 2 * 1024 * 1024
 ROUTINE_RUN_RETENTION_SECONDS = 3 * 86400.0
@@ -117,6 +118,30 @@ def validate_row(row):
             if not _is_int(row[lim_k], 0, 500):
                 err(f"{lim_k} 须为 0–500 的整数")
             extra_policy[lim_k] = row[lim_k]
+    if "mutex_groups" in row and row["mutex_groups"] is not None:
+        try:
+            extra_policy["mutex_groups"] = validate_mutex_groups(row["mutex_groups"])
+        except ValueError as exc:
+            err(str(exc))
+    if "mutex_mode" in row and row["mutex_mode"] is not None:
+        try:
+            extra_policy["mutex_mode"] = validate_mutex_mode(row["mutex_mode"])
+        except ValueError as exc:
+            err(str(exc))
+    if "on_conflict" in row and row["on_conflict"] is not None:
+        try:
+            extra_policy["on_conflict"] = validate_on_conflict(row["on_conflict"])
+        except ValueError as exc:
+            err(str(exc))
+    if "max_defer_seconds" in row and row["max_defer_seconds"] is not None:
+        if not _is_int(row["max_defer_seconds"], 0, 86400):
+            err("max_defer_seconds 须为 0–86400 的整数")
+        extra_policy["max_defer_seconds"] = row["max_defer_seconds"]
+    if "gate" in row and row["gate"] is not None:
+        try:
+            extra_policy["gate"] = validate_gate(row["gate"])
+        except ValueError as exc:
+            err(str(exc))
     return {
         "id": ident, "to": to_name.strip(), "enabled": bool(row.get("enabled", False)),
         "schedule": copy.deepcopy(row["schedule"]), "task": task, "wake": wake,
@@ -198,13 +223,30 @@ def _clear_breaker_state(rt):
         rt.pop(k, None)
 
 
+def _clear_defer_state(rt):
+    for k in ("deferred_since", "deferred_slot", "deferred_reason"):
+        rt.pop(k, None)
+
+
 class RoutineManager:
-    def __init__(self, state_base=None, *, roles, mailbox, feishu, config_override=None, wall_clock=time.time, on_wake=None):
+    def __init__(self, state_base=None, *, roles, mailbox, feishu, config_override=None,
+                 wall_clock=time.time, on_wake=None, resources=None):
         self.base, self.roles, self.mailbox, self.feishu = state_dir(state_base), roles, mailbox, feishu
         self.config_override, self.wall_clock, self.on_wake = config_override, wall_clock, on_wake
+        self.resources = resources
         self.path, self.state_path = routines_path(self.base), routines_state_path(self.base)
         self.lock_path, self.runs_dir = self.base / "routines.lock", self.base / "routine-runs"
         self._active_lock, self._active_cmds, self._last_scan_minute = threading.Lock(), {}, None
+        self._resource_dirty = False
+        self._has_deferred_cache = True
+        self._last_deferred_scan_ts = 0.0
+
+    def notify_resource_released(self):
+        self._resource_dirty = True
+        self._wake()
+
+    def _has_deferred_unlocked(self):
+        return bool(self._has_deferred_cache)
 
     def _wake(self):
         if callable(self.on_wake):
@@ -336,6 +378,13 @@ class RoutineManager:
                 raise RoutineError(f"未找到例行任务：{tid}")
             removed = rows.pop(idx)
             atomic_json(self.path, rows)
+            if self.resources is not None:
+                self.resources.cancel_wait(f"routine:{tid}")
+            st = self._load_state_unlocked()
+            if isinstance(rt := st["routines"].get(tid), dict) and rt.get("phase") == "deferred":
+                _clear_defer_state(rt)
+                rt.update(phase="skipped", result="例行任务已移除，取消错峰排队")
+                atomic_json(self.state_path, st)
             return {"id": tid, "removed": True, "routine": removed}
 
     def set_enabled(self, ident, enabled):
@@ -352,6 +401,19 @@ class RoutineManager:
                 r["enabled"] = bool(enabled)
             if changing:
                 atomic_json(self.path, rows)
+            if not enabled:
+                st = self._load_state_unlocked()
+                st_ch = False
+                for r in targets:
+                    if self.resources is not None:
+                        self.resources.cancel_wait(f"routine:{r['id']}")
+                    rt = st["routines"].get(r["id"])
+                    if isinstance(rt, dict) and rt.get("phase") == "deferred":
+                        _clear_defer_state(rt)
+                        rt.update(phase="skipped", result="例行任务已停用，取消错峰排队")
+                        st_ch = True
+                if st_ch:
+                    atomic_json(self.state_path, st)
             if enabled:
                 self._last_scan_minute = None
             return {"ids": [r["id"] for r in targets], "changed": [r["id"] for r in changing], "echoed": echoed}
@@ -529,7 +591,7 @@ class RoutineManager:
             rt.update(phase="done", result=status, returncode=code, woke=woke, finished_at=now_ts)
             atomic_json(self.state_path, st)
 
-    def _run_command_worker(self, row, attempt):
+    def _run_command_worker(self, row, attempt, *, lease_held=False):
         rdir = self.runs_dir / f"{row['id']}-{attempt}"
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_p, err_p = rdir / "stdout.log", rdir / "stderr.log"
@@ -556,6 +618,8 @@ class RoutineManager:
             finally:
                 with self._active_lock:
                     self._active_cmds.pop(row["id"], None)
+                if lease_held and self.resources is not None:
+                    self.resources.release(f"routine:{row['id']}")
                 self._wake()
 
     def recover_on_startup(self, now=None):
@@ -608,65 +672,176 @@ class RoutineManager:
             return 0
         ts = float(self.wall_clock() if now is None else now)
         minute = int(ts // 60)
-        if not force and self._last_scan_minute == minute:
-            return 0
+        res_dirty = self._resource_dirty
+        if not force and not res_dirty and self._last_scan_minute == minute:
+            if not self._has_deferred_unlocked():
+                return 0
+            if (ts >= self._last_deferred_scan_ts) and (ts - self._last_deferred_scan_ts) < 15.0:
+                return 0
+        self._resource_dirty = False
         self._last_scan_minute = minute
+        self._last_deferred_scan_ts = ts
         to_spawn, triggered = [], 0
-        with file_lock(self.lock_path, exclusive=True):
-            try:
-                rows = self._load_rows_unlocked()
-            except RoutineError as exc:
-                logging.warning("例行任务配置无效：%s", exc)
-                return 0
-            if not rows:
-                return 0
-            st, changed = self._load_state_unlocked(), False
-            for row in rows:
-                if not row.get("enabled"):
-                    continue
-                ident = row["id"]
-                rt, slot = st["routines"].setdefault(ident, {}), latest_slot(row["schedule"], minute)
-                if rt.get("slot") is not None and slot <= rt["slot"]:
-                    continue
-                rt["slot"], changed = slot, True
-                if ts - slot * 60 > CATCHUP_SECONDS:
-                    logging.info("例行任务 %s：错过 30 分钟补跑窗口，跳过旧时刻", ident)
-                    continue
-                with self._active_lock:
-                    if ident in self._active_cmds:
+        try:
+            with file_lock(self.lock_path, exclusive=True):
+                try:
+                    rows = self._load_rows_unlocked()
+                except RoutineError as exc:
+                    logging.warning("例行任务配置无效：%s", exc)
+                    return 0
+                if not rows:
+                    self._has_deferred_cache = False
+                    return 0
+                st, changed = self._load_state_unlocked(), False
+                for row in rows:
+                    if not row.get("enabled"):
                         continue
-                attempt = str(slot * 60)
-                ver = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-                if rt.get("version") and rt.get("version") != ver:
-                    rt.pop("failing", None)
-                    rt.pop("fail_streak", None)
-                    rt.pop("last_failed_digest", None)
-                    rt.pop("last_woken_failed_digest", None)
-                    rt.pop("wake_history", None)
-                    _clear_output_dedup(rt)
-                    _clear_breaker_state(rt)
-                if row.get("command"):
-                    rt.update(last_run=ts, phase="running", attempt=attempt, result="运行中", returncode=None, version=ver)
-                    to_spawn.append((copy.deepcopy(row), attempt))
-                else:
-                    if self.roles.get_role(row["to"]) is None:
-                        rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result="已跳过，角色不存在", version=ver)
-                    else:
-                        ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, ts)
-                        if not ok_brk:
-                            rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result=brk_msg, version=ver)
+                    ident = row["id"]
+                    rt, slot = st["routines"].setdefault(ident, {}), latest_slot(row["schedule"], minute)
+                    ver = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+                    was_deferred = rt.get("phase") == "deferred"
+                    ver_changed = bool(rt.get("version") and rt.get("version") != ver)
+                    if ver_changed:
+                        rt.pop("failing", None)
+                        rt.pop("fail_streak", None)
+                        rt.pop("last_failed_digest", None)
+                        rt.pop("last_woken_failed_digest", None)
+                        rt.pop("wake_history", None)
+                        _clear_output_dedup(rt)
+                        _clear_breaker_state(rt)
+                        _clear_defer_state(rt)
+                        if was_deferred:
+                            rt["phase"] = "idle"
+                            rt["result"] = "配置已变更，重置错峰排队"
+                        rt["version"] = ver
+                        changed = True
+                        was_deferred = False
+                        if self.resources is not None:
+                            self.resources.cancel_wait(f"routine:{ident}")
+                    new_slot = rt.get("slot") is None or slot > rt["slot"]
+                    if new_slot:
+                        rt["slot"], changed = slot, True
+                        if ts - slot * 60 > CATCHUP_SECONDS and not was_deferred:
+                            logging.info("例行任务 %s：错过 30 分钟补跑窗口，跳过旧时刻", ident)
+                            continue
+                        if was_deferred:
+                            rt["deferred_slot"] = slot
+                    elif not was_deferred:
+                        continue
+                    eff_slot = int(rt.get("deferred_slot") if was_deferred and rt.get("deferred_slot") is not None else slot)
+                    if was_deferred:
+                        eff_max_defer = (
+                            int(row["max_defer_seconds"])
+                            if "max_defer_seconds" in row
+                            else int(get_setting("resources.default_max_defer_seconds", 21600, path=self.config_override))
+                        )
+                        def_since = float(rt.get("deferred_since") if rt.get("deferred_since") is not None else ts)
+                        if ts < def_since:
+                            def_since = ts
+                            rt["deferred_since"] = ts
+                            changed = True
+                        if (ts - def_since) > eff_max_defer:
+                            _clear_defer_state(rt)
+                            if self.resources is not None:
+                                self.resources.cancel_wait(f"routine:{ident}")
+                            rt.update(
+                                last_run=ts, phase="skipped", woke=False,
+                                result=f"错峰等待超限（{int(ts - def_since)}s > {int(eff_max_defer)}s），已跳过",
+                                version=ver,
+                            )
+                            changed = True
+                            continue
+                    with self._active_lock:
+                        if ident in self._active_cmds:
+                            continue
+                    m_groups = row.get("mutex_groups") or ()
+                    m_gate = row.get("gate") or None
+                    lease_held = False
+                    if self.resources is not None and (m_groups or m_gate):
+                        holder_id = f"routine:{ident}"
+                        m_mode = row.get("mutex_mode", "exclusive")
+                        on_conflict = row.get("on_conflict", "defer")
+                        is_cmd = bool(row.get("command"))
+                        if is_cmd:
+                            ok_res, res_reason = self.resources.try_acquire(
+                                holder_id, m_groups, mode=m_mode, owner_kind="routine",
+                                label=ident, gate=m_gate, now=ts, track_wait=(on_conflict == "defer"),
+                            )
+                            lease_held = bool(ok_res and m_groups)
                         else:
-                            ok = self._enqueue_routine_letter(row, attempt)
-                            if ok:
-                                self._record_wake(rt, ts, is_probe=is_probe, probe_gap=probe_gap)
-                            rt.update(last_run=ts, phase="done", attempt=attempt, woke=ok, result="已投递信箱" if ok else "重复事件未入箱", version=ver)
-                triggered += 1
-            if changed:
-                atomic_json(self.state_path, st)
+                            ok_res, res_reason = self.resources.can_acquire(
+                                holder_id, m_groups, mode=m_mode, gate=m_gate,
+                                now=ts, track_wait=(on_conflict == "defer"), label=ident,
+                            )
+                            if ok_res:
+                                self.resources.cancel_wait(holder_id)
+                        if not ok_res:
+                            if on_conflict == "skip":
+                                _clear_defer_state(rt)
+                                self.resources.cancel_wait(holder_id)
+                                rt.update(last_run=ts, phase="skipped", woke=False, result=f"资源繁忙或门禁跳过：{res_reason}", version=ver)
+                                changed = True
+                            else:
+                                norm_prev = re.sub(r"，已等 \d+s", "", str(rt.get("deferred_reason") or ""))
+                                norm_cur = re.sub(r"，已等 \d+s", "", str(res_reason or ""))
+                                if not was_deferred or norm_prev != norm_cur or rt.get("deferred_slot") != eff_slot or rt.get("version") != ver:
+                                    rt["phase"] = "deferred"
+                                    rt.setdefault("deferred_since", ts)
+                                    rt["deferred_slot"] = eff_slot
+                                    rt["deferred_reason"] = res_reason
+                                    rt["result"] = f"错峰排队中：{res_reason}"
+                                    rt["version"] = ver
+                                    changed = True
+                            continue
+                    if was_deferred or "deferred_since" in rt or "deferred_slot" in rt or "deferred_reason" in rt:
+                        _clear_defer_state(rt)
+                        changed = True
+                    attempt = str(eff_slot * 60)
+                    if row.get("command"):
+                        rt.update(last_run=ts, phase="running", attempt=attempt, result="运行中", returncode=None, version=ver)
+                        changed = True
+                        to_spawn.append((copy.deepcopy(row), attempt, lease_held))
+                    else:
+                        if self.roles.get_role(row["to"]) is None:
+                            rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result="已跳过，角色不存在", version=ver)
+                        else:
+                            ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, ts)
+                            if not ok_brk:
+                                rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result=brk_msg, version=ver)
+                            else:
+                                ok = self._enqueue_routine_letter(row, attempt)
+                                if ok:
+                                    self._record_wake(rt, ts, is_probe=is_probe, probe_gap=probe_gap)
+                                rt.update(last_run=ts, phase="done", attempt=attempt, woke=ok, result="已投递信箱" if ok else "重复事件未入箱", version=ver)
+                        changed = True
+                    triggered += 1
+                self._has_deferred_cache = any(
+                    isinstance(st["routines"].get(r["id"]), dict) and st["routines"][r["id"]].get("phase") == "deferred"
+                    for r in rows if r.get("enabled")
+                )
+                if changed:
+                    atomic_json(self.state_path, st)
+        except Exception:
+            if self.resources is not None:
+                for row, _attempt, lease_held in to_spawn:
+                    if lease_held:
+                        self.resources.release(f"routine:{row['id']}")
+            raise
 
-        for row, attempt in to_spawn:
-            t = threading.Thread(target=self._run_command_worker, args=(row, attempt), name=f"dudu-routine-{row['id']}", daemon=True)
+        for row, attempt, lease_held in to_spawn:
+            t = threading.Thread(
+                target=self._run_command_worker, args=(row, attempt),
+                kwargs={"lease_held": lease_held}, name=f"dudu-routine-{row['id']}", daemon=True,
+            )
             with self._active_lock:
                 self._active_cmds[row["id"]] = t
-            t.start()
+            try:
+                t.start()
+            except Exception as exc:
+                with self._active_lock:
+                    self._active_cmds.pop(row["id"], None)
+                if lease_held and self.resources is not None:
+                    self.resources.release(f"routine:{row['id']}")
+                self._finalize_command(row, attempt, 127, f"启动例行线程失败（{type(exc).__name__}）", has_stdout=False, digest=None)
+                raise
         return triggered

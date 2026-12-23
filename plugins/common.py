@@ -25,6 +25,7 @@ from dudu_core.paths import BEIJING, atomic_json, file_lock, fmt_bj, read_json, 
 
 RETENTION_SECONDS = 30 * 86400.0
 MAX_HTTP_BYTES = 2 * 1024 * 1024
+VALID_TRIAGE_MODES = ("reminder", "full")
 _URL_CRED_RE = re.compile(r"(?i)\b((?:https?|ssh|git)://)[^/@\s\"'<>]+:[^/@\s\"'<>]*@")
 _TOKEN_RE = re.compile(
     r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"
@@ -293,6 +294,105 @@ def _clean_summary_snippet(raw, limit=180):
     text = re.sub(r"\s#{1,6}\s+", " ", text)
     text = re.sub(r"\*\*|__|`+", "", text)
     return short_text(text, limit)
+
+
+def resolve_triage_notify_mode(source, cfg=None, *, mode=None, reminder_only=None):
+    """解析分诊通知模式（reminder 纯提醒 / full 完整），CLI 参数 > 配置 reminder_only > 配置 notify_mode > 默认值。"""
+    src = str(source or "").strip().lower()
+    exp_mode = None
+    if mode is not None:
+        if not isinstance(mode, str) or not mode.strip():
+            raise PluginError(f"无效的分诊通知模式：{mode!r}（可选：reminder、full）")
+        cand = mode.strip().lower()
+        if cand not in VALID_TRIAGE_MODES:
+            raise PluginError(f"无效的分诊通知模式：{mode!r}（可选：reminder、full）")
+        exp_mode = cand
+    if reminder_only is not None:
+        if not isinstance(reminder_only, bool):
+            raise PluginError(f"无效的纯提醒开关：{reminder_only!r}（须为布尔值 true/false）")
+        flag_mode = "reminder" if reminder_only else "full"
+        if exp_mode is not None and exp_mode != flag_mode:
+            raise PluginError(f"分诊参数冲突：--mode {exp_mode} 与纯提醒开关（{flag_mode}）不一致")
+        return flag_mode
+    if exp_mode is not None:
+        return exp_mode
+    src_cfg = cfg.get(src) if (isinstance(cfg, dict) and isinstance(cfg.get(src), dict)) else {}
+    if "reminder_only" in src_cfg and src_cfg["reminder_only"] is not None:
+        if not isinstance(src_cfg["reminder_only"], bool):
+            raise PluginError(f"配置项 {src}.reminder_only 必须为布尔值（true/false），当前为：{src_cfg['reminder_only']!r}")
+        return "reminder" if src_cfg["reminder_only"] else "full"
+    raw_cfg_mode = str(src_cfg.get("notify_mode") or "").strip().lower()
+    if raw_cfg_mode:
+        if raw_cfg_mode not in VALID_TRIAGE_MODES:
+            raise PluginError(f"配置项 {src}.notify_mode 无效：{raw_cfg_mode!r}（可选：reminder、full）")
+        return raw_cfg_mode
+    return "reminder" if src == "meego" else "full"
+
+
+def _is_excluded_comment(comment, exclude_set):
+    if not exclude_set:
+        return False
+    for val in (comment.get("author"), comment.get("author_key")):
+        if isinstance(val, str) and val.strip().casefold() in exclude_set:
+            return True
+    obj = comment.get("author_obj")
+    if isinstance(obj, dict):
+        for k in ("username", "name", "display_name", "user_key", "name_cn"):
+            val = obj.get(k)
+            if isinstance(val, str) and val.strip().casefold() in exclude_set:
+                return True
+    return False
+
+
+def build_reminder_summary(item, *, exclude_authors=None):
+    """纯提醒模式：零 LLM 调用，仅从原文提取客观摘要或原评论摘录，不生成建议与回复草稿。"""
+    source = str(item.get("source") or "external")
+    action = str(item.get("action") or "有更新").strip()
+    actor = short_text(item.get("author") or "", 24)
+    status = short_text(item.get("status") or "", 24)
+    body = _clean_summary_snippet(item.get("body") or "", 240)
+    summary_actor = actor
+    if not body:
+        exclude_set = {str(x).strip().casefold() for x in (exclude_authors or ()) if str(x or "").strip()}
+        rc0 = next(
+            (
+                c for c in (item.get("recent_comments") or ())
+                if isinstance(c, dict)
+                and not _is_excluded_comment(c, exclude_set)
+                and _clean_summary_snippet(c.get("text") or "", 240)
+            ),
+            None,
+        )
+        if rc0 is not None:
+            body = _clean_summary_snippet(rc0.get("text") or "", 240)
+            summary_actor = short_text(rc0.get("author") or "", 24)
+    if body:
+        if summary_actor:
+            if body.startswith(f"{summary_actor}："):
+                summary = body
+            elif body.startswith(f"{summary_actor}:"):
+                summary = f"{summary_actor}：{body[len(summary_actor) + 1:].lstrip()}"
+            else:
+                summary = f"{summary_actor}：{body}"
+        else:
+            summary = body
+    else:
+        st_part = f"（状态：{status}）" if status else ""
+        summary = (
+            f"{actor} 触发「{action}」{st_part}，请打开原链查看详情。"
+            if actor
+            else f"新增「{action}」{st_part}，请打开原链查看详情。"
+        )
+    return {
+        "summary": summary,
+        "suggestion": "",
+        "draft": "",
+        "degraded": False,
+        "degrade_reason": "",
+        "provider": "excerpt",
+        "source": source,
+        "reminder_only": True,
+    }
 
 
 def fallback_triage_summary(item, *, reason="规则降级"):
@@ -588,10 +688,25 @@ def _md_code_span(text):
     return f"{fence} {s} {fence}" if "`" in s else f"{fence}{s}{fence}"
 
 
+def _is_reminder_entry(entry):
+    return bool(entry.get("reminder_only")) or str(entry.get("notify_mode") or "").strip().lower() == "reminder"
+
+
+def _is_comment_like_entry(entry):
+    if str(entry.get("summary") or "").endswith("请打开原链查看详情。"):
+        return False
+    return (
+        entry.get("event_type") in ("meego.mentioned", "meego.commented", "gitlab.mr_commented")
+        or entry.get("action") == "新评论"
+        or (entry.get("source") == "meego" and entry.get("action") == "@你")
+    )
+
+
 def build_triage_card(entry):
     """构建 GitLab / Meego 分诊纯展示飞书卡片（色带分级 + 可点击标题 + 分区排版）。"""
     src_label = "GitLab" if entry.get("source") == "gitlab" else "Meego"
     action = str(entry.get("action") or "有更新").strip()
+    is_reminder = _is_reminder_entry(entry)
     template = "orange" if action in ("@你", "请你评审") else ("blue" if action == "新待办" else "turquoise")
     title_raw = str(entry.get("title") or entry.get("ref") or "未命名事项").strip()
     header_title = f"[{entry['inbox_id']}] {src_label} · {action}｜{short_text(title_raw, 48)}"
@@ -610,17 +725,20 @@ def build_triage_card(entry):
     if meta:
         top_lines.append("　｜　".join(meta))
 
-    sum_hdr = "**核心摘要（规则摘要）**" if entry.get("degraded") else "**核心摘要**"
+    if is_reminder:
+        sum_hdr = "**原评论摘录**" if _is_comment_like_entry(entry) else "**客观摘要**"
+        act_lines = []
+    else:
+        sum_hdr = "**核心摘要（规则摘要）**" if entry.get("degraded") else "**核心摘要**"
+        act_lines = []
+        if entry.get("suggestion"):
+            act_lines.append(f"**建议**：{entry['suggestion']}")
+        if entry.get("draft"):
+            draft_clean = str(entry["draft"]).strip().replace("\n", " ")
+            act_lines.append(f"**回复草稿**：\n> {draft_clean}")
+        if entry.get("reply_hint"):
+            act_lines.append(f"**外发命令**：{_md_code_span(entry['reply_hint'])}")
     sum_body = _clean_summary_snippet(entry.get("summary") or "", 260) or str(entry.get("summary") or "")
-
-    act_lines = []
-    if entry.get("suggestion"):
-        act_lines.append(f"**建议**：{entry['suggestion']}")
-    if entry.get("draft"):
-        draft_clean = str(entry["draft"]).strip().replace("\n", " ")
-        act_lines.append(f"**回复草稿**：\n> {draft_clean}")
-    if entry.get("reply_hint"):
-        act_lines.append(f"**外发命令**：{_md_code_span(entry['reply_hint'])}")
 
     elements = [
         {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(top_lines)}},
@@ -657,6 +775,7 @@ def deliver_triage_dm(cfg, state_base, delivery_key, entry, *, config_path=None,
 def format_triage_dm(entry):
     """统一格式化 GitLab / Meego 分诊私聊纯文本提醒（预览与卡片降级兜底）。"""
     src_label = "GitLab" if entry.get("source") == "gitlab" else "Meego"
+    is_reminder = _is_reminder_entry(entry)
     blocks = [f"【{entry['inbox_id']}｜{src_label}｜{entry['action']}】{entry['title']}"]
     meta = []
     if entry.get("space_or_repo"):
@@ -670,6 +789,10 @@ def format_triage_dm(entry):
     sec1 = [*([ "｜".join(meta) ] if meta else ()), *([f"直达链接：{entry['url']}"] if entry.get("url") else ())]
     if sec1:
         blocks.append("\n".join(sec1))
+    if is_reminder:
+        tag = "原评论摘录" if _is_comment_like_entry(entry) else "客观摘要"
+        blocks.append(f"{tag}：{_clean_summary_snippet(entry.get('summary') or '', 260) or entry['summary']}")
+        return "\n\n".join(blocks)
     tag = "摘要（规则摘要）" if entry.get("degraded") else "DeepSeek 摘要"
     blocks.append(f"{tag}：{_clean_summary_snippet(entry.get('summary') or '', 260) or entry['summary']}")
     sec3 = [

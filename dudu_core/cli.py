@@ -118,7 +118,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name, description="pa_for_work（dudu-core）命令行接口", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     _ap = lambda sp, name: sp.add_parser(name, allow_abbrev=False)
-    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("task", {})))
+    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--tier", {"choices": ["light", "standard", "heavy"], "default": ""}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("task", {})))
     _add_args(_ap(sub, "ask-owner"), (("--title", {"default": ""}), ("message", {})))
     _add_args(_ap(sub, "social-memo"), (("--nickname", {"default": None}), ("--persona", {"default": None}), ("--note", {"default": None}), ("--open-id", {"default": None, "dest": "open_id"})))
     _ap(sub, "cancel").add_argument("id")
@@ -155,6 +155,14 @@ def build_parser():
         _ap(rts, verb).add_argument(arg)
     _add_args(_ap(rts, "upsert"), (("file", {}), ("--enable", {"action": "store_true"})))
     _add_args(_ap(rts, "remove"), (("id", {}), ("--missing-ok", {"action": "store_true", "dest": "missing_ok"})))
+
+    js = _ap(sub, "job").add_subparsers(dest="subcmd", required=True)
+    _add_args(_ap(js, "submit"), (("--tool", {"required": True}), ("--title", {"default": ""}), ("--project", {"default": None}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("--soft-deadline", {"default": None, "dest": "soft_deadline"}), ("--soft-signal", {"choices": ["none", "term", "int", "usr1", "usr2"], "default": "none", "dest": "soft_signal"}), ("--hard-drain-timeout", {"type": int, "default": None, "dest": "hard_drain_timeout_seconds"}), ("--timeout", {"type": int, "default": None, "dest": "timeout_seconds"}), ("tool_args", {"nargs": argparse.REMAINDER})))
+    _add_args(_ap(js, "adopt"), (("--pid", {"required": True, "type": int}), ("--title", {"default": ""}), ("--project", {"default": None}), ("--callback-role", {"default": None, "dest": "callback_role"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("--soft-deadline", {"default": None, "dest": "soft_deadline"}), ("--soft-signal", {"choices": ["none", "term", "int", "usr1", "usr2"], "default": "none", "dest": "soft_signal"}), ("--hard-drain-timeout", {"type": int, "default": None, "dest": "hard_drain_timeout_seconds"})))
+    _ap(js, "list").add_argument("--all", action="store_true", dest="include_done")
+    _ap(js, "show").add_argument("id")
+    _add_args(_ap(js, "drain"), (("id", {}), ("--reason", {"default": ""})))
+    _add_args(_ap(js, "cancel"), (("id", {}), ("--reason", {"default": ""})))
 
     match_flags = (("--tool", {"default": None}), ("--match-json", {"default": None, "dest": "match_json"}), ("--args-prefix", {"nargs": "+", "default": None, "dest": "args_prefix"}), ("--param", {"action": "append", "default": [], "dest": "params"}), ("--prefix", {"action": "append", "default": [], "dest": "prefixes"}), ("--chat-id", {"default": None, "dest": "chat_id"}), ("--repo-prefix", {"default": None, "dest": "repo_prefix"}), ("--meego-space", {"default": None, "dest": "meego_space"}), ("--category", {"default": None}), ("--roles", {"action": "append", "default": []}))
     aps = _ap(sub, "approvals").add_subparsers(dest="subcmd", required=True)
@@ -274,7 +282,7 @@ def _dispatch_table():
     return {
         ("status", None): lambda a, s, au, o: print(req("status", s, au), file=o),
         ("cancel", None): lambda a, s, au, o: print(req("cancel", s, au, id=a.id), file=o),
-        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), text=a.task), file=o),
+        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, **({"tier": a.tier} if a.tier else {}), model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), **({"mutex_groups": _split_multi(a.mutex_groups), "mutex_mode": a.mutex_mode} if a.mutex_groups else {}), text=a.task), file=o),
         ("ask-owner", None): lambda a, s, au, o: print(req("ask_owner", s, au, title=a.title, message=a.message), file=o),
         ("social-memo", None): lambda a, s, au, o: print(req("social_memo", s, au, nickname=a.nickname, persona=a.persona, note=a.note, open_id=a.open_id), file=o),
         ("board", None): lambda a, s, au, o: (print(request("board_url", state_base=s, **au)["url"], file=o) if a.url else (lambda d: print(json.dumps(d["snapshot"], ensure_ascii=False, indent=2) if a.as_json else d["text"], file=o))(request("board_snapshot", state_base=s, project=a.project, **au))),
@@ -299,6 +307,12 @@ def _dispatch_table():
         ("routines", "remove"): lambda a, s, au, o: print(req("routines_remove", s, au, id=a.id, missing_ok=bool(a.missing_ok)), file=o),
         ("routines", "enable"): lambda a, s, au, o: print(req("routines_enable", s, au, id=a.id), file=o),
         ("routines", "disable"): lambda a, s, au, o: print(req("routines_disable", s, au, id=a.id), file=o),
+        ("job", "submit"): lambda a, s, au, o: print(req("job_submit", s, au, tool=a.tool, args=(a.tool_args[1:] if a.tool_args[:1] == ["--"] else list(a.tool_args or [])), title=a.title, project=a.project, mutex_groups=_split_multi(a.mutex_groups), mutex_mode=a.mutex_mode, soft_deadline=a.soft_deadline, soft_signal=a.soft_signal, hard_drain_timeout_seconds=a.hard_drain_timeout_seconds, timeout_seconds=a.timeout_seconds), file=o),
+        ("job", "adopt"): lambda a, s, au, o: print(req("job_adopt", s, au, pid=a.pid, title=a.title, project=a.project, callback_role=a.callback_role, mutex_groups=_split_multi(a.mutex_groups), mutex_mode=a.mutex_mode, soft_deadline=a.soft_deadline, soft_signal=a.soft_signal, hard_drain_timeout_seconds=a.hard_drain_timeout_seconds), file=o),
+        ("job", "list"): lambda a, s, au, o: print(req("job_list", s, au, include_done=bool(a.include_done)), file=o),
+        ("job", "show"): lambda a, s, au, o: print(req("job_show", s, au, id=a.id), file=o),
+        ("job", "drain"): lambda a, s, au, o: print(req("job_drain", s, au, id=a.id, reason=a.reason), file=o),
+        ("job", "cancel"): lambda a, s, au, o: print(req("job_cancel", s, au, id=a.id, reason=a.reason), file=o),
         ("approvals", "list"): lambda a, s, au, o: print(req("approvals_list", s, au, include_revoked=a.include_revoked), file=o),
         ("approvals", "show"): lambda a, s, au, o: print(req("approvals_show", s, au, id=a.id), file=o),
         ("approvals", "add"): lambda a, s, au, o: print(req("approvals_add", s, au, scope=a.scope, match=_build_approval_match(a, is_patch=False)[0], evidence_message_id=a.evidence_id, evidence_excerpt=a.evidence_excerpt, irreversible_notify=bool(a.irreversible_notify)), file=o),

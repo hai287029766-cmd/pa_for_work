@@ -19,10 +19,14 @@ from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_bac
 from .config import assistant_name, board_port, get_setting, load_config
 from .paths import (
     BEIJING, append_jsonl, atomic_bytes, atomic_json, board_info_path,
-    board_token_path, fmt_bj, health_log_path, read_jsonl, state_dir,
+    board_token_path, fmt_bj, health_log_path, read_json, read_jsonl, runs_root, state_dir,
 )
+from .jobs import public_job_view
 from .projects import parse_project_card
+from .tasks import TaskError, resolve_task_spec
 from .usage import UNREPORTED, list_usage
+
+ASTRA_WARN_RATIO = 0.20
 
 _PRICING_RESERVED = frozenset({"currency", "subscriptions", "models"})
 _BOARD_UI_PATH = Path(__file__).with_name("board_ui.html")
@@ -238,9 +242,10 @@ def _is_within_24h(ts_val, now):
 
 class BoardBuilder:
     def __init__(self, *, state_base, roles, mailbox, tasks, projects, skills, tools,
-                 approvals=None, config_override=None, wall_clock=time.time, live_status_fn=None):
+                 approvals=None, jobs=None, resources=None, config_override=None, wall_clock=time.time, live_status_fn=None):
         self.base, self.roles, self.mailbox, self.tasks = state_dir(state_base), roles, mailbox, tasks
         self.projects, self.skills, self.tools, self.approvals = projects, skills, tools, approvals
+        self.jobs, self.resources = jobs, resources
         self.config_override, self.wall_clock, self.live_status_fn = config_override, wall_clock, live_status_fn
 
     def snapshot(self, *, project_filter=None):
@@ -264,6 +269,7 @@ class BoardBuilder:
             finished = self.mailbox.recent_finished(rname, limit=5)
             active_tasks = [
                 {"id": t["id"], "title": t.get("title") or _one_line(t.get("text"), 32), "backend": t["backend"],
+                 "tier": t.get("tier") or "", "effective_tier": t.get("effective_tier") or t.get("tier") or "",
                  "model": t.get("model") or "",
                  "effort": resolve_effective_effort(t["backend"], t.get("model") or "", t.get("effort") or "", cfg=cfg),
                  "backend_spec": format_backend_spec(t["backend"], t.get("model") or "", t.get("effort") or "", cfg=cfg),
@@ -371,6 +377,7 @@ class BoardBuilder:
             "assistant_name": assistant_name(cfg),
             **({"role_groups": extra_rg} if extra_rg else {}),
             "agents": agents, "projects": proj_views, "overview": ov_entries, "overview_text": self.projects.format_overview(), "usage": usage_sum,
+            "task_dispatch": summarize_task_dispatch(self.tasks, cfg, state_base=self.base, now=now),
             "recent_tools": [{"call_id": tc.get("call_id"), "time_text": fmt_time(tc.get("time")), "tool": tc.get("tool"),
                               "mode": tc.get("mode"), "role": tc.get("role"), "task_id": tc.get("task_id"),
                               "project": tc.get("project") or "", "status": tc.get("status"),
@@ -378,6 +385,9 @@ class BoardBuilder:
             "pending_approvals": self.tools.list_approvals(statuses=("pending",)),
             "standing_approvals": self.approvals.list_rules(include_revoked=True) if self.approvals is not None else [],
             "active_approvals_count": len(self.approvals.list_rules(include_revoked=False)) if self.approvals is not None else 0,
+            "active_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("queued", "running", "draining"), limit=30)] if self.jobs is not None else [],
+            "recent_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("done", "failed", "cancelled", "exited"), limit=10)] if self.jobs is not None else [],
+            "resource_locks": self.resources.snapshot(now=now) if self.resources is not None else {"groups": []},
         }
 
 
@@ -392,18 +402,119 @@ def _agent_status_brief(agent):
     return base
 
 
+def summarize_task_dispatch(tasks, cfg, *, state_base=None, now=None):
+    ts = float(time.time() if now is None else now)
+    today0_dt = dt.datetime.fromtimestamp(ts, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
+    today0 = today0_dt.timestamp()
+    date_str = today0_dt.strftime("%Y-%m-%d")
+    if hasattr(tasks, "list_tasks_since"):
+        rows = list(tasks.list_tasks_since(today0))
+    else:
+        rows = [
+            t for t in tasks.list_tasks()
+            if isinstance(t.get("created"), (int, float)) and not isinstance(t.get("created"), bool) and float(t["created"]) >= today0
+        ]
+    by_me = {}
+    by_tier = {}
+    astra_count = 0
+    for t in rows:
+        b = str(t.get("backend") or "unknown").strip().lower()
+        model = str(t.get("model") or "").strip()
+        effort = str(t.get("effort") or "").strip().lower()
+        raw_runs = t.get("runs")
+        if not model and state_base is not None and isinstance(raw_runs, list) and raw_runs:
+            last_rid = raw_runs[-1]
+            if isinstance(last_rid, str) and (rid_s := last_rid.strip()) and rid_s != "." and "/" not in rid_s and "\\" not in rid_s and ".." not in rid_s:
+                rdir = runs_root(state_base) / rid_s
+                try:
+                    res_obj = read_json(rdir / "result.json", None)
+                except (OSError, ValueError):
+                    res_obj = None
+                try:
+                    meta_obj = read_json(rdir / "meta.json", None)
+                except (OSError, ValueError):
+                    meta_obj = None
+                if isinstance(res_obj, dict) and str(res_obj.get("model") or "").strip():
+                    model = str(res_obj["model"]).strip()
+                if not model and isinstance(meta_obj, dict) and str(meta_obj.get("model") or "").strip():
+                    model = str(meta_obj["model"]).strip()
+                if not effort and isinstance(meta_obj, dict) and str(meta_obj.get("effort") or "").strip():
+                    effort = str(meta_obj["effort"]).strip().lower()
+        if not model and b in ("codex", "gemini", "claude", "deepseek"):
+            try:
+                spec = resolve_task_spec(b, tier=t.get("tier") or "", effort=effort, cfg=cfg, allow_task_defaults=False)
+            except TaskError:
+                spec = resolve_task_spec(b, cfg=cfg, allow_task_defaults=False)
+            model, effort = spec["model"], spec["effort"]
+        if b in ("claude", "gemini"):
+            if agy_backend.is_no_effort_model(model):
+                effort = ""
+            else:
+                low_m = model.strip().lower()
+                effort = next((suf[1:] for suf in agy_backend.EFFORT_SUFFIXES if low_m.endswith(suf)), "") or effort or resolve_effective_effort(b, model, "", cfg=cfg)
+        elif not effort and b in ("codex", "deepseek"):
+            effort = resolve_effective_effort(b, model, "", cfg=cfg)
+        label_key = f"{model} ({effort})" if effort else (model or b)
+        slot = by_me.setdefault(label_key, {"key": label_key, "backend": b, "model": model, "effort": effort, "count": 0})
+        slot["count"] += 1
+        tier_key = str(t.get("effective_tier") or t.get("tier") or "").strip().lower() or "unspecified"
+        by_tier[tier_key] = by_tier.get(tier_key, 0) + 1
+        if model.lower().startswith("gpt-6.3-astra"):
+            astra_count += 1
+
+    total = len(rows)
+    me_list = sorted(by_me.values(), key=lambda x: (-x["count"], x["key"]))
+    for item in me_list:
+        ratio = (item["count"] / total) if total else 0.0
+        item["ratio"] = round(ratio, 4)
+        item["pct_text"] = f"{ratio * 100:.1f}%"
+    tier_order = ("light", "standard", "heavy", "unspecified")
+    tier_list = []
+    for tk in (*tier_order, *sorted(k for k in by_tier if k not in tier_order)):
+        cnt = by_tier.get(tk, 0)
+        if cnt:
+            ratio = cnt / total
+            tier_list.append({"tier": tk, "count": cnt, "ratio": round(ratio, 4), "pct_text": f"{ratio * 100:.1f}%"})
+    astra_ratio = (astra_count / total) if total else 0.0
+    astra_pct = f"{astra_ratio * 100:.1f}%"
+    astra_warning = bool(total > 0 and astra_ratio > ASTRA_WARN_RATIO)
+    astra_warn_text = (
+        f"提示：gpt-6.3-astra 占今日外派任务 {astra_pct}（{astra_count}/{total}），已超过 20% 阈值，请复核是否可降档"
+        if astra_warning else ""
+    )
+    if total > 0:
+        dist_txt = "、".join(f"{it['key']} {it['count']}单({it['pct_text']})" for it in me_list[:6])
+        if len(me_list) > 6:
+            dist_txt += f" 等共 {len(me_list)} 组"
+        summary = f"今日外派分档（{total}单）：{dist_txt}｜gpt-6.3-astra {astra_count}/{total}（{astra_pct}）"
+        if astra_warning:
+            summary += f"｜{astra_warn_text}"
+    else:
+        summary = f"今日外派分档（{date_str}）：0 单"
+    return {
+        "date": date_str, "total": total, "by_model_effort": me_list, "by_tier": tier_list,
+        "astra_count": astra_count, "astra_ratio": round(astra_ratio, 4), "astra_pct_text": astra_pct,
+        "astra_threshold": ASTRA_WARN_RATIO, "astra_warning": astra_warning, "astra_warning_text": astra_warn_text,
+        "summary_text": summary,
+    }
+
+
 def resolve_effective_effort(backend, model="", effort="", *, cfg=None):
     b = str(backend or "").strip().lower()
     if b in ("claude", "gemini"):
+        if agy_backend.is_no_effort_model(model):
+            return ""
         eff_in = str(effort or "").strip().lower() or "high"
         m = agy_backend.resolve_model(b, model=model, effort=eff_in, cfg=cfg)
+        if agy_backend.is_no_effort_model(m):
+            return ""
         low = m.lower()
         return next((suf[1:] for suf in ("-xhigh", "-high", "-medium", "-low") if low.endswith(suf)), None) or eff_in
     if b == "codex":
         return codex_backend.resolve_effort(effort=effort, cfg=cfg)
     if b == "deepseek":
         cand = str(effort or "").strip().lower()
-        return cand if cand in ("low", "high", "max") else "high"
+        return cand if cand in ("low", "medium", "high", "max") else "high"
     return str(effort or "").strip().lower()
 
 
@@ -477,12 +588,17 @@ def format_status_text(roles, mailbox, tasks, *, now=None, cfg=None):
         for label, items, ts_key in (("运行中", rt, "started_at"), ("排队中", qt, "created")):
             for t in items[:8]:
                 tspec = format_backend_spec(t.get("backend"), t.get("model") or "", t.get("effort") or "", cfg=cfg_eff)
+                eff_tier = t.get("effective_tier") or t.get("tier") or ""
+                tier_part = f"｜档位：{eff_tier}" if eff_tier else ""
                 proj = f"｜项目：{t['project']}" if t.get("project") else ""
                 dur = fmt_duration(ts - float(t.get(ts_key) or t.get("created") or ts))
                 act = "跑" if label == "运行中" else "等"
-                lines.append(f"  - 任务 {t['id']}：{t.get('owner_role') or '未知'} → {tspec}｜{label}｜「{letter_title(t, 28)}」{proj}（已{act} {dur}）")
+                lines.append(f"  - 任务 {t['id']}：{t.get('owner_role') or '未知'} → {tspec}｜{label}{tier_part}｜「{letter_title(t, 28)}」{proj}（已{act} {dur}）")
             if len(items) > 8:
                 lines.append(f"  - 其余 {len(items) - 8} 个{label}任务会话未展开")
+    td = summarize_task_dispatch(tasks, cfg_eff, state_base=getattr(tasks, "base", None), now=ts)
+    if td["total"] > 0:
+        lines.append(td["summary_text"])
     return "\n".join(lines)
 
 
@@ -532,6 +648,7 @@ def format_board_text(snapshot, *, url=""):
         *(f"- {a['profile']['name']}｜{a['profile'].get('backend_spec') or _backend_label(a['profile'])}｜{_agent_status_brief(a)}｜排队 {a['queue']['count']}｜今日 {_bucket_brief(a['usage']['today'])}"
           for a in snapshot["agents"]),
         f"总计：今日 {_bucket_brief(o['today'])}｜7天 {_bucket_brief(o['7d'])}｜30天 {_bucket_brief(o['30d'])}",
+        *([snapshot["task_dispatch"]["summary_text"]] if (isinstance(snapshot.get("task_dispatch"), dict) and snapshot["task_dispatch"].get("total", 0) > 0) else ()),
     ]
     return "\n".join(lines)
 
@@ -602,6 +719,7 @@ def build_board_card(snapshot, *, url=""):
         {"tag": "div", "text": {"tag": "lark_md", "content": (
             f"**用量与成本总计**\n- 今日：{_bucket_brief(o['today'])}\n"
             f"- 近 7 天：{_bucket_brief(o['7d'])}\n- 近 30 天：{_bucket_brief(o['30d'])}"
+            + (f"\n- {snapshot['task_dispatch']['summary_text']}" if (isinstance(snapshot.get("task_dispatch"), dict) and snapshot["task_dispatch"].get("total", 0) > 0) else "")
             + (f"\n- 有效长期授权：{snapshot.get('active_approvals_count', 0)} 条（待确认 {len(snapshot.get('pending_approvals') or [])} 条）")
             + (f"\n- 本机只读看板：{url}" if url else "")
             + "\n- 刷新发 `/看板`；查看单个员工卡或项目发 `/看板 <角色名|项目>`"
@@ -628,11 +746,23 @@ def build_outward_approval_card(apr, *, project_label="", dir_targets=None):
             f"\n如需按目录长期放行（同目标批量发文件免逐个确认），可回复：`/同意目录 {apr['id']}`"
             f"（默认放行 `{first_dir}`，也可写 `/同意目录 {apr['id']} <上层目录>`）。"
         )
+    job_hint = ""
+    if isinstance(apr.get("job_spec"), dict):
+        js = apr["job_spec"]
+        mg = ",".join(js.get("mutex_groups") or ()) or "无"
+        if js.get("soft_deadline_at"):
+            sd = fmt_bj(js["soft_deadline_at"], "%H:%M")
+        elif js.get("soft_deadline"):
+            sd = f"{js['soft_deadline']}（批准启动后起算）"
+        else:
+            sd = "无"
+        job_hint = f"\n- **执行模式**：后台原生托管作业（退出自动回调）｜互斥组：{mg}（{js.get('mutex_mode') or 'exclusive'}）｜软止损：{sd}"
     body = (
         f"- **申请编号**：`{apr['id']}`\n- **工具**：{apr['tool']}"
         + (f"（{apr['description']}）" if apr.get("description") else "")
         + f"\n- **发起方**：{apr.get('caller_role') or '未知'}"
         + (f"（任务 {apr['task_id']}）" if apr.get("task_id") else "")
+        + job_hint
         + f"\n- **完整命令**：`{cmd_str}`{irrev}\n"
         + f"请直接回复文字：`/同意 {apr['id']}`、`/拒绝 {apr['id']}`，或回复「以后这类不再问 {apr['id']}」。"
         + dir_hint

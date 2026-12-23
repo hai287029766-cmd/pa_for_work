@@ -18,6 +18,7 @@ from .config import get_setting, load_config, stall_seconds
 from .media import format_enriched_images_block, media_dir
 from .paths import BIN_DIR, atomic_json, fmt_bj, read_json, runs_root, state_dir
 from .projects import any_card_updated, snapshot_card_files
+from .tasks import TaskError, resolve_task_spec
 from .usage import record_usage
 from .worktree import collect_worktree
 
@@ -25,13 +26,20 @@ _RUN_SEQ = itertools.count(1)
 RUN_RETENTION_SECONDS = 14 * 86400.0
 
 
-def _resolve_actual_effort(backend, effort, cfg):
+def _resolve_actual_effort(backend, effort, cfg, *, model=""):
     b = str(backend or "").strip().lower()
+    if b in ("claude", "gemini"):
+        eff_in = str(effort or "").strip().lower() or "high"
+        rmodel = agy.resolve_model(b, model=model, effort=eff_in, cfg=cfg)
+        if agy.is_no_effort_model(rmodel):
+            return ""
+        low = rmodel.strip().lower()
+        return next((suf[1:] for suf in agy.EFFORT_SUFFIXES if low.endswith(suf)), "") or eff_in
     if b == "codex":
         return codex.resolve_effort(effort=effort, cfg=cfg)
     if b == "deepseek":
         cand = str(effort or "").strip().lower()
-        return cand if cand in ("low", "high", "max") else "high"
+        return cand if cand in ("low", "medium", "high", "max") else "high"
     return str(effort or "").strip().lower() or "high"
 
 
@@ -237,10 +245,12 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
     else:
         cmds = [
             f"本轮可用 dudu 命令（路径：{BIN_DIR / 'dudu'}，已加入 PATH）：",
-            '- `dudu run --to <角色|codex|gemini|claude> [--repo 路径] [--project P] [--title T] "任务"`',
+            '- `dudu run --to <角色|codex|gemini|claude> [--tier light|standard|heavy] [--model M] [--effort E] [--repo 路径] [--project P] [--title T] "任务"`',
+            "- 外派任务分档口诀（`--to codex|gemini|claude` 按轻重选档，禁轻活盲跑高配）：`--tier light` 用于 CSV/回执汇总、轻量核验、格式转换；`--tier standard` 用于常规改码、独立只读审查、盲评与方案拆解；`--tier heavy` 仅用于复杂改码、疑难排障与极重推理（极难卡点才显式 `--model gpt-6.3-astra --effort high` 或 `--model gemini-pro-orchestrator-neon`）。",
             "- `dudu cancel <编号>` / `dudu status` / `dudu board --url`",
             "- `dudu project list|show <项目>` / `dudu roles|skills|tools|routines|approvals list`",
             "- `dudu tool <工具名> [参数…]`（按属性沙箱内跑、内核代跑或先问本人；命中长期授权直接执行）",
+            "- 后台长耗时作业：`dudu job submit --tool <工具名> [--mutex disk_heavy --mutex-mode shared|exclusive] [--soft-deadline +90m|HH:MM] -- [参数…]` / `dudu job list|show|drain|cancel`（退出自动回执，免手写轮询）",
             ("- 主理管理命令：`dudu project add|link|unlink`、`dudu roles add|set|remove`、`dudu routines install|upsert|remove|enable|disable`、`dudu approvals show|revoke|tighten`、`dudu config get|set|rollback`。"
              if role.get("lead") else "（部门不可修改授权、配置、项目挂靠、角色表或例行。）"),
         ]
@@ -263,7 +273,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
         if role.get("lead"):
             closing.insert(0, (
                 "【主理统筹与分派原则】主理专注拆解、分派、跟进、验收与整合汇报，不把多步改码、大范围读码、长文起草、多路调研或批量脚本塞在主理单会话里硬包办。"
-                "已有对口部门的任务用 `dudu run --to <部门名>` 转交；暂无对口部门的实质重活直接 `dudu run --to <codex|gemini|claude> [--repo 路径]` 派一次性任务会话（可并发多路取数）。"
+                "已有对口部门的任务用 `dudu run --to <部门名>` 转交；暂无对口部门的实质重活直接 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径]` 派一次性任务会话（可并发多路取数）。"
                 "系统已默认静默独立的 `【派活】` 系统弹窗，若本轮派出了后台部门或任务会话，请在回复正文中顺带用一句话交代派了谁处理、何时交。"
                 "选型参考：写码/重构/修 Bug/跑数优先 `codex`（必带 `--repo`），综合调研/写作/方案/设计优先 `gemini`，代码审查优先用与作者不同的底座。"
                 "收到部门或任务会话交卷时，先把底层实现细节翻译为用户视角的业务结果与体验变化；除非用户点名追问代码实现，向用户汇报严禁罗列代码文件名、函数/变量名、行号、内部测试命令或任务会话编号（`t-...`），底层证据留存项目卡备查。"
@@ -271,7 +281,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
         else:
             closing.insert(0, (
                 "【执行分工原则】简单问答、状态确认、轻量核对可直接答复；凡涉及多步调研、大段写作/改稿、代码实现/重构、批量跑数、排版配图或较长脚本执行等实质重活，"
-                "不要在部门常驻会话里直接包办到底，请调用 `dudu run --to <codex|gemini|claude> [--repo 路径] [--project P] [--title T] \"任务与交付标准\"` "
+                "不要在部门常驻会话里直接包办到底，请调用 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径] [--project P] [--title T] \"任务与交付标准\"` "
                 "派发一次性任务会话（独立沙箱与上下文，可并行）执行（写码带 `--repo` 优先 `codex`，调研写作优先 `gemini`），部门负责拆解、验收交付物、更新项目卡/记忆并汇报；"
                 "若本信来自主理（或任务批次归属主理），直接将最终结论作为本轮正文输出即可，内核会自动交回主理，严禁再额外调用 `dudu run --to 主理` 造成双投递；仅当原信来自 `user` 且确需转交主理统筹跨部门或对外动作时，才调 `dudu run --to 主理`。"
             ))
@@ -301,7 +311,7 @@ def build_handoff_prompt(role, role_paths):
 
 def build_task_prompt(task, *, stalled_retry=False, registered_tools=()):
     parts = ["上一轮卡住被中断，请从中断处继续。"] if stalled_retry else []
-    hdr = [f"任务会话编号：{task['id']}", f"派出角色：{task['owner_role']}", *(f"{lbl}：{task[k]}" for lbl, k in (("标题", "title"), ("项目", "project")) if task.get(k))]
+    hdr = [f"任务会话编号：{task['id']}", f"派出角色：{task['owner_role']}", *(f"{lbl}：{task[k]}" for lbl, k in (("标题", "title"), ("项目", "project"), ("档位", "effective_tier")) if task.get(k))]
     if task.get("worktree"):
         hdr.append(f"工作树目录：{task['worktree']}（本地分支：{task['branch']}，基准：{task.get('base_sha', '')[:12]}）")
         if len(task.get("writable_roots") or ()) > 1:
@@ -440,7 +450,7 @@ class Runner:
         rdir = runs_root(self.base) / run_id
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_l, err_l, mpath = rdir / "stdout.log", rdir / "stderr.log", rdir / "meta.json"
-        eff_actual = _resolve_actual_effort(backend, effort, cfg)
+        eff_actual = _resolve_actual_effort(backend, effort, cfg, model=model)
         fmeta = {**meta_obj, "run_id": run_id, "backend": backend, "model": model or "", "effort": eff_actual,
                  "session": session, "started_at": float(self.wall_clock()), "stdout_log": str(out_l), "stderr_log": str(err_l)}
         atomic_json(mpath, fmeta)
@@ -654,7 +664,7 @@ class Runner:
             clean = clean_protocol_residue(res.get("text") or "") or (res.get("text") or "").strip()
             done = self.mailbox.complete(r["name"], lt["id"], clean, card_updated=cu) or dict(lt, status="done", result=clean, card_updated=cu)
             return {"ok": True, "kind": "letter", "role": r["name"], "lead": bool(r.get("lead")), "letter": done, "text": clean,
-                    "card_updated": cu, "backend": cb, "model": res.get("model") or "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg)}
+                    "card_updated": cu, "backend": cb, "model": res.get("model") or "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg, model=res.get("model") or r.get("model") or "")}
 
         def _on_switch(old_b, nxt_b, reason, rid):
             r, lt, og = state["role"], state["letter"], state["gen"]
@@ -684,7 +694,7 @@ class Runner:
                 self._notify_backend_event(cb, reason, f"角色「{r['name']}」{msg}")
             return {"ok": False, "kind": "letter", "role": r["name"], "lead": bool(r.get("lead")),
                     "letter": self.mailbox.fail(r["name"], lt["id"], msg) or dict(lt, status="failed", result=msg),
-                    "error": msg, "backend": cb, "model": "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg)}
+                    "error": msg, "backend": cb, "model": "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg, model=r.get("model") or "")}
 
         try:
             return self._run_with_fallback(
@@ -736,12 +746,20 @@ class Runner:
                 if self.tasks is not None:
                     state["task"] = self.tasks.append_run(t["id"], rid) or t
             tok = self.tokens.issue(role=t["owner_role"], lead=False, letter_id=t["id"], run_id=rid, task_id=t["id"], is_task=True, project=t.get("project"), bind_later=True)
+            t_model, t_effort = str(t.get("model") or "").strip(), str(t.get("effort") or "").strip().lower()
+            if not t_model:
+                try:
+                    tspec = resolve_task_spec(cb, tier=t.get("tier") or "", model="", effort=t_effort, cfg=cfg, allow_task_defaults=False)
+                except TaskError:
+                    tspec = resolve_task_spec(cb, cfg=cfg, allow_task_defaults=False)
+                t_model, t_effort = tspec["model"], tspec["effort"]
             try:
                 res = self._invoke_backend(
                     cb, prompt, cfg=cfg, run_id=rid, session=cs, token=tok, cwd=t["work_dir"],
-                    model=t.get("model") or "", effort=t.get("effort") or "",
+                    model=t_model, effort=t_effort,
                     extra_env={"DUDU_TASK_ID": t["id"], "DUDU_TASK_LEAF": "1", "DUDU_TOKEN": tok, "DUDU_STATE": str(self.base)},
-                    meta_obj={"kind": "task", "task_id": t["id"], "owner_role": t["owner_role"]},
+                    meta_obj={"kind": "task", "task_id": t["id"], "owner_role": t["owner_role"],
+                              **({"tier": t["effective_tier"]} if t.get("effective_tier") else {})},
                     process_meta={"task_id": t["id"], "owner_role": t["owner_role"], "lead": False, "run_id": rid},
                     dsh_sub=f"task-{t['id']}", task_session=True, writable_roots=tuple(t.get("writable_roots") or (t["work_dir"],)),
                     repo=t.get("repo"), cancel_event=cancel_event,
@@ -767,8 +785,21 @@ class Runner:
 
         def _on_switch(old_b, nxt_b, reason, rid):
             t = state["task"]
+            req_tier = t.get("tier") or t.get("effective_tier") or ""
+            raw_eff = str(t.get("requested_effort") or "").strip().lower()
+            allowed_effs = (
+                ("low", "medium", "high", "xhigh") if nxt_b in ("codex", "gemini")
+                else (("low", "medium", "high", "max") if nxt_b == "deepseek" else ("low", "medium", "high"))
+            )
+            safe_eff = raw_eff if raw_eff in allowed_effs else ""
+            nspec = resolve_task_spec(nxt_b, tier=req_tier, model="", effort=safe_eff, cfg=cfg)
             if self.tasks is not None:
-                state["task"] = self.tasks.update(t["id"], backend=nxt_b, model="", session=None, stall_count=0) or dict(t, backend=nxt_b)
+                state["task"] = self.tasks.update(
+                    t["id"], backend=nxt_b, model=nspec["model"], effort=nspec["effort"],
+                    effective_tier=nspec["effective_tier"], session=None, stall_count=0,
+                ) or dict(t, backend=nxt_b, model=nspec["model"], effort=nspec["effort"], effective_tier=nspec["effective_tier"])
+            else:
+                state["task"] = dict(t, backend=nxt_b, model=nspec["model"], effort=nspec["effort"], effective_tier=nspec["effective_tier"])
             record_health_event(self.base, role=t["owner_role"], project=t.get("project"), kind="fallback_switch", level="alert",
                                 message=f"任务会话 {t['id']} 因{reason}，从 {old_b} 切到 {nxt_b}", run_id=rid, letter_id=t["id"], timestamp=float(self.wall_clock()))
             self._notify_backend_event(old_b, reason, f"任务会话 {t['id']}（派出方：{t['owner_role']}）因{reason}，已从 {old_b} 自动切换到备用底座 {nxt_b}。")

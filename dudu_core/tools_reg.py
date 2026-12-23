@@ -67,10 +67,12 @@ def _is_under_folded(path_obj, roots):
 
 def _sensitive_host_roots(state_base=None, config_override=None):
     h = Path.home()
+    write_protected, read_denied = protected_paths(state_base=state_base, config_override=config_override)
     items = [
         "/etc", "/private/etc",
         *(str(h / rel) for rel in READ_REL),
-        *protected_paths(state_base=state_base, config_override=config_override)[1],
+        *write_protected,
+        *read_denied,
     ]
     return sorted({str(Path(x).resolve(strict=False)) for x in items if x})
 
@@ -519,7 +521,7 @@ class ToolStore:
     def _load_pending_unlocked(self):
         return dict(raw) if isinstance(raw := read_json(self.pending_path, {}), dict) else {}
 
-    def _create_approval(self, tool, full_argv, *, args, call_id, caller_role, task_id, run_id, letter_id, project):
+    def _create_approval(self, tool, full_argv, *, args, call_id, caller_role, task_id, run_id, letter_id, project, job_spec=None):
         apr_id = f"apr-{next(_APR_SEQ):03d}-{uuid.uuid4().hex[:6]}"
         rec = {
             "id": apr_id, "call_id": call_id, "tool": tool["name"], "description": tool.get("description") or "",
@@ -532,6 +534,7 @@ class ToolStore:
             "strip_proxy": bool(tool.get("strip_proxy")),
             "caller_role": caller_role, "task_id": task_id, "run_id": run_id, "letter_id": letter_id,
             "project": project, "status": "pending", "created_at": float(self.clock()), "decided_at": None, "result": None,
+            **({"job_spec": copy.deepcopy(job_spec)} if isinstance(job_spec, dict) else {}),
         }
         with file_lock(self.pending_lock, exclusive=True):
             data = self._load_pending_unlocked()
@@ -608,6 +611,21 @@ class ToolStore:
             atomic_json(self.pending_path, data)
             return copy.deepcopy(rec), True
 
+    def reject_all_pending(self):
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            now = float(self.clock())
+            expired = self._expire_stale_unlocked(data, now, PENDING_APPROVAL_TTL_SECONDS)
+            rejected = []
+            for rec in data.values():
+                if isinstance(rec, dict) and rec.get("status") == "pending":
+                    rec.update(status="rejected", decided_at=now)
+                    rejected.append(copy.deepcopy(rec))
+            if rejected or expired:
+                atomic_json(self.pending_path, data)
+        rejected.sort(key=lambda it: (_safe_ts(it.get("created_at")) or 0.0))
+        return rejected, expired
+
     def execute_approved(self, apr):
         spec = {"name": apr["tool"], "cwd": apr.get("cwd") or "", "env": apr.get("env") or {},
                 "timeout_seconds": apr.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
@@ -626,6 +644,17 @@ class ToolStore:
                                  "stderr_preview": _clip(res["stderr"], 2000), "duration_ms": res["duration_ms"]}
                 atomic_json(self.pending_path, data)
         return res
+
+    def mark_approval_launched(self, apr_id, *, job_id=None, error=None):
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            if isinstance(rec := data.get(apr_id), dict):
+                rec["status"] = "launched" if job_id else "failed"
+                if job_id:
+                    rec["job_id"] = str(job_id)
+                if error:
+                    rec["result"] = {"error": _clip(error, 1000)}
+                atomic_json(self.pending_path, data)
 
     def format_list(self):
         rows = self.list_tools()

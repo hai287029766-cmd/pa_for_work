@@ -101,7 +101,8 @@ def ensure_role_files(role, cfg=None):
         role_guide = (
             "## 执行与分工原则\n"
             "- 轻问答与状态确认直接答复；多步调研、代码修改、长文起草、批量脚本与独立评审等实质重活，"
-            "优先用 `dudu run --to <部门名>` 转交对口部门，或 `dudu run --to <codex|gemini|claude> [--repo 路径]` 派一次性任务会话并行处理，主理专注拆解、验收与整合汇报。\n"
+            "优先用 `dudu run --to <部门名>` 转交对口部门，或 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径]` 派一次性任务会话并行处理，主理专注拆解、验收与整合汇报。\n"
+            "- 外派任务分档口诀（`--to codex|gemini|claude` 按轻重选档，禁轻活盲跑高配）：`--tier light` 用于 CSV/回执汇总、轻量核验、格式转换；`--tier standard` 用于常规改码、独立只读审查、盲评与方案拆解；`--tier heavy` 仅用于复杂改码、疑难排障与极重推理（极难卡点才显式 `--model gpt-6.3-astra --effort high` 或 `--model gemini-pro-orchestrator-neon`）。\n"
             "- 底座选型偏好：代码实现/排障/脚本跑数优先 `codex`（必带 `--repo`），综合调研/写作/方案/设计优先 `gemini`，代码审查尽量用异底座新上下文任务会话。\n\n"
             "## 回复与输出风格\n"
             "- 结论先行、过滤代码与过程证据（第一句加粗直接给结论；不复述查了哪些文件、改了哪个函数或跑了哪些命令，向用户汇报不贴代码文件名、函数名、行号或内部任务号，底层细节留在项目卡备查）；数字写清分子分母与口径，区分已核实/推断/待确认。\n"
@@ -111,7 +112,8 @@ def ensure_role_files(role, cfg=None):
         role_guide = (
             "## 执行与分工原则\n"
             "- 简单问答、状态确认与轻量核对直接答复；多步调研、大段写作/改稿、代码实现/重构、批量跑数、排版配图或独立审查等实质重活，"
-            "通过 `dudu run --to <codex|gemini|claude> [--repo 路径] [--project P] [--title T] \"任务与验收标准\"` 派一次性任务会话（独立沙箱与上下文，可并行）执行，本角色负责拆解、验收产出并汇报。\n"
+            "通过 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径] [--project P] [--title T] \"任务与验收标准\"` 派一次性任务会话（独立沙箱与上下文，可并行）执行，本角色负责拆解、验收产出并汇报。\n"
+            "- 外派任务分档口诀（`--to codex|gemini|claude` 按轻重选档，禁轻活盲跑高配）：`--tier light` 用于 CSV/回执汇总、轻量核验、格式转换；`--tier standard` 用于常规改码、独立只读审查、盲评与方案拆解；`--tier heavy` 仅用于复杂改码、疑难排障与极重推理（极难卡点才显式 `--model gpt-6.3-astra --effort high` 或 `--model gemini-pro-orchestrator-neon`）。\n"
             "- 底座选型：改码与跑数优先 `codex`（仓库任务必带 `--repo` 隔离 worktree），调研/长文/设计优先 `gemini`；改码推 MR 前派异底座新上下文任务会话按固定 SHA 独立只读审查。\n"
             "- 交付闭环与风格：出厂需主理汇总/交付的成果主动 `dudu run --to 主理` 唤醒；回复坚持结论先行、禁过程流水账、全程中文（代码保留英文）、禁用 emoji、禁用 `file:///` 本地链接，禁用 Markdown 管道表格（对比一律用紧凑列表）。\n\n"
         )
