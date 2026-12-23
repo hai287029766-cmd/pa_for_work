@@ -7,9 +7,9 @@ import time
 from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
-from ..paths import socket_path
+from ..paths import BIN_DIR, socket_path
 from ..permissions import absolute, agy_settings_payload, filter_safe_tool_paths, is_under, protected_paths, resolved
-from . import EMPTY_REPLY_TEXT, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
+from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
 
@@ -81,7 +81,7 @@ def agy_terminal(frame):
 
 
 def agy_tool_activity(clock=None):
-    running = {}
+    running, seen_steps = {}, set()
     def observe(frame):
         step = frame.get("step_update") if isinstance(frame, dict) and frame.get("event") == "step_update" else None
         if isinstance(step, dict) and step.get("step_type") == "tool" and type(step.get("step_index")) is int:
@@ -90,11 +90,15 @@ def agy_tool_activity(clock=None):
             name = next((v.strip() for v in (step.get("tool_name"), step.get("name"), step.get("tool"), tc.get("name"), fn.get("name")) if isinstance(v, str) and v.strip()), "")
             if name.lower() not in NON_EXEC_TOOLS:
                 if step.get("state") == "ACTIVE":
+                    if step["step_index"] not in seen_steps:
+                        seen_steps.add(step["step_index"])
+                        observe.step_count += 1
                     running.setdefault(step["step_index"], {"since": float((clock or time.monotonic)()), "tool": name or "tool"})
                 elif step.get("state") in ("DONE", "ERROR", "CANCELED", "INTERRUPTED"):
                     running.pop(step["step_index"], None)
         return bool(running)
     observe.running = running
+    observe.step_count = 0
     return observe
 
 
@@ -113,6 +117,25 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
         (f["conversation_id"].strip() for f in stream_objects(stdout or "") if isinstance(f.get("conversation_id"), str) and f["conversation_id"].strip()), session,
     )
     usage = extract_usage(parsed.get("usage") if isinstance(parsed, dict) else None)
+    if returncode in (STEP_BUDGET_EXIT_CODE, SOFT_TIMEOUT_EXIT_CODE):
+        partial = ""
+        if isinstance(parsed, dict) and isinstance(parsed.get("response"), str) and parsed["response"].strip():
+            partial = parsed["response"].strip()
+        else:
+            seen_tools = []
+            for f in stream_objects(stdout or ""):
+                st = f.get("step_update") if f.get("event") == "step_update" else None
+                if isinstance(st, dict):
+                    if isinstance(st.get("response"), str) and st["response"].strip():
+                        partial = st["response"].strip()
+                    elif isinstance(st.get("text"), str) and st["text"].strip():
+                        partial = st["text"].strip()
+                    if st.get("step_type") == "tool" and st.get("state") == "ACTIVE" and st.get("tool_name"):
+                        seen_tools.append(str(st["tool_name"]))
+            if not partial and seen_tools:
+                partial = f"已执行 {len(seen_tools)} 步工具调用（最近：{', '.join(seen_tools[-5:])}）"
+        reason = "超出任务工具调用步数预算，已优雅中止" if returncode == STEP_BUDGET_EXIT_CODE else "达到任务软超时预算，已优雅中止"
+        return budget_exceeded_result(reason, partial_text=partial, session=actual_s, model=model, usage=usage, code=returncode)
     if returncode == 0 and isinstance(parsed, dict) and parsed.get("status") == "SUCCESS":
         resp = parsed.get("response")
         if isinstance(resp, str) and resp.strip():
@@ -153,7 +176,8 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
-        cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None):
+        cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
+        max_tool_steps=None, soft_timeout=None):
     eff_in = str(effort or "").strip().lower() or "high"
     rmodel, binary = resolve_model(backend, model=model, effort=eff_in, cfg=cfg), resolve_binary(cfg)
     eff = "" if is_no_effort_model(rmodel) else eff_in
@@ -173,10 +197,11 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
             repo_abs = set(absolute([repo]))
             safe_w = [p for p in safe_w if not is_under(p, repo_abs)]
             payload["permissions"]["deny"] = list(dict.fromkeys([*payload["permissions"]["deny"], *(f"{op}({rp})" for rp in repo_abs for op in ("write_file", "edit_file"))]))
-        if safe_w:
-            payload["permissions"]["allow"] = list(dict.fromkeys(
-                f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")
-            ))
+        allow_rules = [
+            *(f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")),
+            *(f"command({p})" for p in absolute([BIN_DIR / "dudu", BIN_DIR / "pa"])),
+        ]
+        payload["permissions"]["allow"] = list(dict.fromkeys(allow_rules))
     use_sb = True if task_session else bool(get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg) or get_setting("agy.sandbox", False, config=cfg))
     merged = {"DUDU_SOCKET": str(socket_path(state_base)), **(extra_env or {})}
     env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
@@ -187,4 +212,5 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         argv = build_argv(binary, prompt, model=rmodel, effort=eff, session=session, add_dirs=dirs, settings_path=sp, use_sandbox=use_sb)
         return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, clock=clock, stop_event=stop_event,
-                            cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)
+                            cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
+                            max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

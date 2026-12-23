@@ -10,7 +10,7 @@ from pathlib import Path
 from ..config import get_setting, knowledge_dir, projects_dir
 from ..paths import socket_path
 from ..permissions import SANDBOX_EXEC, resolved, sandbox_wrap, sbpl
-from . import EMPTY_REPLY_TEXT, _resolve_exec, child_env, classify_error, exec_backend, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
+from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 DEFAULT_MODEL = "deepseek-v4-pro"
 NON_EXEC_TOOLS = frozenset({"todo_list", "todo"})
@@ -95,11 +95,18 @@ def resolve_model(model=None, cfg=None):
 
 
 def dsh_tool_activity(clock=None):
-    running = {}
+    running, seen_calls = {}, set()
     def observe(frame):
         if isinstance(frame, dict):
             if frame.get("type") == "tool_call" and (tname := str(frame.get("tool") or "tool")).lower() not in NON_EXEC_TOOLS:
-                running[frame.get("callId") or tname] = {"since": float((clock or time.monotonic)()), "tool": tname}
+                cid = frame.get("callId")
+                if cid is not None:
+                    if cid not in seen_calls:
+                        seen_calls.add(cid)
+                        observe.step_count += 1
+                else:
+                    observe.step_count += 1
+                running[cid or tname] = {"since": float((clock or time.monotonic)()), "tool": tname}
             elif frame.get("type") == "tool_result":
                 if (k := frame.get("callId")) is not None:
                     running.pop(k, None)
@@ -107,6 +114,7 @@ def dsh_tool_activity(clock=None):
                     running.clear()
         return bool(running)
     observe.running = running
+    observe.step_count = 0
     return observe
 
 
@@ -153,6 +161,18 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
         acc(final_u)
 
     usage = {**totals, "context_ratio": ratio}
+    if returncode in (STEP_BUDGET_EXIT_CODE, SOFT_TIMEOUT_EXIT_CODE):
+        partial = output.strip()
+        if not partial:
+            seen_tools = [
+                str(r.get("tool") or "")
+                for r in stream_objects(stdout or "")
+                if r.get("type") == "tool_call" and str(r.get("tool") or "").lower() not in NON_EXEC_TOOLS
+            ]
+            if seen_tools:
+                partial = f"已执行 {len(seen_tools)} 步工具调用（最近：{', '.join(seen_tools[-5:])}）"
+        reason = "超出任务工具调用步数预算，已优雅中止" if returncode == STEP_BUDGET_EXIT_CODE else "达到任务软超时预算，已优雅中止"
+        return budget_exceeded_result(reason, partial_text=partial, session=actual_s, model=model, usage=usage, code=returncode)
     if returncode == 0 and not failure:
         return ok_result(output.strip() or EMPTY_REPLY_TEXT, session=actual_s, model=model, usage=usage)
     diag = "\n".join(p for p in (failure, stderr or "") if str(p).strip()) or (stdout or "")[-4000:]
@@ -162,7 +182,7 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
 
 def build_sbpl_profile(*, task_session, cwd, writable_roots=(), home, work, sock,
                        cfg=None, state_base=None, config_override=None, tool_state_dirs=(), allow_write_files=(),
-                       read_only=False, read_allow_roots=None):
+                       read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
     w_roots = () if read_only else ((list(writable_roots or ()) or ([cwd] if cwd else [])) if task_session else [p for p in (cwd, knowledge_dir(cfg), projects_dir(cfg)) if p])
     return sbpl(writable_roots=w_roots, extra_writable=[home, work], allow_read_exceptions=[home, work],
                 allow_write_files=allow_write_files, allow_unix_sockets=[sock], cfg=cfg, state_base=state_base,
@@ -175,7 +195,7 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, dsh_home=None, clock=time.monotonic,
         stop_event=None, cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
-        read_only=False, read_allow_roots=None):
+        read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
     rmodel, binary = resolve_model(model=model, cfg=cfg), resolve_binary(cfg)
     if not binary:
         return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
@@ -228,4 +248,5 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
         env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
         return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=dsh_terminal, frame_activity=dsh_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, input_text=prompt, clock=clock,
-                            stop_event=stop_event, cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)
+                            stop_event=stop_event, cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
+                            max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

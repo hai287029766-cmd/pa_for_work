@@ -18,6 +18,8 @@ from ..config import get_setting
 from ..paths import BIN_DIR
 
 EMPTY_REPLY_TEXT = "（本轮无文字结论）"
+STEP_BUDGET_EXIT_CODE = -201
+SOFT_TIMEOUT_EXIT_CODE = -202
 _ACTIVE_LOCK, _ACTIVE_PGIDS = threading.Lock(), {}
 
 # G9：仅剥离已闭合协议块，不加 |\Z 避免未闭合标签截断其后全部正文
@@ -54,6 +56,13 @@ def ok_result(text, *, session=None, model="", usage=None):
 
 def fail_result(reason, *, kind="unavailable", session=None, model="", usage=None, code=1):
     return {"ok": False, "text": "", "session": session, "model": model, "usage": usage or empty_usage(), "error_kind": kind, "error_reason": reason, "returncode": code}
+
+
+def budget_exceeded_result(reason, *, partial_text="", session=None, model="", usage=None, code=STEP_BUDGET_EXIT_CODE):
+    return {
+        "ok": False, "text": str(partial_text or "").strip(), "session": session, "model": model,
+        "usage": usage or empty_usage(), "error_kind": "budget_exceeded", "error_reason": reason, "returncode": code,
+    }
 
 
 def clean_protocol_residue(text):
@@ -262,12 +271,15 @@ def _read_text(path):
     return path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
 
 
-def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, terminal, frame_activity, clock, stop_event, cancel_event, process_meta):
+def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, terminal, frame_activity, clock, stop_event, cancel_event, process_meta, max_tool_steps=None, soft_timeout=None):
     is_owned = proc is not None
     with _ACTIVE_LOCK:
         _ACTIVE_PGIDS[group_id] = dict(process_meta or {})
     incomplete, ended, tool_active, terminal_seen = bytearray(), None, False, False
-    idle_until = (float(clock()) + float(idle)) if idle else math.inf
+    started_at = float(clock())
+    idle_until = (started_at + float(idle)) if idle else math.inf
+    soft_deadline = (started_at + float(soft_timeout)) if (soft_timeout and float(soft_timeout) > 0) else math.inf
+    step_lim = int(max_tool_steps) if (max_tool_steps and int(max_tool_steps) > 0) else 0
     out_pos, err_pos, kill_on_exit = 0, 0, is_owned
 
     try:
@@ -307,8 +319,14 @@ def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, termi
                                 tool_active = bool(frame_activity(frame))
                                 if was and not tool_active and idle:
                                     idle_until = float(clock()) + float(idle)
+                                if step_lim and int(getattr(frame_activity, "step_count", 0)) > step_lim:
+                                    kill_on_exit = True
+                                    return _read_text(out_path), _read_text(err_path), STEP_BUDGET_EXIT_CODE, terminal_seen
                             if terminal(frame):
                                 ended, terminal_seen = float(clock()) + float(grace), True
+                if ended is None and not math.isinf(soft_deadline) and float(clock()) >= soft_deadline:
+                    kill_on_exit = True
+                    return _read_text(out_path), _read_text(err_path), SOFT_TIMEOUT_EXIT_CODE, terminal_seen
                 continue
 
             if is_owned:
@@ -319,10 +337,16 @@ def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, termi
                 terminal_seen = terminal_seen or any(terminal(f) for f in stream_objects(out_t))
                 return out_t, err_t, (0 if terminal_seen else 1), terminal_seen
 
-            rem = (ended if ended is not None else (math.inf if tool_active else idle_until)) - float(clock())
+            now_m = float(clock())
+            if ended is None and now_m >= soft_deadline:
+                kill_on_exit = True
+                return _read_text(out_path), _read_text(err_path), SOFT_TIMEOUT_EXIT_CODE, terminal_seen
+            deadline = ended if ended is not None else min(soft_deadline, (math.inf if tool_active else idle_until))
+            rem = deadline - now_m
             if rem <= 0:
                 kill_on_exit = True
-                return _read_text(out_path), _read_text(err_path), (0 if ended is not None else 124), terminal_seen
+                rc_exit = 0 if ended is not None else (SOFT_TIMEOUT_EXIT_CODE if soft_deadline <= idle_until or tool_active else 124)
+                return _read_text(out_path), _read_text(err_path), rc_exit, terminal_seen
             step = 0.02 if is_owned else 0.05
             time.sleep(step if math.isinf(rem) else max(0.0, min(rem, step)))
     finally:
@@ -342,7 +366,8 @@ def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, termi
 
 def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda _: False,
               frame_activity=None, input_text=None, clock=time.monotonic, stop_event=None,
-              cancel_event=None, stdout_log=None, stderr_log=None, process_meta=None, on_spawn=None):
+              cancel_event=None, stdout_log=None, stderr_log=None, process_meta=None, on_spawn=None,
+              max_tool_steps=None, soft_timeout=None):
     tmp_ctx = tempfile.TemporaryDirectory(prefix="dudu-rg-") if stdout_log is None else None
     try:
         out_p = Path(stdout_log) if stdout_log is not None else (Path(tmp_ctx.name) / "stdout.log")
@@ -371,6 +396,7 @@ def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda
         out_t, err_t, code, _ = _monitor_logs(
             pid=pid, group_id=pid, proc=proc, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
             terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta,
+            max_tool_steps=max_tool_steps, soft_timeout=soft_timeout,
         )
         return out_t, err_t, code
     finally:
@@ -380,23 +406,26 @@ def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda
 
 def wait_existing_process(pid, *, pgid=None, expected_lstart=None, expected_command=None, stdout_log, stderr_log=None,
                           idle=None, grace=1.0, terminal=lambda _: False, frame_activity=None,
-                          clock=time.monotonic, stop_event=None, cancel_event=None, process_meta=None):
+                          clock=time.monotonic, stop_event=None, cancel_event=None, process_meta=None,
+                          max_tool_steps=None, soft_timeout=None):
     out_p, err_p = Path(stdout_log), Path(stderr_log) if stderr_log else Path(stdout_log).with_name("stderr.log")
     if not process_alive(pid, expected_lstart=expected_lstart, expected_command=expected_command):
         out_t, err_t = _read_text(out_p), _read_text(err_p)
         seen = any(terminal(f) for f in stream_objects(out_t))
         return out_t, err_t, (0 if seen else 1), seen
     return _monitor_logs(pid=int(pid), group_id=int(pgid or pid), proc=None, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
-                         terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta)
+                         terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta,
+                         max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
 
 
 def exec_backend(argv, *, env, cwd, idle, terminal, frame_activity, parse_fn, session, model,
                  input_text=None, clock=time.monotonic, stop_event=None, cancel_event=None,
-                 stdout_log=None, process_meta=None, on_spawn=None):
+                 stdout_log=None, process_meta=None, on_spawn=None, max_tool_steps=None, soft_timeout=None):
     try:
         stdout, stderr, code = run_group(argv, env=env, cwd=cwd, idle=idle, terminal=terminal, frame_activity=frame_activity,
                                          input_text=input_text, clock=clock, stop_event=stop_event, cancel_event=cancel_event,
-                                         stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn)
+                                         stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
+                                         max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
     except FileNotFoundError:
         return fail_result("CLI 不存在", session=session, model=model, code=127)
     except OSError as exc:

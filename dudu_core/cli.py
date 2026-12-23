@@ -118,7 +118,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name, description="pa_for_work（dudu-core）命令行接口", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     _ap = lambda sp, name: sp.add_parser(name, allow_abbrev=False)
-    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--tier", {"choices": ["light", "standard", "heavy"], "default": ""}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("task", {})))
+    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--tier", {"choices": ["light", "standard", "heavy"], "default": ""}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("--notify-each", {"action": "store_true", "dest": "notify_each"}), ("task", {})))
     _add_args(_ap(sub, "ask-owner"), (("--title", {"default": ""}), ("message", {})))
     _add_args(_ap(sub, "social-memo"), (("--nickname", {"default": None}), ("--persona", {"default": None}), ("--note", {"default": None}), ("--open-id", {"default": None, "dest": "open_id"})))
     _ap(sub, "cancel").add_argument("id")
@@ -153,7 +153,7 @@ def build_parser():
     _ap(rts, "list")
     for verb, arg in (("install", "file"), ("enable", "id"), ("disable", "id")):
         _ap(rts, verb).add_argument(arg)
-    _add_args(_ap(rts, "upsert"), (("file", {}), ("--enable", {"action": "store_true"})))
+    _add_args(_ap(rts, "upsert"), (("file", {}), ("--enable", {"action": "store_true"}), ("--reset-state", {"action": "store_true", "dest": "reset_state"})))
     _add_args(_ap(rts, "remove"), (("id", {}), ("--missing-ok", {"action": "store_true", "dest": "missing_ok"})))
 
     js = _ap(sub, "job").add_subparsers(dest="subcmd", required=True)
@@ -268,7 +268,7 @@ def _run_tool_command(tool_name, tool_args, *, state_base, auth, out, err):
 
 
 def _handle_pair(args, state_base, auth, out):
-    if auth.get("token") or auth.get("caller_role"):
+    if auth.get("token") or auth.get("caller_role") or os.environ.get("DUDU_TASK_LEAF"):
         raise IPCError("dudu pair 仅允许本人在宿主机终端直接调用")
     try:
         print(request("pair_generate", state_base=state_base, force=bool(args.force), **auth)["text"], file=out)
@@ -288,7 +288,7 @@ def _dispatch_table():
     return {
         ("status", None): lambda a, s, au, o: print(req("status", s, au), file=o),
         ("cancel", None): lambda a, s, au, o: print(req("cancel", s, au, id=a.id), file=o),
-        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, **({"tier": a.tier} if a.tier else {}), model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), **({"mutex_groups": _split_multi(a.mutex_groups), "mutex_mode": a.mutex_mode} if a.mutex_groups else {}), text=a.task), file=o),
+        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, **({"tier": a.tier} if a.tier else {}), model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), **({"mutex_groups": _split_multi(a.mutex_groups), "mutex_mode": a.mutex_mode} if a.mutex_groups else {}), **({"notify_each": True} if a.notify_each else {}), text=a.task), file=o),
         ("ask-owner", None): lambda a, s, au, o: print(req("ask_owner", s, au, title=a.title, message=a.message), file=o),
         ("social-memo", None): lambda a, s, au, o: print(req("social_memo", s, au, nickname=a.nickname, persona=a.persona, note=a.note, open_id=a.open_id), file=o),
         ("board", None): lambda a, s, au, o: (print(request("board_url", state_base=s, **au)["url"], file=o) if a.url else (lambda d: print(json.dumps(d["snapshot"], ensure_ascii=False, indent=2) if a.as_json else d["text"], file=o))(request("board_snapshot", state_base=s, project=a.project, **au))),
@@ -309,7 +309,7 @@ def _dispatch_table():
         ("tools", "remove"): lambda a, s, au, o: print(req("tools_remove", s, au, name=a.name), file=o),
         ("routines", "list"): lambda a, s, au, o: print(req("routines_list", s, au), file=o),
         ("routines", "install"): lambda a, s, au, o: print(req("routines_install", s, au, file=str(Path(a.file).expanduser().absolute())), file=o),
-        ("routines", "upsert"): lambda a, s, au, o: print(req("routines_upsert", s, au, file=str(Path(a.file).expanduser().absolute()), enable=True if a.enable else None), file=o),
+        ("routines", "upsert"): lambda a, s, au, o: print(req("routines_upsert", s, au, file=str(Path(a.file).expanduser().absolute()), enable=True if a.enable else None, **({"reset_state": True} if a.reset_state else {})), file=o),
         ("routines", "remove"): lambda a, s, au, o: print(req("routines_remove", s, au, id=a.id, missing_ok=bool(a.missing_ok)), file=o),
         ("routines", "enable"): lambda a, s, au, o: print(req("routines_enable", s, au, id=a.id), file=o),
         ("routines", "disable"): lambda a, s, au, o: print(req("routines_disable", s, au, id=a.id), file=o),

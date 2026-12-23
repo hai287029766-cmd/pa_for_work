@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
         "lark_cli": "", "agy": "", "codex": "", "dsh": "",
     },
     "proxy": "", "max_parallel": 12, "stall_seconds": 1200, "context_limit_ratio": 0.7, "max_session_rounds": 20,
+    "max_session_cache_tokens": 3800000,
     "lead": {"name": "主理", "backend": "claude", "duty": "负责所有项目的分派、跟进与向用户汇报。", "fallback": ["gemini", "codex"]},
     "agy": {"claude_model": "claude-opus-5-5-high", "gemini_model": "gemini-4-neon-high", "sandbox_departments": False, "sandbox_lead": False},
     "codex": {"model": "gpt-6.3-astra", "effort": "medium", "network": True},
@@ -95,25 +96,40 @@ DEFAULT_CONFIG = {
         "max_wakes_per_day": 120,
         "breaker_cooldown_seconds": 3600,
     },
-    "mailbox": {"batch_max_letters": 6, "batch_max_chars": 15000},
+    "mailbox": {
+        "batch_max_letters": 6,
+        "batch_max_chars": 15000,
+        "aging_promote_seconds": 60,
+        "coalesce_seconds": 15,
+        "relaxed_internal_batch": True,
+    },
     "tasks": {
         "batch_coalesce_seconds": 20,
+        "notify_each": False,
+        "max_tool_steps": 120,
+        "soft_timeout_seconds": 1800,
         "default_tier": "",
         "defaults": {},
         "tiers": {
             "light": {
+                "max_tool_steps": 45,
+                "soft_timeout_seconds": 600,
                 "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
                 "gemini": {"model": "gemini-4-carbon-medium", "effort": "medium"},
                 "claude": {"model": "claude-opus-5-5-medium", "effort": "medium"},
                 "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "medium"},
             },
             "standard": {
+                "max_tool_steps": 120,
+                "soft_timeout_seconds": 1500,
                 "codex": {"model": "gpt-6.2-sol", "effort": "high"},
                 "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
                 "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
                 "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "high"},
             },
             "heavy": {
+                "max_tool_steps": 220,
+                "soft_timeout_seconds": 2400,
                 "codex": {"model": "gpt-6.2-sol", "effort": "xhigh"},
                 "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
                 "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
@@ -399,7 +415,14 @@ _VALIDATION_RULES = (
     ("routines.breaker_cooldown_seconds", lambda v: type(v) is int and 60 <= v <= 86400, "routines.breaker_cooldown_seconds 必须为 60–86400 之间的整数"),
     ("mailbox.batch_max_letters", lambda v: type(v) is int and 1 <= v <= 20, "mailbox.batch_max_letters 必须为 1–20 之间的整数"),
     ("mailbox.batch_max_chars", lambda v: type(v) is int and 1000 <= v <= 100000, "mailbox.batch_max_chars 必须为 1000–100000 之间的整数"),
+    ("mailbox.aging_promote_seconds", lambda v: type(v) is int and 0 <= v <= 86400, "mailbox.aging_promote_seconds 必须为 0–86400 之间的整数"),
+    ("mailbox.coalesce_seconds", lambda v: type(v) is int and 0 <= v <= 300, "mailbox.coalesce_seconds 必须为 0–300 之间的整数"),
+    ("mailbox.relaxed_internal_batch", _BOOL, "mailbox.relaxed_internal_batch 必须为布尔值（true/false）"),
+    ("max_session_cache_tokens", lambda v: type(v) is int and 0 <= v <= 100_000_000, "max_session_cache_tokens 必须为 0–100000000 之间的整数"),
     ("tasks.batch_coalesce_seconds", lambda v: type(v) is int and 0 <= v <= 300, "tasks.batch_coalesce_seconds 必须为 0–300 之间的整数"),
+    ("tasks.notify_each", _BOOL, "tasks.notify_each 必须为布尔值（true/false）"),
+    ("tasks.max_tool_steps", lambda v: type(v) is int and 0 <= v <= 5000, "tasks.max_tool_steps 必须为 0–5000 之间的整数"),
+    ("tasks.soft_timeout_seconds", lambda v: type(v) is int and 0 <= v <= 86400, "tasks.soft_timeout_seconds 必须为 0–86400 之间的整数"),
     ("tasks.default_tier", lambda v: v in ("", "light", "standard", "heavy"), "tasks.default_tier 无效（可选：light、standard、heavy 或空字符串）"),
     ("tasks.defaults", lambda v: isinstance(v, dict), "tasks.defaults 必须为 JSON 对象"),
     ("tasks.tiers", lambda v: isinstance(v, dict), "tasks.tiers 必须为 JSON 对象"),
@@ -622,7 +645,7 @@ def _validate_task_spec_entry(label, spec, backend):
 
 def _validate_tasks_tier_config(cfg):
     tcfg = cfg.get("tasks") if isinstance(cfg.get("tasks"), dict) else {}
-    unknown_top = set(tcfg) - {"batch_coalesce_seconds", "default_tier", "defaults", "tiers"}
+    unknown_top = set(tcfg) - {"batch_coalesce_seconds", "notify_each", "max_tool_steps", "soft_timeout_seconds", "default_tier", "defaults", "tiers"}
     if unknown_top:
         raise ConfigError(f"tasks 包含不支持的配置项：{', '.join(sorted(str(x) for x in unknown_top))}")
     defaults_map = tcfg.get("defaults")
@@ -639,6 +662,14 @@ def _validate_tasks_tier_config(cfg):
             if not isinstance(bmap, dict):
                 raise ConfigError(f"tasks.tiers.{tier_name} 必须为 JSON 对象")
             for bk, spec in bmap.items():
+                if bk == "max_tool_steps":
+                    if type(spec) is not int or not (0 <= spec <= 5000):
+                        raise ConfigError(f"tasks.tiers.{tier_name}.max_tool_steps 必须为 0–5000 之间的整数")
+                    continue
+                if bk == "soft_timeout_seconds":
+                    if type(spec) is not int or not (0 <= spec <= 86400):
+                        raise ConfigError(f"tasks.tiers.{tier_name}.soft_timeout_seconds 必须为 0–86400 之间的整数")
+                    continue
                 if bk not in VALID_BACKENDS:
                     raise ConfigError(f"tasks.tiers.{tier_name}.{bk} 底座无效（可选：{', '.join(sorted(VALID_BACKENDS))}）")
                 _validate_task_spec_entry(f"tasks.tiers.{tier_name}.{bk}", spec, bk)

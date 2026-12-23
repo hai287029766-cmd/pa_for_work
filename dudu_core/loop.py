@@ -163,6 +163,24 @@ def _is_no_reply(text):
     return t.upper() == "[NO_REPLY]"
 
 
+_LETTER_REPLY_BLOCK_RE = re.compile(
+    r"(?is)\[LETTER_REPLY\s*[:：]\s*([A-Za-z0-9_.:-]+)\s*\]\s*(.*?)\s*\[/LETTER_REPLY\]"
+)
+
+
+def _extract_batch_letter_replies(text, valid_ids):
+    """从合并批处理输出中解析按 letter_id 分段的独立回信字典。"""
+    allowed = {str(x).strip() for x in (valid_ids or ()) if str(x or "").strip()}
+    if not allowed:
+        return {}
+    out = {}
+    for m in _LETTER_REPLY_BLOCK_RE.finditer(str(text or "")):
+        lid = m.group(1).strip()
+        if lid in allowed:
+            out[lid] = m.group(2).strip()
+    return out
+
+
 _META_LINE_RE = re.compile(r"(?im)^[ \t]*\[META\s*[:：]\s*([^\]]+?)\][ \t]*(?:\r?\n|$)")
 _MODEL_HEADER_LINE_RE = re.compile(
     r"^[ \t]*【(需决策|需你拍板|待拍板|待决策|待确认|待审批|待你审批|已交付|结果交付|已完成|纯告知|进展告知|后台动态)[｜|]([^】]+)】[ \t]*(?:\r?\n|$)"
@@ -1418,7 +1436,8 @@ class Kernel:
                                   parent_letter_id=auth.get("letter_id"), report_to=rt, repo=repo, project=proj, title=eff_title,
                                   tier=body.get("tier") or "", model=body.get("model") or "", effort=body.get("effort") or "",
                                   mutex_groups=body.get("mutex_groups"), mutex_mode=body.get("mutex_mode") or "exclusive",
-                                  gate=body.get("gate"))
+                                  gate=body.get("gate"),
+                                  notify_each=(True if body.get("notify_each") else None))
             self.wake()
             bp = f"｜分支：{t['branch']}" if t.get("branch") else ""
             cfg = load_config(self.config_override)
@@ -1439,6 +1458,8 @@ class Kernel:
             raise RoleError("--repo 仅用于一次性任务会话（--to codex|gemini|claude）")
         if body.get("mutex_groups") or body.get("gate"):
             raise RoleError("--mutex 仅用于一次性任务会话（--to codex|gemini|claude）")
+        if body.get("notify_each"):
+            raise RoleError("--notify-each 仅用于一次性任务会话（--to codex|gemini|claude|deepseek）")
         if (target := self.roles.get_role(to_name)) is None:
             raise RoleError(f"未找到角色「{to_name}」")
         rt = None if auth["lead"] else (auth.get("origin_from") or self.roles.get_lead()["name"])
@@ -2026,13 +2047,16 @@ class Kernel:
             return {**res, "text": f"已安装例行配置 {res['count']} 条（默认全部停用{note}）。"}
 
         def _rt_upsert(b, _a):
+            reset_state = bool(b.get("reset_state", False))
             if "row" in b and b["row"] is not None:
-                res = self.routines.upsert_row(b["row"], enable=b.get("enable"))
+                res = self.routines.upsert_row(b["row"], enable=b.get("enable"), reset_state=reset_state)
             else:
-                res = self.routines.upsert_file(b.get("file"), enable=b.get("enable"))
+                res = self.routines.upsert_file(b.get("file"), enable=b.get("enable"), reset_state=reset_state)
             if res["routine"].get("enabled"):
                 self.wake()
             note = f"，已回显命令 {len(res['echoed'])} 条" if res["echoed"] else ""
+            if reset_state:
+                note += "，已重置熔断与去重状态"
             act = "新增" if res["created"] else "更新"
             return {**res, "text": f"已{act}例行任务「{res['routine']['id']}」（{'启用' if res['routine']['enabled'] else '停用'}{note}）。"}
 
@@ -2432,6 +2456,28 @@ class Kernel:
                     self._active_tasks.pop(obj["id"], None)
             raise
 
+    def _next_mailbox_coalesce_timeout(self, default=5.0):
+        cfg = load_config(self.config_override)
+        coalesce_s = float(get_setting("mailbox.coalesce_seconds", 15, config=cfg) or 0)
+        if coalesce_s <= 0:
+            return default
+        batch_n = int(get_setting("mailbox.batch_max_letters", 6, config=cfg) or 6)
+        aging_s = int(get_setting("mailbox.aging_promote_seconds", 60, config=cfg) or 0)
+        lead_name = self.roles.get_lead()["name"]
+        now_ts = float(self.wall_clock())
+        best = float(default)
+        for role in self.roles.list_roles():
+            with self._active_lock:
+                if role["name"] in self._active_roles:
+                    continue
+            rem = self.mailbox.peek_batch_wait(
+                role["name"], lead_name=lead_name, now=now_ts,
+                aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
+            )
+            if rem is not None and 0.0 < rem < best:
+                best = max(0.05, rem)
+        return best
+
     def schedule_mailboxes(self):
         with self._active_lock:
             if self._pending_restart_keys:
@@ -2440,18 +2486,31 @@ class Kernel:
         limit = max_parallel(cfg)
         batch_n = int(get_setting("mailbox.batch_max_letters", 6, config=cfg) or 6)
         batch_c = int(get_setting("mailbox.batch_max_chars", 15000, config=cfg) or 15000)
+        aging_s = int(get_setting("mailbox.aging_promote_seconds", 60, config=cfg) or 0)
+        coalesce_s = float(get_setting("mailbox.coalesce_seconds", 15, config=cfg) or 0)
+        relaxed = bool(get_setting("mailbox.relaxed_internal_batch", True, config=cfg))
         lead_name = self.roles.get_lead()["name"]
+        now_ts = float(self.wall_clock())
         for role in self.roles.list_roles():
             while not self.stop_event.is_set():
                 with self._active_lock:
                     total_busy = len(self._active_roles) + len(self._active_social) + len(self._active_tasks)
                     if role["name"] in self._active_roles or (not role.get("lead") and total_busy >= limit):
                         break
+                if coalesce_s > 0 and batch_n > 1:
+                    wait_rem = self.mailbox.peek_batch_wait(
+                        role["name"], lead_name=lead_name, now=now_ts,
+                        aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
+                    )
+                    if wait_rem is not None and wait_rem > 0:
+                        break
                 lt = self.mailbox.claim_next_batch(
                     role["name"], run_id=self.runner.next_run_id(),
                     max_letters=batch_n, max_chars=batch_c,
                     lead_name=lead_name, is_lead=bool(role.get("lead")),
                     allow_parallel_social=True,
+                    aging_promote_seconds=aging_s,
+                    relaxed_internal=relaxed,
                 )
                 if lt is None:
                     break
@@ -2518,6 +2577,8 @@ class Kernel:
             best = float(default)
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
             for gkey, grp in groups.items():
+                if any(t.get("notify_each") or t.get("_streaming_batch") for it in grp["items"] for t in it["tasks"]):
+                    return 0.05
                 first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in grp["items"] for t in it["tasks"])
                 last_flush = self._last_task_flush_at.get(gkey)
                 recently = last_flush is not None and (now_ts - last_flush) < window_s
@@ -2542,26 +2603,32 @@ class Kernel:
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
             for gkey, grp in groups.items():
                 items = grp["items"]
+                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in items for t in it["tasks"])
                 first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in items for t in it["tasks"])
                 last_flush = self._last_task_flush_at.get(gkey)
                 recently = last_flush is not None and (now_ts - last_flush) < window_s
                 busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in items)
-                if window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
+                if not is_stream and window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
                     continue
                 tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
                 body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in items])
                 proj = next((it["proj"] for it in items if it.get("proj")), None)
                 title = next((it["parent_lt"].get("title") for it in items if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
-                ek = (
-                    f"task-batch:{items[0]['bid']}" if len(items) == 1
-                    else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-                )
+                all_tids = sorted(t["id"] for it in items for t in it["tasks"] if t.get("id"))
+                if is_stream:
+                    tid_dig = hashlib.sha256(json.dumps(all_tids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                    ek = f"task-batch-part:{items[0]['bid']}:{tid_dig}" if len(items) == 1 else f"task-batches-part:{tid_dig}"
+                else:
+                    ek = (
+                        f"task-batch:{items[0]['bid']}" if len(items) == 1
+                        else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                    )
                 self.mailbox.enqueue(
                     tgt["name"], body, sender="system", project=proj, title=title,
                     kind="task_summary", report_to=eff_rt, event_key=ek, **anchor,
                 )
                 for it in items:
-                    self.tasks.mark_batch_notified(it["bid"])
+                    self.tasks.mark_batch_notified(it["bid"], task_ids=[t["id"] for t in it["tasks"] if t.get("id")])
                     for t in it["tasks"]:
                         if t.get("worktree"):
                             if not t.get("commit") and not t.get("commits"):
@@ -2733,18 +2800,126 @@ class Kernel:
             self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
         if is_batched:
-            reply_target = lt.get("batch_reply_target")
+            valid_ids = [str(it.get("id") or "") for it in batched if it.get("id")]
+            seg_replies = _extract_batch_letter_replies(cleaned, valid_ids) if outcome.get("ok") else {}
+            if seg_replies:
+                for it in batched:
+                    it_id = str(it.get("id") or "")
+                    it_rt = str(it.get("reply_target") or "").strip()
+                    if not it_rt:
+                        continue
+                    if it_id not in seg_replies:
+                        logging.warning("合并批次分段回传遗漏信件 %s，按原归属 %s 发兜底通知（角色=%s，主信=%s）", it_id, it_rt, rn, lt["id"])
+                        fb_body = f"本批合并处理结果未单独包含信件 {it_id} 的分段结论，为防跨事项串话题，请核查主信件 {lt['id']} 或按需重试。"
+                        if it_rt == "user":
+                            self._send_letter_reply(it, self._sign_reply(rn, it, outcome, fb_body, action_tag="纯告知", meta_topic=it.get("title") or "", has_pending_children=any_children))
+                        else:
+                            tgt = self.roles.get_role(it_rt) or self.roles.get_lead()
+                            self.mailbox.enqueue(
+                                tgt["name"], f"【{rn} 批次待核对】（原信件：{it_id}）\n\n{fb_body}", sender=rn,
+                                project=it.get("project"),
+                                title=it.get("title"),
+                                kind="result",
+                                report_to=None if tgt.get("lead") else self.roles.get_lead()["name"],
+                                **_reply_anchor(it),
+                            )
+                        continue
+                    it_act, it_topic, it_body = _parse_meta_and_classify(
+                        seg_replies[it_id], has_pending_children=(pending_children and it_id == lt["id"]), is_result_letter=(it.get("kind") == "result")
+                    )
+                    if _is_no_reply(it_body):
+                        continue
+                    if it_rt == "user":
+                        if it.get("kind") == "task_summary" and pending_children and it_id == lt["id"] and outcome.get("ok") and it_act != "需决策":
+                            continue
+                        self._send_letter_reply(it, self._sign_reply(rn, it, outcome, it_body, action_tag=it_act, meta_topic=it_topic, has_pending_children=(any_children and it_id == lt["id"])))
+                        continue
+                    tgt = self.roles.get_role(it_rt) or self.roles.get_lead()
+                    if tgt["name"] in explicit_targets and it_id == lt["id"]:
+                        continue
+                    if pending_children and it_id == lt["id"] and outcome.get("ok") and it_act != "需决策":
+                        continue
+                    self.mailbox.enqueue(
+                        tgt["name"], f"【{rn} 交付结果】（原信件：{it_id}）\n\n{it_body}", sender=rn,
+                        project=it.get("project"),
+                        title=it_topic or it.get("title"),
+                        kind="result",
+                        report_to=None if tgt.get("lead") else self.roles.get_lead()["name"],
+                        **_reply_anchor(it),
+                    )
+                return
+            routed_items = [it for it in batched if str(it.get("reply_target") or "").strip()]
+            if not routed_items:
+                return
+            route_groups = {}
+            for it in routed_items:
+                rkey = (
+                    str(it["reply_target"]).strip(),
+                    str(it.get("reply_chat_id") or "").strip(),
+                    str(it.get("reply_to") or "").strip(),
+                    bool(it.get("reply_in_thread", False)),
+                    bool(it.get("is_team", False)),
+                )
+                route_groups.setdefault(rkey, []).append(it)
+            if len(route_groups) > 1:
+                if not outcome.get("ok"):
+                    for rkey, grp_items in route_groups.items():
+                        it_rt = rkey[0]
+                        anc_it = grp_items[0]
+                        c_ids = ", ".join(str(x.get("id") or "") for x in grp_items if x.get("id")) or lt["id"]
+                        if it_rt == "user":
+                            self._send_letter_reply(anc_it, self._sign_reply(rn, anc_it, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
+                        else:
+                            tgt = self.roles.get_role(it_rt) or self.roles.get_lead()
+                            self.mailbox.enqueue(
+                                tgt["name"], f"【{rn} 交付结果】（原信件：{c_ids}）\n\n{body_clean}", sender=rn,
+                                project=anc_it.get("project"),
+                                title=meta_topic or anc_it.get("title"),
+                                kind="result",
+                                report_to=None if tgt.get("lead") else self.roles.get_lead()["name"],
+                                **_reply_anchor(anc_it),
+                            )
+                    return
+                logging.warning(
+                    "合并批次含 %d 个不同回传归属且模型未分段，逐归属发中性待核对通知防串话题（角色=%s，主信=%s）",
+                    len(route_groups), rn, lt["id"],
+                )
+                for rkey, grp_items in route_groups.items():
+                    it_rt = rkey[0]
+                    anc_it = grp_items[0]
+                    c_ids = ", ".join(str(x.get("id") or "") for x in grp_items if x.get("id")) or lt["id"]
+                    warn_body = f"本批合并处理结果未按信件编号分段，为防跨事项串话题，已暂缓自动回传混合正文，请核查原信件 {lt['id']}。"
+                    if it_rt == "user":
+                        self._send_letter_reply(anc_it, self._sign_reply(rn, anc_it, outcome, warn_body, action_tag="纯告知", meta_topic=anc_it.get("title") or "", has_pending_children=any_children))
+                    else:
+                        tgt = self.roles.get_role(it_rt) or self.roles.get_lead()
+                        self.mailbox.enqueue(
+                            tgt["name"], f"【{rn} 批次待核对】（原信件：{c_ids}）\n\n{warn_body}", sender=rn,
+                            project=anc_it.get("project"),
+                            title=anc_it.get("title"),
+                            kind="result",
+                            report_to=None if tgt.get("lead") else self.roles.get_lead()["name"],
+                            **_reply_anchor(anc_it),
+                        )
+                return
+            chosen_items = routed_items
+            anchor_item = chosen_items[0]
+            reply_target = str(anchor_item["reply_target"]).strip()
+            anchor_src = anchor_item
+            covered_ids = ", ".join(str(it.get("id") or "") for it in chosen_items if it.get("id")) or lt["id"]
         else:
             if lt.get("kind") == "routine" and not lt.get("report_to"):
                 return
             reply_target = lt.get("report_to") if lt.get("kind") in ("result", "task_summary", "job_result") else lt.get("from")
+            anchor_src = lt
+            covered_ids = lt["id"]
         if not reply_target:
             return
         if reply_target == "user":
             if lt.get("kind") == "task_summary" and pending_children and outcome.get("ok") and action_tag != "需决策":
                 logging.info("直呼部门内部自审中间轮次静默续跑（角色=%s，信件=%s）", rn, lt["id"])
                 return
-            self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
+            self._send_letter_reply(anchor_src, self._sign_reply(rn, anchor_src, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
         tgt = self.roles.get_role(reply_target) or self.roles.get_lead()
         if tgt["name"] in explicit_targets:
@@ -2753,10 +2928,10 @@ class Kernel:
         if pending_children and outcome.get("ok") and action_tag != "需决策":
             logging.info("部门子任务会话尚未全部结束，等待汇总后统一交回 %s（角色=%s，信件=%s）", tgt["name"], rn, lt["id"])
             return
-        eff_title = meta_topic or lt.get("title")
-        self.mailbox.enqueue(tgt["name"], f"【{rn} 交付结果】（原信件：{lt['id']}）\n\n{body_clean}", sender=rn,
-                             project=lt.get("project"), title=eff_title, kind="result",
-                             report_to=None if tgt.get("lead") else self.roles.get_lead()["name"], **_reply_anchor(lt))
+        eff_title = meta_topic or anchor_src.get("title") or lt.get("title")
+        self.mailbox.enqueue(tgt["name"], f"【{rn} 交付结果】（原信件：{covered_ids}）\n\n{body_clean}", sender=rn,
+                             project=anchor_src.get("project") or lt.get("project"), title=eff_title, kind="result",
+                             report_to=None if tgt.get("lead") else self.roles.get_lead()["name"], **_reply_anchor(anchor_src))
 
     def drain_completions(self):
         while True:
@@ -2818,7 +2993,11 @@ class Kernel:
             while not self.stop_event.is_set():
                 self.wake_event.clear()
                 self.step()
-                self.wake_event.wait(timeout=min(self._next_task_coalesce_timeout(5.0), self.jobs.next_timer_timeout(5.0)))
+                self.wake_event.wait(timeout=min(
+                    self._next_task_coalesce_timeout(5.0),
+                    self._next_mailbox_coalesce_timeout(5.0),
+                    self.jobs.next_timer_timeout(5.0),
+                ))
         finally:
             self.stop()
             for sig, prev in prior.items():

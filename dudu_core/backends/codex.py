@@ -5,7 +5,8 @@ from ..config import get_setting
 from ..paths import socket_path
 from ..permissions import codex_sandbox_settings
 from . import (
-    EMPTY_REPLY_TEXT, child_env, classify_error, exec_backend, extract_usage,
+    EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, budget_exceeded_result,
+    child_env, classify_error, exec_backend, extract_usage,
     fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects,
 )
 
@@ -43,19 +44,26 @@ def resolve_effort(effort=None, cfg=None):
 
 
 def codex_tool_activity(clock=None):
-    running = {}
+    running, seen_keys = {}, set()
 
     def observe(frame):
         item = frame.get("item") if isinstance(frame, dict) else None
         if isinstance(item, dict) and item.get("type") in CODEX_TOOL_ITEM_TYPES:
-            key = item.get("id") or item["type"]
+            key = item.get("id") or f"{item['type']}:{observe.step_count + 1}"
             if frame.get("type") == "item.completed" or item.get("status") in _CODEX_ITEM_DONE_STATUSES:
                 running.pop(key, None)
             elif frame.get("type") in ("item.started", "item.updated"):
+                if item.get("id"):
+                    if item["id"] not in seen_keys:
+                        seen_keys.add(item["id"])
+                        observe.step_count += 1
+                elif frame.get("type") == "item.started":
+                    observe.step_count += 1
                 running.setdefault(key, {"since": float((clock or time.monotonic)()), "type": item["type"]})
         return bool(running)
 
     observe.running = running
+    observe.step_count = 0
     return observe
 
 
@@ -78,6 +86,14 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
     )
     reply = (item.get("text") or "").strip() if isinstance(item, dict) else ""
 
+    if returncode in (STEP_BUDGET_EXIT_CODE, SOFT_TIMEOUT_EXIT_CODE):
+        tool_cnt = sum(
+            1 for f in frames
+            if f.get("type") == "item.started" and isinstance(f.get("item"), dict) and f["item"].get("type") in CODEX_TOOL_ITEM_TYPES
+        )
+        partial = reply or (f"已执行 {tool_cnt} 步工具调用" if tool_cnt else "")
+        reason = "超出任务工具调用步数预算，已优雅中止" if returncode == STEP_BUDGET_EXIT_CODE else "达到任务软超时预算，已优雅中止"
+        return budget_exceeded_result(reason, partial_text=partial, session=actual_session, model=model, usage=usage, code=returncode)
     if returncode == 0 and terminal.get("type") == "turn.completed":
         return ok_result(reply or EMPTY_REPLY_TEXT, session=actual_session, model=model, usage=usage)
 
@@ -118,7 +134,8 @@ def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=N
         idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, network=None, tool_read_dirs=(), tool_state_dirs=(),
         read_only=False, state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
-        cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None):
+        cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
+        max_tool_steps=None, soft_timeout=None):
     resolved_model = resolve_model(model=model, cfg=cfg)
     resolved_effort = resolve_effort(effort=effort, cfg=cfg)
     binary = resolve_binary(cfg)
@@ -143,4 +160,5 @@ def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=N
         frame_activity=codex_tool_activity(clock=clock), parse_fn=parse_output,
         session=session, model=resolved_model, clock=clock, stop_event=stop_event,
         cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
+        max_tool_steps=max_tool_steps, soft_timeout=soft_timeout,
     )

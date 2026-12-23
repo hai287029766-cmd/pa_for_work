@@ -36,6 +36,18 @@ def _letter_tier(letter, lead_name="主理"):
     return 3
 
 
+def effective_letter_tier(letter, *, lead_name="主理", now=None, aging_promote_seconds=60):
+    """计算含防饿死提权（aging）的有效优先级：task_summary/result 排队满阈值提权至 tier=1，仍次于 user(0)。"""
+    base = _letter_tier(letter, lead_name=lead_name)
+    if base < 2:
+        return base
+    kind = str(letter.get("kind") or "task")
+    promote_s = int(aging_promote_seconds or 0)
+    if promote_s > 0 and now is not None and kind in ("task_summary", "result", "job_result"):
+        created = float(letter.get("created") or 0.0)
+        if created > 0.0 and (float(now) - created) >= float(promote_s):
+            return 1
+    return base
 def _is_batchable_internal(letter):
     return (
         letter.get("from") != "user"
@@ -111,9 +123,13 @@ class Mailbox:
         return next(((p, d) for p, d in self._iter_done_unlocked(role_name, newest_first=True) if d.get("id") == letter_id), (None, None))
 
     @staticmethod
-    def _priority_key(item, lead_name="主理"):
+    def _priority_key(item, lead_name="主理", *, now=None, aging_promote_seconds=60):
         p, l = item
-        return (_letter_tier(l, lead_name=lead_name), float(l.get("created") or 0.0), p.name)
+        return (
+            effective_letter_tier(l, lead_name=lead_name, now=now, aging_promote_seconds=aging_promote_seconds),
+            float(l.get("created") or 0.0),
+            p.name,
+        )
 
     def _prune_events_unlocked(self, now):
         seen = read_json(self.events_path, {})
@@ -233,14 +249,19 @@ class Mailbox:
             atomic_json(self.role_dir(trole) / f"{int(now * 1000):013d}-{seq:04d}-{short}.json", letter)
         return copy.deepcopy(letter)
 
-    def list_letters(self, role_name, *, statuses=None, lead_name="主理"):
+    def list_letters(self, role_name, *, statuses=None, lead_name="主理", aging_promote_seconds=60):
         allowed = set(statuses) if statuses is not None else None
         need_done = allowed is None or not allowed.issubset(ACTIVE_STATUSES)
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name) + (self._iter_done_unlocked(role_name) if need_done else [])
         if allowed is not None:
             items = [(p, d) for p, d in items if d.get("status") in allowed]
-        items.sort(key=(lambda x: self._priority_key(x, lead_name=lead_name)) if allowed == {"queued"} else (lambda x: (float(x[1].get("created") or 0.0), x[0].name)))
+        now_ts = float(self.clock())
+        items.sort(
+            key=(lambda x: self._priority_key(x, lead_name=lead_name, now=now_ts, aging_promote_seconds=aging_promote_seconds))
+            if allowed == {"queued"}
+            else (lambda x: (float(x[1].get("created") or 0.0), x[0].name))
+        )
         return [copy.deepcopy(d) for _, d in items]
 
     def recent_finished(self, role_name, *, limit=5):
@@ -265,12 +286,58 @@ class Mailbox:
             _, data = self._find_unlocked(role_name, letter_id, include_done=True)
             return copy.deepcopy(data) if data else None
 
-    def role_snapshot(self, role_name, *, lead_name="主理"):
+    def role_snapshot(self, role_name, *, lead_name="主理", aging_promote_seconds=60):
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name)
+        now_ts = float(self.clock())
         running = next((copy.deepcopy(d) for _, d in items if d.get("status") == "running" and not d.get("bundled_into")), None)
-        queued = sorted(((p, d) for p, d in items if d.get("status") == "queued"), key=lambda x: self._priority_key(x, lead_name=lead_name))
+        queued = sorted(
+            ((p, d) for p, d in items if d.get("status") == "queued"),
+            key=lambda x: self._priority_key(x, lead_name=lead_name, now=now_ts, aging_promote_seconds=aging_promote_seconds),
+        )
         return running, [copy.deepcopy(d) for _, d in queued]
+
+    def peek_batch_wait(self, role_name, *, lead_name="主理", now=None, aging_promote_seconds=60,
+                        coalesce_seconds=15, max_letters=6):
+        """判断角色队首是否为未满短窗的低优先级内部信；返回仍需等待的秒数（None 表示可立即领取）。"""
+        coal_s = float(coalesce_seconds or 0.0)
+        if coal_s <= 0.0:
+            return None
+        lim_n = max(1, int(max_letters or 1))
+        if lim_n <= 1:
+            return None
+        now_ts = float(self.clock() if now is None else now)
+        aging_s = int(aging_promote_seconds or 0)
+        with file_lock(self.lock_path, exclusive=False):
+            items = self._iter_active_unlocked(role_name)
+        running = [d for _, d in items if d.get("status") == "running"]
+        if running:
+            return None
+        queued = sorted(
+            ((p, d) for p, d in items if d.get("status") == "queued"),
+            key=lambda x: self._priority_key(x, lead_name=lead_name, now=now_ts, aging_promote_seconds=aging_s),
+        )
+        if not queued:
+            return None
+        l1 = queued[0][1]
+        if l1.get("is_social") or not _is_batchable_internal(l1):
+            return None
+        if effective_letter_tier(l1, lead_name=lead_name, now=now_ts, aging_promote_seconds=aging_s) < 2:
+            return None
+        is_rt1 = l1.get("kind") == "routine"
+        batchable = [lc for _, lc in queued if _is_batchable_internal(lc) and (lc.get("kind") == "routine") == is_rt1]
+        if len(batchable) >= lim_n:
+            return None
+        created = min(float(lc.get("created") or now_ts) for lc in batchable)
+        rem = coal_s - max(0.0, now_ts - created)
+        if rem <= 0.0:
+            return None
+        if aging_s > 0 and str(l1.get("kind") or "") in ("task_summary", "result", "job_result") and created > 0.0:
+            age_rem = float(aging_s) - max(0.0, now_ts - created)
+            if age_rem <= 0.0:
+                return None
+            rem = min(rem, age_rem)
+        return rem
 
     def running_count(self, role_name):
         with file_lock(self.lock_path, exclusive=False):
@@ -282,22 +349,23 @@ class Mailbox:
         )
 
     def claim_next_batch(self, role_name, run_id=None, *, max_letters=6, max_chars=15000,
-                         lead_name="主理", is_lead=False, allow_parallel_social=False):
+                         lead_name="主理", is_lead=False, allow_parallel_social=False,
+                         aging_promote_seconds=60, relaxed_internal=False):
         lim_n = max(1, int(max_letters or 1))
         lim_c = max(0, int(max_chars or 0))
         with file_lock(self.lock_path, exclusive=True):
+            now = float(self.clock())
             items = self._iter_active_unlocked(role_name)
             running = [d for _, d in items if d.get("status") == "running"]
             if running and not (allow_parallel_social and all(d.get("is_social") for d in running)):
                 return None
             queued = sorted(
                 ((p, d) for p, d in items if d.get("status") == "queued" and (not running or d.get("is_social"))),
-                key=lambda x: self._priority_key(x, lead_name=lead_name),
+                key=lambda x: self._priority_key(x, lead_name=lead_name, now=now, aging_promote_seconds=aging_promote_seconds),
             )
             if not queued:
                 return None
             p1, l1 = queued[0]
-            now = float(self.clock())
             selected = [(p1, l1)]
             resolved_rt = None if is_lead else _eff_reply_target(l1, lead_name=lead_name)
             if lim_n > 1 and not running and _is_batchable_internal(l1):
@@ -310,24 +378,42 @@ class Mailbox:
                     if len(selected) >= lim_n:
                         break
                     src = str(lc.get("from") or "")
-                    if (
-                        src in blocked_senders
-                        or not _is_batchable_internal(lc)
-                        or _anchor_key(lc) != anchor1
-                        or _letter_tier(lc, lead_name=lead_name) != tier1
-                        or (lc.get("kind") == "routine") != is_rt1
-                    ):
-                        if src:
+                    if not _is_batchable_internal(lc):
+                        if not relaxed_internal and src:
                             blocked_senders.add(src)
                         continue
-                    cand_rt = None if is_lead else _eff_reply_target(lc, lead_name=lead_name)
-                    if not is_lead and cand_rt != resolved_rt:
-                        if src:
-                            blocked_senders.add(src)
-                        continue
+                    if relaxed_internal:
+                        if bool(lc.get("is_team")) != bool(l1.get("is_team")):
+                            continue
+                        if (lc.get("kind") == "routine") != is_rt1:
+                            continue
+                        cand_anchor = _anchor_key(lc)
+                        if is_lead:
+                            if cand_anchor != anchor1:
+                                continue
+                        elif is_rt1:
+                            if cand_anchor != anchor1:
+                                continue
+                            if _eff_reply_target(lc, lead_name=lead_name) != resolved_rt:
+                                continue
+                    else:
+                        if (
+                            src in blocked_senders
+                            or _anchor_key(lc) != anchor1
+                            or _letter_tier(lc, lead_name=lead_name) != tier1
+                            or (lc.get("kind") == "routine") != is_rt1
+                        ):
+                            if src:
+                                blocked_senders.add(src)
+                            continue
+                        cand_rt = None if is_lead else _eff_reply_target(lc, lead_name=lead_name)
+                        if not is_lead and cand_rt != resolved_rt:
+                            if src:
+                                blocked_senders.add(src)
+                            continue
                     cand_len = len(str(lc.get("text") or ""))
                     if lim_c > 0 and (total_chars + cand_len) > lim_c:
-                        if src:
+                        if not relaxed_internal and src:
                             blocked_senders.add(src)
                         continue
                     selected.append((pc, lc))
@@ -342,13 +428,25 @@ class Mailbox:
             batched_ids = [lc["id"] for _, lc in selected[1:]]
             bundled_meta = [
                 {
-                    "id": lc["id"], "from": lc.get("from") or "", "kind": lc.get("kind") or "task",
-                    "title": lc.get("title") or "", "project": lc.get("project"),
-                    "created": float(lc.get("created") or 0.0), "text": str(lc.get("text") or ""),
+                    "id": lc["id"],
+                    "from": lc.get("from") or "",
+                    "kind": lc.get("kind") or "task",
+                    "report_to": lc.get("report_to"),
+                    "reply_target": None if is_lead else _eff_reply_target(lc, lead_name=lead_name),
+                    "reply_chat_id": str(lc.get("reply_chat_id") or "").strip(),
+                    "reply_to": str(lc.get("reply_to") or "").strip(),
+                    "reply_in_thread": bool(lc.get("reply_in_thread", False)),
+                    "is_team": bool(lc.get("is_team", False)),
+                    "title": lc.get("title") or "",
+                    "project": lc.get("project"),
+                    "created": float(lc.get("created") or 0.0),
+                    "text": str(lc.get("text") or ""),
                     "superseded_count": int(lc.get("superseded_count") or 0),
                 }
                 for _, lc in selected
             ]
+            if not is_lead and not resolved_rt:
+                resolved_rt = next((m["reply_target"] for m in bundled_meta if m.get("reply_target")), None)
             for pc, lc in selected[1:]:
                 cruns = list(lc.get("runs") or [])
                 if run_id and run_id not in cruns:

@@ -112,6 +112,7 @@ class TestInstallTool(IsolatedDuduTestCase):
         self.assertEqual(parsed["ProgramArguments"], [str(self.fake_node), str(ROOT / "tools/launcher.mjs")])
         self.assertIs(parsed["KeepAlive"], True)
         self.assertIs(parsed["RunAtLoad"], True)
+        self.assertEqual(parsed["ProcessType"], "Interactive")
         self.assertTrue(parsed["StandardOutPath"].startswith(str(self.state_dir)))
         self.assertTrue(parsed["StandardErrorPath"].startswith(str(self.state_dir)))
         self.assertEqual(parsed["EnvironmentVariables"]["DUDU_CONFIG"], str(self.config_path))

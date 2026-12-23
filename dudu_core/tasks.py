@@ -3,6 +3,8 @@ import copy
 import datetime as dt
 import itertools
 import os
+import re
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -10,9 +12,22 @@ from pathlib import Path
 from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_backend
 from .config import DEFAULT_CONFIG, get_setting, knowledge_dir, load_config
 from .paths import atomic_json, file_lock, fmt_bj, read_json, state_dir, tasks_root
-from .permissions import resolved
+from .permissions import is_under, protected_paths, resolved
 from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode
 from .worktree import prepare_worktree
+
+_TASK_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/@?=&-])((?:~/|/(?:Users|private|etc|var|opt|Volumes|tmp|System|Library)/)[^\s\"'`,;；，。！？()（）\[\]{}<>*]+)"
+)
+_NEGATED_CTX_RE = re.compile(
+    r"(?:禁止|严禁|不要|不得|切勿|不可|跳过|排除|不读|不碰|请勿|无需访问|不访问|避免|忽略|"
+    r"\bdo\s+not\b|\bdon't\b|\bnever\b|\bavoid\b|\bexclude\b|\bskip\b|\bwithout\b|\bignore\b)",
+    re.I,
+)
+_REVIEW_DISCUSS_RE = re.compile(
+    r"(?:拦截逻辑|校验逻辑|权限规则|审查|review|代码评审|单元测试|单测|diff\b|源码分析)",
+    re.I,
+)
 
 TASK_BACKENDS = ("codex", "gemini", "claude", "deepseek")
 VALID_TASK_TIERS = ("light", "standard", "heavy")
@@ -136,6 +151,105 @@ def resolve_task_spec(backend, *, tier="", model="", effort="", cfg=None, allow_
     }
 
 
+def resolve_task_budget(task, cfg):
+    """解析一次性任务的 (max_tool_steps, soft_timeout_seconds)，优先取当前档位配置。"""
+    tcfg = cfg.get("tasks") if isinstance(cfg, dict) and isinstance(cfg.get("tasks"), dict) else {}
+    def_tcfg = DEFAULT_CONFIG.get("tasks") or {}
+    tier_name = str(task.get("effective_tier") or task.get("tier") or "").strip().lower()
+    tiers_map = tcfg.get("tiers") if isinstance(tcfg.get("tiers"), dict) else {}
+    t_entry = tiers_map.get(tier_name) if (tier_name and isinstance(tiers_map.get(tier_name), dict)) else {}
+    def_tier_entry = ((def_tcfg.get("tiers") or {}).get(tier_name) or {}) if tier_name else {}
+
+    def _pick(key):
+        if key in t_entry and type(t_entry.get(key)) is int and t_entry[key] >= 0:
+            return int(t_entry[key])
+        if key in tcfg and type(tcfg.get(key)) is int and tcfg[key] >= 0:
+            return int(tcfg[key])
+        if key in def_tier_entry and type(def_tier_entry.get(key)) is int:
+            return int(def_tier_entry[key])
+        return int(def_tcfg.get(key) or 0)
+
+    return _pick("max_tool_steps"), _pick("soft_timeout_seconds")
+
+
+def preflight_task_access(task, *, cfg=None, state_base=None, config_override=None):
+    """启动任务 CLI 前执行最小路径与权限预检；命中硬拦截或无读取权限时立即返回 (False, 原因)。"""
+    w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    repo = task.get("repo")
+    if repo:
+        rp = Path(str(repo)).expanduser()
+        r_abs, r_res = rp.absolute(), resolved(rp)
+        if is_under(r_res, r_den) or is_under(r_abs, r_den):
+            return False, f"任务代码仓受安全策略保护禁止访问（{repo}）"
+        try:
+            st = os.stat(rp)
+        except PermissionError:
+            return False, f"任务代码仓无访问权限（{repo}）"
+        except OSError as exc:
+            return False, f"任务代码仓不可访问（{repo}：{exc.strerror or type(exc).__name__}）"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"任务代码仓路径不是目录（{repo}）"
+        if not os.access(rp, os.R_OK | os.X_OK):
+            return False, f"任务代码仓缺少读取或进入权限（{repo}）"
+
+    w_targets = []
+    if task.get("work_dir"):
+        w_targets.append(("工作目录", str(task["work_dir"])))
+    for wr in (task.get("writable_roots") or ()):
+        if wr and str(wr) != str(task.get("work_dir") or ""):
+            w_targets.append(("可写目录", str(wr)))
+    for label, raw_w in w_targets:
+        wp = Path(raw_w).expanduser()
+        w_abs, w_res = wp.absolute(), resolved(wp)
+        if is_under(w_res, r_den) or is_under(w_abs, r_den):
+            return False, f"任务{label}受安全策略保护禁止访问（{raw_w}）"
+        in_w_den = is_under(w_res, w_den) or is_under(w_abs, w_den)
+        try:
+            st = os.stat(wp)
+        except PermissionError:
+            return False, f"任务{label}无访问权限（{raw_w}）"
+        except OSError as exc:
+            return False, f"任务{label}不可访问（{raw_w}：{exc.strerror or type(exc).__name__}）"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"任务{label}不是目录（{raw_w}）"
+        if in_w_den:
+            if not os.access(wp, os.R_OK | os.X_OK):
+                return False, f"任务{label}缺少读取权限（{raw_w}）"
+            continue
+        if not os.access(wp, os.R_OK | os.W_OK | os.X_OK):
+            return False, f"任务{label}缺少读写权限（{raw_w}）"
+
+    text = str(task.get("text") or "")
+    is_review_discuss = bool(_REVIEW_DISCUSS_RE.search(text))
+    seen_checked = set()
+    for m in _TASK_PATH_RE.finditer(text):
+        prefix = text[max(0, m.start() - 80):m.start()]
+        line_prefix = prefix.rsplit("\n", 1)[-1]
+        is_negated = bool(_NEGATED_CTX_RE.search(line_prefix)) or bool(
+            re.match(r"^\s*[-*•\d.]+\s*$", line_prefix)
+            and _NEGATED_CTX_RE.search(prefix)
+        )
+        raw_tok = m.group(1).rstrip(".,:;!?）)]}、。*")
+        if not raw_tok or raw_tok in seen_checked:
+            continue
+        seen_checked.add(raw_tok)
+        cp = Path(raw_tok).expanduser()
+        c_abs, c_res = cp.absolute(), resolved(cp)
+        if not is_negated and not is_review_discuss and (is_under(c_res, r_den) or is_under(c_abs, r_den)):
+            return False, f"任务目标路径受安全策略保护禁止访问（{raw_tok}）"
+        if is_negated:
+            continue
+        try:
+            os.stat(cp)
+        except PermissionError:
+            return False, f"任务目标路径无读取权限（{raw_tok}）"
+        except OSError:
+            continue
+        if not os.access(cp, os.R_OK):
+            return False, f"任务目标路径无读取权限（{raw_tok}）"
+    return True, ""
+
+
 def _validate_project(project):
     if project is None or not (raw := str(project).strip()):
         return None
@@ -206,7 +320,7 @@ class TaskStore:
 
     def create(self, *, owner_role, backend, text, batch_id=None, parent_letter_id=None,
                report_to=None, repo=None, project=None, title=None, tier="", model="", effort="",
-               mutex_groups=None, mutex_mode="exclusive", gate=None):
+               mutex_groups=None, mutex_mode="exclusive", gate=None, notify_each=None):
         if (cb := str(backend or "").strip().lower()) not in TASK_BACKENDS:
             raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
         if not (body := str(text or "").strip()):
@@ -222,6 +336,7 @@ class TaskStore:
         if pobj is not None:
             cproj = pobj["id"]
         cfg, now, seq, short = load_config(self.config_override), float(self.clock()), next(_TASK_SEQ), uuid.uuid4().hex[:8]
+        eff_notify_each = bool(get_setting("tasks.notify_each", False, config=cfg)) if notify_each is None else bool(notify_each)
         spec = resolve_task_spec(cb, tier=tier, model=model, effort=effort, cfg=cfg)
         tid = f"t-{dt.datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}"
 
@@ -271,6 +386,7 @@ class TaskStore:
             "text": body, "status": "queued", "created": now, "started_at": None, "finished_at": None,
             "session": None, "stall_count": 0, "runs": [], "result": None, "error": None,
             "commit": None, "commits": [], "diff_stat": "", "batch_notified": False,
+            **({"notify_each": True} if eff_notify_each else {}),
             **({"mutex_groups": norm_mg, "mutex_mode": norm_mm} if norm_mg else {}),
             **({"gate": norm_gate} if norm_gate else {}),
         }
@@ -384,8 +500,17 @@ class TaskStore:
                          commits=list(git_info.get("commits") or []), diff_stat=str(git_info.get("diff_stat") or ""))
         return self._mutate(task_id, _apply)
 
-    def fail(self, task_id, error_text):
-        return self._mutate(task_id, lambda t: t.get("status") != "cancelled" and t.update(status="failed", error=str(error_text or ""), finished_at=float(self.clock())))
+    def fail(self, task_id, error_text, *, partial_result=None, git_info=None):
+        def _apply(t):
+            if t.get("status") == "cancelled":
+                return
+            t.update(status="failed", error=str(error_text or ""), finished_at=float(self.clock()))
+            if partial_result is not None and str(partial_result).strip():
+                t["partial_result"] = str(partial_result).strip()
+            if isinstance(git_info, dict):
+                t.update(branch=git_info.get("branch") or t.get("branch"), commit=git_info.get("commit"),
+                         commits=list(git_info.get("commits") or []), diff_stat=str(git_info.get("diff_stat") or ""))
+        return self._mutate(task_id, _apply)
 
     def cancel(self, task_id):
         with file_lock(self.lock_path, exclusive=True):
@@ -408,28 +533,44 @@ class TaskStore:
                     grouped.setdefault(d["batch_id"], []).append(copy.deepcopy(d))
         for bid, tasks in grouped.items():
             tasks.sort(key=lambda d: (float(d.get("created") or 0.0), d["id"]))
-            if not all(t.get("status") in TERMINAL_STATUSES for t in tasks):
-                continue
-            if pid := next((t.get("parent_letter_id") for t in tasks if t.get("parent_letter_id")), None):
+            streaming = any(t.get("notify_each") for t in tasks)
+            term_tasks = [t for t in tasks if t.get("status") in TERMINAL_STATUSES]
+            if streaming:
+                if not term_tasks:
+                    continue
+                pending_sib = len(tasks) - len(term_tasks)
+                out_tasks = [{**t, "_streaming_batch": True, "_pending_siblings": pending_sib} for t in term_tasks]
+            else:
+                if len(term_tasks) != len(tasks):
+                    continue
+                out_tasks = tasks
+            if pid := next((t.get("parent_letter_id") for t in out_tasks if t.get("parent_letter_id")), None):
                 if pid in active_set:
                     continue
                 if mailbox is not None and (pl := mailbox.find_any(pid)[1]) is not None and pl.get("status") in ACTIVE_STATUSES:
                     continue
-            ready.append((bid, tasks[0]["owner_role"], next((t.get("report_to") for t in tasks if t.get("report_to")), None),
-                          next((t.get("project") for t in tasks if t.get("project")), None), tasks))
+            ready.append((bid, out_tasks[0]["owner_role"], next((t.get("report_to") for t in out_tasks if t.get("report_to")), None),
+                          next((t.get("project") for t in out_tasks if t.get("project")), None), out_tasks))
         return ready
 
-    def mark_batch_notified(self, batch_id):
+    def mark_batch_notified(self, batch_id, *, task_ids=None):
+        allow_ids = {str(x) for x in task_ids} if task_ids is not None else None
         with file_lock(self.lock_path, exclusive=True):
             for p, t in self._iter_active_unlocked():
                 if t.get("batch_id") == batch_id and not t.get("batch_notified"):
+                    if allow_ids is not None and str(t.get("id") or "") not in allow_ids:
+                        continue
                     upd = dict(t, batch_notified=True)
                     self._archive_file_unlocked(p, upd) if upd.get("status") in TERMINAL_STATUSES else atomic_json(p, upd)
 
 
 def format_batch_summary(batch_id, tasks):
     cnt = lambda st: sum(1 for t in tasks if t.get("status") == st)
-    lines = [f"【任务会话全部结束汇总】（批次：{batch_id}｜共 {len(tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}）"]
+    pending_sib = max((int(t.get("_pending_siblings") or 0) for t in tasks), default=0)
+    if pending_sib > 0:
+        lines = [f"【任务会话阶段流式回执】（批次：{batch_id}｜本次结束 {len(tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}｜同批另有 {pending_sib} 项仍在运行）"]
+    else:
+        lines = [f"【任务会话全部结束汇总】（批次：{batch_id}｜共 {len(tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}）"]
     labels = {"done": "完成", "failed": "失败", "cancelled": "已取消"}
     for idx, t in enumerate(tasks, 1):
         title = f"「{t['title']}」" if t.get("title") else ""
@@ -440,7 +581,12 @@ def format_batch_summary(batch_id, tasks):
             lines.extend([f"   - 工作树：{t['worktree']}", f"   - 分支：{t.get('branch') or '无'}", f"   - 提交号：{t['commit'] or '无新增提交'}"])
             if t.get("diff_stat"):
                 lines.append("   - diff --stat：\n     " + "\n     ".join(t["diff_stat"].splitlines()))
-        lines.append(f"   - 结论：{t.get('result') or '（空）'}" if t.get("status") == "done" else f"   - 失败原因：{t.get('error') or '未知原因'}")
+        if t.get("status") == "done":
+            lines.append(f"   - 结论：{t.get('result') or '（空）'}")
+        else:
+            lines.append(f"   - 失败原因：{t.get('error') or '未知原因'}")
+            if t.get("partial_result"):
+                lines.append(f"   - 阶段性输出：{t['partial_result']}")
     return "\n".join(lines)
 
 
@@ -453,7 +599,11 @@ def format_multi_batch_summary(batch_items):
     all_tasks = [(bid, t) for bid, ts in items for t in ts]
     cnt = lambda st: sum(1 for _, t in all_tasks if t.get("status") == st)
     bnames = ", ".join(bid for bid, _ in items)
-    lines = [f"【任务会话全部结束汇总】（短窗合并 {len(items)} 个批次：{bnames}｜共 {len(all_tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}）"]
+    pending_sib = sum(max((int(t.get("_pending_siblings") or 0) for t in ts), default=0) for _, ts in items)
+    if pending_sib > 0:
+        lines = [f"【任务会话阶段流式回执】（合并 {len(items)} 个批次：{bnames}｜本次结束 {len(all_tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}｜另有 {pending_sib} 项同批任务仍在运行）"]
+    else:
+        lines = [f"【任务会话全部结束汇总】（短窗合并 {len(items)} 个批次：{bnames}｜共 {len(all_tasks)} 项：完成 {cnt('done')}，失败 {cnt('failed')}，取消 {cnt('cancelled')}）"]
     labels = {"done": "完成", "failed": "失败", "cancelled": "已取消"}
     for idx, (bid, t) in enumerate(all_tasks, 1):
         title = f"「{t['title']}」" if t.get("title") else ""
@@ -464,5 +614,10 @@ def format_multi_batch_summary(batch_items):
             lines.extend([f"   - 工作树：{t['worktree']}", f"   - 分支：{t.get('branch') or '无'}", f"   - 提交号：{t['commit'] or '无新增提交'}"])
             if t.get("diff_stat"):
                 lines.append("   - diff --stat：\n     " + "\n     ".join(t["diff_stat"].splitlines()))
-        lines.append(f"   - 结论：{t.get('result') or '（空）'}" if t.get("status") == "done" else f"   - 失败原因：{t.get('error') or '未知原因'}")
+        if t.get("status") == "done":
+            lines.append(f"   - 结论：{t.get('result') or '（空）'}")
+        else:
+            lines.append(f"   - 失败原因：{t.get('error') or '未知原因'}")
+            if t.get("partial_result"):
+                lines.append(f"   - 阶段性输出：{t['partial_result']}")
     return "\n".join(lines)

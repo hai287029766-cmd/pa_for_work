@@ -347,6 +347,7 @@ class IsolatedDuduTestCase(unittest.TestCase):
                 "dsh": str(self.fake_bin / "fake_dsh"),
             },
             "board": {"port": 0, "enabled": True},
+            "mailbox": {"coalesce_seconds": 0},
             "max_parallel": 12,
             "stall_seconds": 1200,
             "lead": {

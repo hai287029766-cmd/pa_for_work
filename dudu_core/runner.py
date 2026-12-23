@@ -1,10 +1,12 @@
 """角色与任务会话运行器：拼提示、起底座 CLI、续会话与换代、卡住重试、备用底座切换、用量记录与崩溃接管。"""
 import itertools
 import json
+import logging
 import os
 import secrets
 import shutil
 import signal
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -18,7 +20,7 @@ from .config import get_setting, load_config, stall_seconds
 from .media import format_enriched_images_block, media_dir
 from .paths import BIN_DIR, atomic_json, fmt_bj, read_json, runs_root, state_dir
 from .projects import any_card_updated, snapshot_card_files
-from .tasks import TaskError, resolve_task_spec
+from .tasks import TaskError, preflight_task_access, resolve_task_budget, resolve_task_spec
 from .usage import record_usage
 from .worktree import collect_worktree
 
@@ -93,17 +95,48 @@ def _backend_spec(backend):
     return None, None, None
 
 
+def snapshot_doc_fingerprints(paths):
+    out = {}
+    for raw in paths or ():
+        if not raw:
+            continue
+        p = Path(raw)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        out[str(p)] = [int(st.st_mtime_ns), int(st.st_size)]
+    return out
+
+
+def _doc_unchanged(path, loaded_fps):
+    if not isinstance(loaded_fps, dict):
+        return False
+    prev = loaded_fps.get(str(path))
+    if not (isinstance(prev, (list, tuple)) and len(prev) == 2):
+        return False
+    cur = snapshot_doc_fingerprints([path]).get(str(path))
+    return cur is not None and [int(prev[0]), int(prev[1])] == cur
+
+
 def rotation_due(role, cfg):
     if not role.get("session"):
         return False
     limit = float(get_setting("context_limit_ratio", 0.7, config=cfg) or 0.7)
     max_r = int(get_setting("max_session_rounds", 20, config=cfg) or 20)
     ratio = role.get("context_ratio")
-    return (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio >= limit) or int(role.get("session_rounds") or 0) >= max_r
+    if (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio >= limit) or int(role.get("session_rounds") or 0) >= max_r:
+        return True
+    if ratio is None:
+        max_cache = int(get_setting("max_session_cache_tokens", 3800000, config=cfg) or 0)
+        if max_cache > 0 and int(role.get("session_cache_tokens") or 0) >= max_cache:
+            return True
+    return False
 
 
 def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overview="",
-                 related_projects=(), role_skills=(), registered_tools=(), cfg=None):
+                 related_projects=(), role_skills=(), registered_tools=(), cfg=None,
+                 resuming_session=False, loaded_doc_fingerprints=None):
     role_md, memory_md, handoff_md = role_paths
     if letter.get("is_social"):
         policy = letter.get("social_policy") if isinstance(letter.get("social_policy"), dict) else {}
@@ -196,26 +229,81 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
         ]) + owner_rule_block)
         return "\n\n".join(parts)
     is_ro_role = bool(role.get("read_only"))
+    use_cached_docs = bool(resuming_session and not stalled_retry and isinstance(loaded_doc_fingerprints, dict) and loaded_doc_fingerprints)
     parts = ["上一轮卡住被中断，请从中断处继续。"] if stalled_retry else []
     if is_ro_role:
-        parts.append(f"你是只读角色 {role['name']}（无状态、不可写入本地文件）。开始前读取 ROLE.md（只读）：\n- ROLE.md: {role_md}")
+        if use_cached_docs and _doc_unchanged(role_md, loaded_doc_fingerprints):
+            parts.append(f"你是只读角色 {role['name']}（无状态、不可写入本地文件）。沿用会话内已加载文档（ROLE.md 未变更，本轮无需重新读取）。")
+        else:
+            parts.append(f"你是只读角色 {role['name']}（无状态、不可写入本地文件）。开始前读取 ROLE.md（只读）：\n- ROLE.md: {role_md}")
     else:
-        parts.append(f"你是 {role['name']}。开始前依次读取 ROLE.md / MEMORY.md / HANDOFF.md（绝对路径）：\n- ROLE.md: {role_md}\n- MEMORY.md: {memory_md}\n- HANDOFF.md: {handoff_md}")
+        doc_items = (("ROLE.md", role_md), ("MEMORY.md", memory_md), ("HANDOFF.md", handoff_md))
+        if use_cached_docs:
+            changed_docs = [(lbl, pth) for lbl, pth in doc_items if not _doc_unchanged(pth, loaded_doc_fingerprints)]
+            unchanged_docs = [lbl for lbl, pth in doc_items if _doc_unchanged(pth, loaded_doc_fingerprints)]
+            if not changed_docs:
+                parts.append(
+                    f"你是 {role['name']}。沿用会话内已加载文档（ROLE.md / MEMORY.md / HANDOFF.md 未变更，本轮无需重新读取；写入记忆或交接时使用下方路径）：\n"
+                    f"- MEMORY.md: {memory_md}\n- HANDOFF.md: {handoff_md}"
+                )
+            elif unchanged_docs:
+                lines = [
+                    f"你是 {role['name']}。沿用会话内已加载的未变更文档（{' / '.join(unchanged_docs)}），仅需重新读取已变更文档：",
+                    *(f"- {lbl}: {pth}" for lbl, pth in changed_docs),
+                    *(f"- {lbl}（路径备查）: {pth}" for lbl, pth in doc_items if lbl in ("MEMORY.md", "HANDOFF.md") and lbl in unchanged_docs),
+                ]
+                parts.append("\n".join(lines))
+            else:
+                parts.append(f"你是 {role['name']}。开始前依次读取 ROLE.md / MEMORY.md / HANDOFF.md（绝对路径）：\n- ROLE.md: {role_md}\n- MEMORY.md: {memory_md}\n- HANDOFF.md: {handoff_md}")
+        else:
+            parts.append(f"你是 {role['name']}。开始前依次读取 ROLE.md / MEMORY.md / HANDOFF.md（绝对路径）：\n- ROLE.md: {role_md}\n- MEMORY.md: {memory_md}\n- HANDOFF.md: {handoff_md}")
+    all_proj_unchanged = bool(
+        use_cached_docs and related_projects
+        and all(p.get("card_path") and _doc_unchanged(p["card_path"], loaded_doc_fingerprints) for p in related_projects)
+    )
     if role.get("lead"):
         pb = [f"【项目总览】\n{(project_overview or '').strip() or '（暂无项目卡）'}"]
         if related_projects:
-            pb.extend(["本信相关项目卡路径（请按需读取）：", *(f"- {p['name']}（{p['id']}）｜PROJECT.md: {p['card_path']}｜进展流水: {p['log_path']}" for p in related_projects)])
+            p_hdr = (
+                "本信相关项目卡路径（沿用会话内已加载文档：PROJECT.md 未变更，无需重复读取；仅在回写时使用路径）："
+                if all_proj_unchanged else "本信相关项目卡路径（请按需读取）："
+            )
+            pb.extend([p_hdr, *(f"- {p['name']}（{p['id']}）｜PROJECT.md: {p['card_path']}｜进展流水: {p['log_path']}" for p in related_projects)])
         parts.append("\n".join(pb))
     elif related_projects:
-        parts.append("\n".join(["【所挂项目卡路径】（开始前请读取相关 PROJECT.md）：", *(f"- {p['name']}（{p['id']}）｜PROJECT.md: {p['card_path']}｜进展流水: {p['log_path']}" for p in related_projects)]))
+        p_hdr = (
+            "【所挂项目卡路径】（沿用会话内已加载文档：PROJECT.md 未变更，无需重复读取；仅在回写进度时使用下方路径）："
+            if all_proj_unchanged else "【所挂项目卡路径】（开始前请读取相关 PROJECT.md）："
+        )
+        parts.append("\n".join([p_hdr, *(f"- {p['name']}（{p['id']}）｜PROJECT.md: {p['card_path']}｜进展流水: {p['log_path']}" for p in related_projects)]))
     if role_skills:
         parts.append("\n".join(["【本角色技能】（按需先读对应 SKILL.md）：", *(f"- {s['name']}: {s['path'] or '（尚未在 skills.json 登记路径）'}" for s in role_skills)]))
 
     batched = list(letter.get("batched_letters") or ())
     if len(batched) > 1:
-        b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"]
+        distinct_routes = {
+            (
+                str(it.get("reply_target") or "").strip(),
+                str(it.get("reply_chat_id") or "").strip(),
+                str(it.get("reply_to") or "").strip(),
+                bool(it.get("reply_in_thread", False)),
+            )
+            for it in batched
+            if str(it.get("reply_target") or "").strip()
+        }
+        multi_route = (not role.get("lead")) and len(distinct_routes) > 1
+        hdr_note = (
+            "（各信回传目标或原话题不同：请按信件编号逐封分段输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需回传写 `[NO_REPLY]`，内核将严格按原归属分别投递，严禁跨事项误回）"
+            if multi_route
+            else "（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"
+        )
+        b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】{hdr_note}"]
         for idx, it in enumerate(batched, 1):
             it_meta = [f"编号：{it.get('id', '')}", f"来源：{it.get('from', 'system')}", f"类型：{it.get('kind', 'task')}"]
+            if it.get("reply_target"):
+                it_meta.append(f"回传目标：{it['reply_target']}")
+            if it.get("reply_to"):
+                it_meta.append(f"原话题：{it['reply_to']}")
             if it.get("title"):
                 it_meta.append(f"标题：{it['title']}")
             if it.get("project"):
@@ -245,7 +333,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
     else:
         cmds = [
             f"本轮可用 dudu 命令（路径：{BIN_DIR / 'dudu'}，已加入 PATH）：",
-            '- `dudu run --to <角色|codex|gemini|claude> [--tier light|standard|heavy] [--model M] [--effort E] [--repo 路径] [--project P] [--title T] "任务"`',
+            '- `dudu run --to <角色|codex|gemini|claude> [--tier light|standard|heavy] [--model M] [--effort E] [--repo 路径] [--project P] [--title T] [--notify-each] "任务"`',
             "- 外派任务分档口诀（`--to codex|gemini|claude` 按轻重选档，禁轻活盲跑高配）：`--tier light` 用于 CSV/回执汇总、轻量核验、格式转换；`--tier standard` 用于常规改码、独立只读审查、盲评与方案拆解；`--tier heavy` 仅用于复杂改码、疑难排障与极重推理（极难卡点才显式 `--model gpt-6.3-astra --effort high` 或 `--model gemini-pro-orchestrator-neon`）。",
             "- `dudu cancel <编号>` / `dudu status` / `dudu board --url`",
             "- `dudu project list|show <项目>` / `dudu roles|skills|tools|routines|approvals list`",
@@ -301,6 +389,13 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
 
 def build_handoff_prompt(role, role_paths):
     role_md, memory_md, handoff_md = role_paths
+    if role.get("session"):
+        return (
+            f"你是 {role['name']}。当前会话已满，本轮是换代前的交接（精简模式）。\n"
+            f"- HANDOFF.md: {handoff_md}\n"
+            f"请直接基于会话内已有上下文，无需重复读取 ROLE.md / MEMORY.md，仅将关键结论、未完事项和证据路径精简写入 {handoff_md}（含交接时间）。\n"
+            "只做交接不新派任务，写完简短回复「交接完成」。"
+        )
     return (
         f"你是 {role['name']}。开始前依次读取 ROLE.md / MEMORY.md / HANDOFF.md（绝对路径）：\n"
         f"- ROLE.md: {role_md}\n- MEMORY.md: {memory_md}\n- HANDOFF.md: {handoff_md}\n\n"
@@ -416,7 +511,7 @@ class Runner:
             atomic_json(meta_path, dict(meta_obj, pid=int(pid), pgid=int(pgid), lstart=pinfo.get("lstart"), command=pinfo.get("command")))
         return _rec
 
-    def _takeover_existing_run(self, meta, *, cfg, cancel_event=None, process_meta=None):
+    def _takeover_existing_run(self, meta, *, cfg, cancel_event=None, process_meta=None, max_tool_steps=None, soft_timeout=None):
         rid, backend, sess, model = meta["run_id"], meta["backend"], meta.get("session"), meta.get("model") or ""
         rdir = runs_root(self.base) / rid
         out_p, err_p = Path(meta.get("stdout_log") or (rdir / "stdout.log")), Path(meta.get("stderr_log") or (rdir / "stderr.log"))
@@ -430,6 +525,7 @@ class Runner:
                 stdout_log=out_p, stderr_log=err_p, idle=stall_seconds(cfg), terminal=term_fn,
                 frame_activity=act_fn(clock=self.clock), clock=self.clock,
                 stop_event=self.stop_event, cancel_event=cancel_event, process_meta=process_meta,
+                max_tool_steps=max_tool_steps, soft_timeout=soft_timeout,
             )
             if cancel_event is not None and cancel_event.is_set():
                 return fail_result("已取消", kind="cancelled", session=sess, model=model, code=-signal.SIGKILL)
@@ -446,7 +542,7 @@ class Runner:
     def _invoke_backend(self, backend, prompt, *, cfg, run_id, session, token, cwd, model, effort,
                         extra_env, meta_obj, process_meta, dsh_sub, task_session=False, lead=False,
                         add_dirs=(), writable_roots=None, repo=None, cancel_event=None,
-                        read_only=False, read_allow_roots=None):
+                        read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
         rdir = runs_root(self.base) / run_id
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         out_l, err_l, mpath = rdir / "stdout.log", rdir / "stderr.log", rdir / "meta.json"
@@ -464,7 +560,8 @@ class Runner:
                       repo=repo, task_session=task_session, lead=lead, tool_read_dirs=tread, tool_state_dirs=tstate,
                       state_base=self.base, config_override=self.config_override, clock=self.clock,
                       stop_event=self.stop_event, cancel_event=cancel_event, stdout_log=out_l,
-                      on_spawn=self._make_on_spawn(mpath, fmeta, token=token), process_meta=process_meta)
+                      on_spawn=self._make_on_spawn(mpath, fmeta, token=token), process_meta=process_meta,
+                      max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
             if backend == "deepseek":
                 if dsh_sub:
                     kw["dsh_home"] = self.base / "dsh-home" / dsh_sub
@@ -509,7 +606,7 @@ class Runner:
                            takeover_pmeta_fn, on_session_expired_fn, on_stall_session_fn, on_stall_retry_fn,
                            get_candidates_fn, on_switch_fn, on_exhausted_fn, on_success_fn, on_cancelled_fn,
                            on_aborted_fn, cancel_event=None, allow_transient_retry=False, on_transient_retry_fn=None,
-                           is_task=False):
+                           is_task=False, on_budget_exceeded_fn=None, takeover_budget_fn=None):
         tried, cur_b, cur_s, stall_c, exp_retried, trans_retried, pending = [], initial_backend, initial_session, initial_stall, False, False, takeover_meta
         while True:
             if cancel_event is not None and cancel_event.is_set():
@@ -519,7 +616,8 @@ class Runner:
             if pending is not None:
                 meta, pending = pending, None
                 rid = meta["run_id"]
-                res = self._takeover_existing_run(meta, cfg=cfg, cancel_event=cancel_event, process_meta=takeover_pmeta_fn(rid))
+                tk_kw = takeover_budget_fn() if callable(takeover_budget_fn) else {}
+                res = self._takeover_existing_run(meta, cfg=cfg, cancel_event=cancel_event, process_meta=takeover_pmeta_fn(rid), **tk_kw)
             else:
                 rid, res = invoke_once_fn(cur_b, cur_s, stall_c)
             if cancel_event is not None and cancel_event.is_set():
@@ -553,6 +651,10 @@ class Runner:
             else:
                 reason = er
             if ek == "permission_denied":
+                return on_exhausted_fn(cur_b, er, rid)
+            if ek == "budget_exceeded":
+                if on_budget_exceeded_fn is not None:
+                    return on_budget_exceeded_fn(cur_b, res, rid)
                 return on_exhausted_fn(cur_b, er, rid)
             if allow_transient_retry and er == "上游流连接中断" and not trans_retried:
                 trans_retried = True
@@ -594,12 +696,18 @@ class Runner:
 
         def _invoke(cb, cs, cst):
             r, lt = state["role"], state["letter"]
+            resuming = bool(not is_stateless and cs and cs == r.get("session"))
+            loaded_fps = (r.get("session_doc_fingerprints") or {}) if resuming else None
+            if not is_stateless:
+                pre_paths = [*self.roles.role_files(r), *(p["card_path"] for p in rel_projs if p.get("card_path"))]
+                state["doc_snap"] = snapshot_doc_fingerprints(pre_paths)
             prompt = build_prompt(
                 r, lt, self.roles.role_files(r), stalled_retry=(cst > 0),
                 project_overview=self.projects.format_overview() if (not is_social and r.get("lead") and self.projects) else "",
                 related_projects=rel_projs, role_skills=() if is_social else (self.skills.resolve_for_role(r.get("skills")) if self.skills else []),
                 registered_tools=self.tools.list_tools() if self.tools else [],
                 cfg=load_config(self.config_override),
+                resuming_session=resuming, loaded_doc_fingerprints=loaded_fps,
             )
             runs = list(lt.get("runs") or [])
             if runs and not (runs_root(self.base) / runs[-1]).exists():
@@ -658,10 +766,25 @@ class Runner:
             if not is_stateless:
                 actual = res.get("session") or cs
                 same = bool(actual and cs and actual == cs)
-                nr = (res.get("usage") or {}).get("context_ratio")
-                self.roles.update_session(r["name"], expected_backend=cb, expected_generation=state["gen"], session=actual,
-                                          session_rounds=(int(r.get("session_rounds") or 0) + 1) if same else 1,
-                                          context_ratio=r.get("context_ratio") if (nr is None and same) else nr)
+                u_obj = res.get("usage") or {}
+                nr = u_obj.get("context_ratio")
+                raw_cache = u_obj.get("cache_tokens")
+                prev_ct = int(r.get("session_cache_tokens") or 0) if same else 0
+                if type(raw_cache) is int and raw_cache >= 0:
+                    if cb == "deepseek":
+                        new_ct = prev_ct + raw_cache
+                    else:
+                        new_ct = raw_cache if (not same or raw_cache >= prev_ct) else (prev_ct + raw_cache)
+                else:
+                    new_ct = prev_ct
+                new_fps = dict(r.get("session_doc_fingerprints") or {}) if same else {}
+                new_fps.update(state.get("doc_snap") or {})
+                self.roles.update_session(
+                    r["name"], expected_backend=cb, expected_generation=state["gen"], session=actual,
+                    session_rounds=(int(r.get("session_rounds") or 0) + 1) if same else 1,
+                    context_ratio=r.get("context_ratio") if (nr is None and same) else nr,
+                    session_cache_tokens=new_ct, session_doc_fingerprints=new_fps,
+                )
             cu = any_card_updated(card_snap) if card_snap else None
             pk = lt.get("project") or (rel_projs[0]["id"] if rel_projs else None)
             if cu is not None:
@@ -740,6 +863,17 @@ class Runner:
 
     def run_task(self, task, *, cancel_event=None, takeover_meta=None):
         cfg, state = load_config(self.config_override), {"task": task}
+        if takeover_meta is None:
+            ok_pf, pf_reason = preflight_task_access(task, cfg=cfg, state_base=self.base, config_override=self.config_override)
+            if not ok_pf:
+                msg = f"任务前置权限预检拦截：{pf_reason}（已快速失败，未启动底座重试）。"
+                record_health_event(self.base, role=task["owner_role"], project=task.get("project"), kind="backend_failed",
+                                    level="alert", message=f"任务会话 {task['id']}：{msg}", letter_id=task["id"],
+                                    timestamp=float(self.wall_clock()))
+                self._notify_backend_event(task.get("backend") or "preflight", "permission_denied",
+                                           f"任务会话 {task['id']}（派出方：{task['owner_role']}）{msg}")
+                failed = (self.tasks.fail(task["id"], msg) if self.tasks else dict(task, status="failed", error=msg)) or task
+                return {"ok": False, "kind": "task", "task": failed, "error": msg}
         init_b = (takeover_meta or {}).get("backend") or task["backend"]
         init_s = (takeover_meta or {}).get("session") if takeover_meta is not None else task.get("session")
 
@@ -761,6 +895,7 @@ class Runner:
                 except TaskError:
                     tspec = resolve_task_spec(cb, cfg=cfg, allow_task_defaults=False)
                 t_model, t_effort = tspec["model"], tspec["effort"]
+            max_steps, soft_to = resolve_task_budget(t, cfg)
             try:
                 res = self._invoke_backend(
                     cb, prompt, cfg=cfg, run_id=rid, session=cs, token=tok, cwd=t["work_dir"],
@@ -771,6 +906,7 @@ class Runner:
                     process_meta={"task_id": t["id"], "owner_role": t["owner_role"], "lead": False, "run_id": rid},
                     dsh_sub=f"task-{t['id']}", task_session=True, writable_roots=tuple(t.get("writable_roots") or (t["work_dir"],)),
                     repo=t.get("repo"), cancel_event=cancel_event,
+                    max_tool_steps=(max_steps or None), soft_timeout=(soft_to or None),
                 )
             finally:
                 self.tokens.revoke(tok)
@@ -821,6 +957,26 @@ class Runner:
             self._notify_backend_event(cb, reason, f"任务会话 {t['id']}（派出方：{t['owner_role']}）{msg}")
             return {"ok": False, "kind": "task", "task": (self.tasks.fail(t["id"], msg) if self.tasks else dict(t, status="failed", error=msg)) or t, "error": msg}
 
+        def _on_budget_exceeded(cb, res, rid):
+            t = state["task"]
+            reason = str(res.get("error_reason") or "达到任务预算上限，已优雅中止")
+            partial = clean_protocol_residue(res.get("text") or "") or (res.get("text") or "").strip()
+            ginfo = None
+            if t.get("worktree"):
+                msg_c = f"dudu({t['id']}): 阶段性保留（{reason[:24]}）"
+                try:
+                    ginfo = collect_worktree({"repo_root": t["repo"], "worktree": t["worktree"], "branch": t["branch"], "base_sha": t["base_sha"]},
+                                             commit_message=msg_c, allow_commit=True, state_base=self.base, config_override=self.config_override)
+                except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                    logging.warning("预算中止时回收 worktree 局部改动失败（%s）：%s", t["id"], exc)
+                    ginfo = None
+            msg = f"底座 {cb} {reason}（未切备用底座重试）。"
+            record_health_event(self.base, role=t["owner_role"], project=t.get("project"), kind="budget_exceeded", level="alert",
+                                message=f"任务会话 {t['id']}：{msg}", run_id=rid, letter_id=t["id"], timestamp=float(self.wall_clock()))
+            self._notify_backend_event(cb, "budget_exceeded", f"任务会话 {t['id']}（派出方：{t['owner_role']}）{msg}")
+            failed = (self.tasks.fail(t["id"], msg, partial_result=partial or None, git_info=ginfo) if self.tasks else dict(t, status="failed", error=msg, partial_result=partial)) or t
+            return {"ok": False, "kind": "task", "task": failed, "error": msg, "partial_result": partial}
+
         return self._run_with_fallback(
             initial_backend=init_b, initial_session=init_s, initial_stall=int(task.get("stall_count") or 0),
             takeover_meta=takeover_meta, cfg=cfg, usage_role=task["owner_role"], usage_letter_id=task["id"], usage_project=task.get("project"),
@@ -837,5 +993,6 @@ class Runner:
             on_switch_fn=_on_switch, on_exhausted_fn=_on_exhausted, on_success_fn=_on_success,
             on_cancelled_fn=lambda: {"ok": False, "kind": "task", "cancelled": True, "task": state["task"]},
             on_aborted_fn=lambda: {"ok": False, "kind": "task", "aborted": True, "task": state["task"]},
-            cancel_event=cancel_event, is_task=True,
+            cancel_event=cancel_event, is_task=True, on_budget_exceeded_fn=_on_budget_exceeded,
+            takeover_budget_fn=lambda: (lambda ms, st: {"max_tool_steps": ms or None, "soft_timeout": st or None})(*resolve_task_budget(state["task"], cfg)),
         )

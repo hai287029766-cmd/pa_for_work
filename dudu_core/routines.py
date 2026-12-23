@@ -213,6 +213,31 @@ def _capture_files(out_path, err_path):
     return has_out, dig.hexdigest(), (out_dig.hexdigest() if has_out else None), tail.decode("utf-8", errors="replace")[-4000:]
 
 
+def _sig_obj(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _exec_signature(row):
+    return _sig_obj({
+        "command": list(row.get("command") or ()) if row.get("command") is not None else None,
+        "cwd": str(row.get("cwd") or ""),
+        "wake": str(row.get("wake") or "always"),
+    })
+
+
+def _schedule_signature(row):
+    return _sig_obj(row.get("schedule") or {})
+
+
+def _resource_signature(row):
+    return _sig_obj({
+        "mutex_groups": list(row.get("mutex_groups") or ()),
+        "mutex_mode": str(row.get("mutex_mode") or "exclusive"),
+        "on_conflict": str(row.get("on_conflict") or "defer"),
+        "gate": row.get("gate") or {},
+    })
+
+
 def _clear_output_dedup(rt):
     for k in ("last_woken_output_digest", "last_woken_output_at", "same_output_streak"):
         rt.pop(k, None)
@@ -335,17 +360,52 @@ class RoutineManager:
         target, data = self._read_install_file(file_path)
         return {**self.install_data(data), "source": str(target)}
 
-    def upsert_row(self, value, *, enable=None):
+    def upsert_row(self, value, *, enable=None, reset_state=False):
         with file_lock(self.lock_path, exclusive=True):
             item = validate_row(value)
             if self.roles is not None and self.roles.get_role(item["to"]) is None:
                 raise RoutineError(f"例行任务 {item['id']}：目标角色「{item['to']}」不存在")
             rows = self._load_rows_unlocked() if self.path.is_file() else []
             idx = next((i for i, r in enumerate(rows) if r["id"] == item["id"]), None)
-            prev_enabled = bool(rows[idx].get("enabled", False)) if idx is not None else False
-            item["enabled"] = bool(value.get("enabled", prev_enabled if idx is not None else False)) if enable is None else bool(enable)
+            old_row = copy.deepcopy(rows[idx]) if idx is not None else None
+            prev_enabled = bool(old_row.get("enabled", False)) if old_row is not None else False
+            item["enabled"] = bool(value.get("enabled", prev_enabled if old_row is not None else False)) if enable is None else bool(enable)
             op_echo = "enable" if item["enabled"] else "install"
-            echoed = self._echo_commands(op_echo, [item]) if (item.get("command") and (item["enabled"] or idx is None or item != rows[idx])) else []
+            echoed = self._echo_commands(op_echo, [item]) if (item.get("command") and (item["enabled"] or idx is None or item != old_row)) else []
+            st = self._load_state_unlocked()
+            st_ch = False
+            rt = st["routines"].get(item["id"])
+            if old_row is not None and isinstance(rt, dict):
+                if not rt.get("exec_sig"):
+                    rt["exec_sig"] = _exec_signature(old_row)
+                    st_ch = True
+                if not rt.get("sched_sig"):
+                    rt["sched_sig"] = _schedule_signature(old_row)
+                    st_ch = True
+                if not rt.get("res_sig"):
+                    rt["res_sig"] = _resource_signature(old_row)
+                    st_ch = True
+                if not rt.get("version"):
+                    rt["version"] = _sig_obj(old_row)
+                    st_ch = True
+            if reset_state and isinstance(rt, dict):
+                for k in ("failing", "fail_streak", "last_failed_digest", "last_woken_failed_digest", "wake_history"):
+                    rt.pop(k, None)
+                _clear_output_dedup(rt)
+                _clear_breaker_state(rt)
+                _clear_defer_state(rt)
+                rt["version"] = _sig_obj(item)
+                rt["exec_sig"] = _exec_signature(item)
+                rt["sched_sig"] = _schedule_signature(item)
+                rt["res_sig"] = _resource_signature(item)
+                if rt.get("phase") == "deferred":
+                    rt["phase"] = "idle"
+                    rt["result"] = "已显式重置熔断与错峰状态"
+                    if self.resources is not None:
+                        self.resources.cancel_wait(f"routine:{item['id']}")
+                st_ch = True
+            if st_ch:
+                atomic_json(self.state_path, st)
             if idx is None:
                 rows.append(item)
             else:
@@ -355,7 +415,7 @@ class RoutineManager:
                 self._last_scan_minute = None
             return {"path": str(self.path), "routine": copy.deepcopy(item), "created": idx is None, "echoed": echoed}
 
-    def upsert_file(self, file_path, *, enable=None):
+    def upsert_file(self, file_path, *, enable=None, reset_state=False):
         target, data = self._read_install_file(file_path)
         if isinstance(data, dict) and "routines" not in data:
             row = data
@@ -364,7 +424,7 @@ class RoutineManager:
             if not isinstance(items, list) or len(items) != 1:
                 raise RoutineError("routines upsert 仅允许写入单条例行任务")
             row = items[0]
-        return {**self.upsert_row(row, enable=enable), "source": str(target)}
+        return {**self.upsert_row(row, enable=enable, reset_state=reset_state), "source": str(target)}
 
     def remove_row(self, ident, *, missing_ok=False):
         if not isinstance(ident, str) or not (tid := ident.strip()) or tid.lower() == "all":
@@ -523,6 +583,11 @@ class RoutineManager:
             if rt.get("attempt") != attempt or rt.get("phase") != "running":
                 return
             now_ts = float(self.wall_clock())
+            row_ver = _sig_obj(row)
+            if rt.get("version") and rt.get("version") != row_ver:
+                rt.update(phase="done", result=f"{status}（配置已变更，忽略旧版本结果与唤醒）", returncode=code, woke=False, finished_at=now_ts)
+                atomic_json(self.state_path, st)
+                return
             wake, prev_dig = row.get("wake", "always"), rt.get("output_digest", hashlib.sha256(b"").hexdigest())
             was_fail, prev_fail_dig, woke = bool(rt.get("failing")), rt.get("last_failed_digest"), False
             if code is not None and code != 0:
@@ -586,8 +651,12 @@ class RoutineManager:
                 elif wake != "never" and (was_fail or wake == "always" or (wake == "change" and digest is not None and digest != prev_dig)):
                     woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
                     status += note
-            if digest is not None:
-                rt["output_digest"] = digest
+            if not rt.get("version") or rt.get("version") == _sig_obj(row):
+                if digest is not None:
+                    rt["output_digest"] = digest
+                rt.update(
+                    exec_sig=_exec_signature(row), sched_sig=_schedule_signature(row), res_sig=_resource_signature(row),
+                )
             rt.update(phase="done", result=status, returncode=code, woke=woke, finished_at=now_ts)
             atomic_json(self.state_path, st)
 
@@ -698,26 +767,45 @@ class RoutineManager:
                         continue
                     ident = row["id"]
                     rt, slot = st["routines"].setdefault(ident, {}), latest_slot(row["schedule"], minute)
-                    ver = hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+                    ver = _sig_obj(row)
+                    exec_sig = _exec_signature(row)
+                    sched_sig = _schedule_signature(row)
+                    res_sig = _resource_signature(row)
                     was_deferred = rt.get("phase") == "deferred"
                     ver_changed = bool(rt.get("version") and rt.get("version") != ver)
                     if ver_changed:
-                        rt.pop("failing", None)
-                        rt.pop("fail_streak", None)
-                        rt.pop("last_failed_digest", None)
-                        rt.pop("last_woken_failed_digest", None)
-                        rt.pop("wake_history", None)
-                        _clear_output_dedup(rt)
-                        _clear_breaker_state(rt)
-                        _clear_defer_state(rt)
-                        if was_deferred:
+                        exec_changed = (not rt.get("exec_sig")) or (rt.get("exec_sig") != exec_sig)
+                        sched_changed = (not rt.get("sched_sig")) or (rt.get("sched_sig") != sched_sig)
+                        res_changed = (not rt.get("res_sig")) or (rt.get("res_sig") != res_sig)
+                        # 仅在命令/工作目录/唤醒方式或时间表实质变更时清去重与失败计数；默认保留 wake_history 与熔断冷却
+                        if exec_changed or sched_changed:
+                            rt.pop("failing", None)
+                            rt.pop("fail_streak", None)
+                            rt.pop("last_failed_digest", None)
+                            rt.pop("last_woken_failed_digest", None)
+                            _clear_output_dedup(rt)
+                        if (exec_changed or sched_changed or res_changed) and was_deferred:
+                            _clear_defer_state(rt)
                             rt["phase"] = "idle"
-                            rt["result"] = "配置已变更，重置错峰排队"
+                            rt["result"] = "执行或错峰配置已变更，重置错峰排队"
+                            was_deferred = False
+                            if self.resources is not None:
+                                self.resources.cancel_wait(f"routine:{ident}")
                         rt["version"] = ver
+                        rt["exec_sig"] = exec_sig
+                        rt["sched_sig"] = sched_sig
+                        rt["res_sig"] = res_sig
                         changed = True
-                        was_deferred = False
-                        if self.resources is not None:
-                            self.resources.cancel_wait(f"routine:{ident}")
+                    else:
+                        if not rt.get("exec_sig"):
+                            rt["exec_sig"] = exec_sig
+                            changed = True
+                        if not rt.get("sched_sig"):
+                            rt["sched_sig"] = sched_sig
+                            changed = True
+                        if not rt.get("res_sig"):
+                            rt["res_sig"] = res_sig
+                            changed = True
                     new_slot = rt.get("slot") is None or slot > rt["slot"]
                     if new_slot:
                         rt["slot"], changed = slot, True

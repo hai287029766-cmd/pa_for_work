@@ -199,6 +199,20 @@ class RoleStore:
         cfg, name = cfg or self._cfg(), normalize_role_name(row["name"])
         fdir = Path(row["files"]).expanduser().absolute() if row.get("files") else default_role_files_dir(name, cfg)
         ratio, cat = row.get("context_ratio"), row.get("created_at")
+        sess_val = row["session"].strip() if isinstance(row.get("session"), str) and row["session"].strip() else None
+        raw_ct = row.get("session_cache_tokens")
+        sess_ct = raw_ct if (sess_val and type(raw_ct) is int and raw_ct >= 0) else 0
+        raw_fps = row.get("session_doc_fingerprints")
+        sess_fps = (
+            {
+                str(k): [int(v[0]), int(v[1])]
+                for k, v in raw_fps.items()
+                if isinstance(k, str) and isinstance(v, (list, tuple)) and len(v) == 2
+                and type(v[0]) is int and type(v[1]) is int
+            }
+            if (sess_val and isinstance(raw_fps, dict))
+            else {}
+        )
         return {
             "name": name, "aliases": self._normalize_aliases(row.get("aliases"), role_name=name),
             "lead": bool(row.get("lead", False)), "backend": _validate_backend(row.get("backend") or "claude"),
@@ -206,11 +220,13 @@ class RoleStore:
             "effort": _validate_effort(row.get("effort")), "duty": _validate_duty(row.get("duty") or "负责处理分派的任务。"),
             "projects": _parse_list(row.get("projects")), "skills": list(dict.fromkeys(_parse_list(row.get("skills")))),
             "files": str(fdir),
-            "session": row["session"].strip() if isinstance(row.get("session"), str) and row["session"].strip() else None,
+            "session": sess_val,
             "generation": row["generation"] if type(row.get("generation")) is int and row["generation"] >= 0 else 0,
             "fallback": _validate_fallback(row.get("fallback")),
             "session_rounds": row["session_rounds"] if type(row.get("session_rounds")) is int and row["session_rounds"] >= 0 else 0,
             "context_ratio": ratio if (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1.5) else None,
+            "session_cache_tokens": sess_ct,
+            "session_doc_fingerprints": sess_fps,
             "created_at": float(cat) if isinstance(cat, (int, float)) and not isinstance(cat, bool) else None,
             "read_only": bool(row.get("read_only", False)),
         }
@@ -384,7 +400,7 @@ class RoleStore:
             self._save_rows_unlocked(rows)
             return copy.deepcopy(norm), True
 
-    def update_session(self, name, *, expected_backend, expected_generation, session, session_rounds=0, context_ratio=None, bump_generation=False):
+    def update_session(self, name, *, expected_backend, expected_generation, session, session_rounds=0, context_ratio=None, bump_generation=False, session_cache_tokens=None, session_doc_fingerprints=None):
         cfg = self._cfg()
         if session is not None and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,179}", session)):
             session = None
@@ -395,7 +411,19 @@ class RoleStore:
             cur = self._normalize_row(rows[idx], cfg)
             if cur["backend"] != expected_backend or cur["generation"] != expected_generation:
                 return False
-            rows[idx] = self._normalize_row(dict(cur, session=session, session_rounds=max(0, int(session_rounds)), context_ratio=context_ratio, generation=cur["generation"] + (1 if bump_generation else 0)), cfg)
+            if session is None:
+                new_ct, new_fps = 0, {}
+            elif session != cur.get("session"):
+                new_ct = int(session_cache_tokens) if (type(session_cache_tokens) is int and session_cache_tokens >= 0) else 0
+                new_fps = session_doc_fingerprints if isinstance(session_doc_fingerprints, dict) else {}
+            else:
+                new_ct = int(session_cache_tokens) if (type(session_cache_tokens) is int and session_cache_tokens >= 0) else int(cur.get("session_cache_tokens") or 0)
+                new_fps = session_doc_fingerprints if isinstance(session_doc_fingerprints, dict) else dict(cur.get("session_doc_fingerprints") or {})
+            rows[idx] = self._normalize_row(dict(
+                cur, session=session, session_rounds=max(0, int(session_rounds)), context_ratio=context_ratio,
+                session_cache_tokens=new_ct, session_doc_fingerprints=new_fps,
+                generation=cur["generation"] + (1 if bump_generation else 0),
+            ), cfg)
             self._save_rows_unlocked(rows)
             return True
 
