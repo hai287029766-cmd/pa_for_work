@@ -104,7 +104,7 @@ DEFAULT_CONFIG = {
             "light": {
                 "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
                 "gemini": {"model": "gemini-4-carbon-medium", "effort": "medium"},
-                "claude": {"model": "claude-sonnet-5-5-medium", "effort": "medium"},
+                "claude": {"model": "claude-opus-5-5-medium", "effort": "medium"},
                 "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "medium"},
             },
             "standard": {

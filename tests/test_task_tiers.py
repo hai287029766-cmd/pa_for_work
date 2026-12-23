@@ -135,7 +135,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         for tier, bk, exp_m, exp_e in (
             ("light", "codex", "gpt-6.2-sol", "medium"),
             ("light", "gemini", "gemini-4-carbon-medium", "medium"),
-            ("light", "claude", "claude-sonnet-5-5-medium", "medium"),
+            ("light", "claude", "claude-opus-5-5-medium", "medium"),
             ("light", "deepseek", "deepseek-v4.1-flash-1214", "medium"),
             ("standard", "codex", "gpt-6.2-sol", "high"),
             ("standard", "gemini", "gemini-4-neon-high", "high"),
