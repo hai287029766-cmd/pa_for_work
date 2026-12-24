@@ -1147,7 +1147,7 @@ class Kernel:
             self.wake()
         return {"ok": True, "rejected": len(rejected), "expired": expired_cnt, "message": msg} if return_result else None
 
-    def _handle_outward_decision(self, apr_id, *, approve, reply_key, always=False, directory_scope=False, custom_dir=None, evidence_id="", evidence_text="", sender_id="", chat_id="", return_result=False):
+    def _handle_outward_decision(self, apr_id, *, approve, reply_key, always=False, directory_scope=False, custom_dir=None, evidence_id="", evidence_text="", evidence_kind="message", sender_id="", chat_id="", return_result=False):
         apr, changed = self.tools.decide_approval(apr_id, approve=approve)
         if apr is None:
             msg = f"未找到对外工具申请：{apr_id}"
@@ -1203,7 +1203,7 @@ class Kernel:
                         self.feishu.record_approval_evidence(
                             ev_id, tool=apr["tool"], sender_id=sender_id or oid,
                             excerpt=evidence_text or "同意并以后这类不再问",
-                            kind="message", chat_id=chat_id, approval_id=apr["id"],
+                            kind=evidence_kind, chat_id=chat_id, approval_id=apr["id"],
                         )
                         if self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True) is None:
                             raise AuthzError("本人同意依据核验失败")
@@ -1244,7 +1244,7 @@ class Kernel:
                         directory_scope=bool(directory_scope), custom_dir=custom_dir, **dir_opts,
                     )
                     self.feishu.record_approval_evidence(ev_id, tool=apr["tool"], sender_id=sender_id or oid, excerpt=evidence_text or ("同意并按目录长期放行" if directory_scope else "同意并以后这类不再问"),
-                                                         kind="message", chat_id=chat_id, approval_id=apr["id"])
+                                                         kind=evidence_kind, chat_id=chat_id, approval_id=apr["id"])
                     verified = self.feishu.verify_owner_evidence(ev_id, tool=apr["tool"], consume=True)
                     if verified is None:
                         raise ApprovalError("本人同意依据核验失败")
@@ -1311,6 +1311,74 @@ class Kernel:
             self._outward_threads.append(t)
         t.start()
         return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg} if return_result else None
+
+    def route_card_action(self, action):
+        if not isinstance(action, dict):
+            return None
+        cfg = load_config(self.config_override)
+        owner_oid = str((cfg.get("owner") or {}).get("open_id") or "").strip()
+        dm_chat = str((cfg.get("feishu") or {}).get("dm_chat_id") or "").strip()
+        if not is_paired(cfg) or not owner_oid or not dm_chat:
+            return None
+        if str(action.get("operator_id") or "").strip() != owner_oid or str(action.get("chat_id") or "").strip() != dm_chat:
+            return None
+        if str(action.get("dudu_action") or "").strip() != "approval_decide":
+            return None
+        apr_id = str(action.get("approval_id") or "").strip()
+        dec = str(action.get("decision") or "").strip().lower()
+        eid = str(action.get("event_id") or "").strip()
+        tok = str(action.get("token") or "").strip()
+        mid = str(action.get("message_id") or "").strip()
+        if not apr_id or not eid:
+            return None
+        apr_before = self.tools.get_approval(apr_id)
+        if dec == "approve_once":
+            res = self._handle_outward_decision(apr_id, approve=True, reply_key=f"card-apr-{eid}", return_result=True)
+        elif dec == "approve_always":
+            res = self._handle_outward_decision(
+                apr_id, approve=True, always=True, evidence_id=f"card-ev-{eid}",
+                evidence_text="飞书卡片点击同意并长期放行", evidence_kind="card_action",
+                sender_id=owner_oid, chat_id=dm_chat, reply_key=f"card-apr-{eid}", return_result=True,
+            )
+        elif dec == "approve_dir":
+            res = self._handle_outward_decision(
+                apr_id, approve=True, always=True, directory_scope=True, evidence_id=f"card-ev-{eid}",
+                evidence_text="飞书卡片点击按目录长期放行", evidence_kind="card_action",
+                sender_id=owner_oid, chat_id=dm_chat, reply_key=f"card-apr-{eid}", return_result=True,
+            )
+        elif dec == "reject":
+            res = self._handle_outward_decision(apr_id, approve=False, reply_key=f"card-apr-{eid}", return_result=True)
+        else:
+            return None
+
+        apr_cur = self.tools.get_approval(apr_id) or apr_before
+        if apr_cur is not None and (tok or mid):
+            d_val = (res or {}).get("decision")
+            if d_val == "approved":
+                r_status = "approved"
+            elif d_val == "rejected":
+                r_status = "rejected"
+            else:
+                cur_st = str(apr_cur.get("status") or "").strip().lower()
+                r_status = cur_st if cur_st in ("approved", "rejected") else "already_handled"
+            resolved_card = build_outward_approval_card(
+                apr_cur,
+                project_label=self._project_label(apr_cur.get("project")),
+                interactive=False,
+                resolved_status=r_status,
+                resolved_note=(res or {}).get("message") or "",
+            )
+            t = threading.Thread(
+                target=self.feishu.refresh_card_after_action,
+                kwargs={"token": tok, "message_id": mid, "card": resolved_card},
+                name=f"dudu-card-refresh-{apr_id}",
+                daemon=True,
+            )
+            with self._active_lock:
+                self._outward_threads = [x for x in self._outward_threads if x.is_alive()]
+                self._outward_threads.append(t)
+            t.start()
+        return res
 
     def _handle_board_http_action(self, path, payload):
         body = payload if isinstance(payload, dict) else {}
@@ -1619,7 +1687,10 @@ class Kernel:
             )
             self.feishu.send_card(
                 f"outward-ask-{apr['id']}",
-                build_outward_approval_card(apr, project_label=self._project_label(apr.get("project")), dir_targets=dir_targets),
+                build_outward_approval_card(
+                    apr, project_label=self._project_label(apr.get("project")), dir_targets=dir_targets,
+                    interactive=bool(getattr(self.feishu, "card_actions_enabled", (load_config(self.config_override).get("feishu") or {}).get("card_actions", True))),
+                ),
             )
         elif plan.get("matched_approval_id") and plan.get("should_notify"):
             rule = plan.get("matched_approval") or {}
@@ -2185,7 +2256,10 @@ class Kernel:
                     )
                     self.feishu.send_card(
                         f"outward-ask-{apr['id']}",
-                        build_outward_approval_card(apr, project_label=self._project_label(proj), dir_targets=dir_targets),
+                        build_outward_approval_card(
+                            apr, project_label=self._project_label(proj), dir_targets=dir_targets,
+                            interactive=bool(getattr(self.feishu, "card_actions_enabled", (load_config(self.config_override).get("feishu") or {}).get("card_actions", True))),
+                        ),
                     )
                     safe_apr = {k: v for k, v in apr.items() if k != "env"}
                     safe_apr["command"] = redact_receipt_value(list(apr.get("command") or ()))
@@ -2973,6 +3047,9 @@ class Kernel:
         self._start_takeovers()
         for msg in self.feishu.step_receive():
             self.route_inbound(msg)
+        if hasattr(self.feishu, "step_receive_card_actions"):
+            for act in self.feishu.step_receive_card_actions():
+                self.route_card_action(act)
         with self._active_lock:
             restarting = bool(self._pending_restart_keys)
         if not restarting:

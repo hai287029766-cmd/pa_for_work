@@ -644,7 +644,11 @@ class TestM5aPlugins(IsolatedDuduTestCase):
 
             dm_cards = _sent_items(self.read_lark_store(), "sent_messages")
             self.assertEqual(dm_cards[-1]["msg_type"], "interactive")
-            _assert_no_interactive_elements(self, dm_cards[-1]["content"])
+            sau_card = json.loads(dm_cards[-1]["content"]) if isinstance(dm_cards[-1]["content"], str) else dm_cards[-1]["content"]
+            self.assertEqual(sau_card["schema"], "2.0")
+            sau_cols = [el for el in sau_card["body"]["elements"] if el.get("tag") == "column_set"]
+            self.assertEqual(len(sau_cols), 1)
+            self.assertEqual([c["elements"][0]["behaviors"][0]["value"]["decision"] for c in sau_cols[0]["columns"]], ["approve_once", "approve_always", "reject"])
 
             # 2) 私聊 /同意并以后不再问 <编号>：建立规则并执行首次发送
             apr_id = kernel.tools.list_approvals(statuses=("pending",))[0]["id"]

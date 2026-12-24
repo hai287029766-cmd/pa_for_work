@@ -1,4 +1,4 @@
-"""飞书收发通道：单事件长连接（G14）、后台异步发信（G12）、30 天滚动清理（S3）与授权依据核验（G1）。"""
+"""飞书收发通道：消息与卡片交互双事件长连接（G14）、后台异步发信（G12）、30 天滚动清理（S3）与授权依据核验（G1）。"""
 import hashlib
 import json
 import logging
@@ -19,8 +19,11 @@ from .paths import BEIJING, atomic_json, file_lock, read_json, state_dir
 
 IM_PATH = "/open-apis/im/v1/messages"
 PINS_PATH = "/open-apis/im/v1/pins"
+CARD_UPDATE_PATH = "/open-apis/interactive/v1/card/update"
 CHUNK_LIMIT = 3500
 EVENT_MESSAGE = "im.message.receive_v1"
+EVENT_CARD_ACTION = "card.action.trigger"
+_ALLOWED_CARD_DECISIONS = frozenset({"approve_once", "approve_always", "approve_dir", "reject"})
 STATE_RETENTION_SECONDS, EVIDENCE_TTL_SECONDS, MAX_SEND_RETRIES = 30 * 86400.0, 24 * 3600.0, 20
 _ERR_SIGNAL_RE = re.compile(r"failed_precondition|disconnected|connection closed|connection reset|\"ok\"\s*:\s*false|fatal|\beof\b|exiting", re.I)
 _REPLY_GONE_CODES = frozenset({230002, 230011, 230013, 230014, 230025, 230027, 231003})
@@ -354,6 +357,73 @@ def _mentions_target(mentions, target_open_id=""):
     return False
 
 
+def normalize_card_action(raw, *, owner_open_id, dm_chat_id):
+    """规范化并严格校验飞书卡片交互回调：仅放行已配对本人私聊中的审批按钮点击（fail-closed）。"""
+    if not isinstance(raw, dict):
+        return None
+    owner, exp_chat = str(owner_open_id or "").strip(), str(dm_chat_id or "").strip()
+    if not owner or not exp_chat:
+        return None
+
+    if isinstance(raw.get("event"), dict) and isinstance(raw.get("header"), dict):
+        hdr, ev = raw["header"], raw["event"]
+        ev_type = str(hdr.get("event_type") or "").strip()
+        if ev_type != EVENT_CARD_ACTION:
+            return None
+        eid = str(hdr.get("event_id") or "").strip()
+        op = ev.get("operator") if isinstance(ev.get("operator"), dict) else {}
+        ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
+        act = ev.get("action") if isinstance(ev.get("action"), dict) else {}
+        op_id = str(op.get("open_id") or "").strip()
+        cid = str(ctx.get("open_chat_id") or "").strip()
+        mid = str(ctx.get("open_message_id") or "").strip()
+        tok = str(ev.get("token") or "").strip()
+        atag = str(act.get("tag") or "").strip()
+        aval = act.get("value")
+    else:
+        ev_type = str(raw.get("type") or "").strip()
+        if ev_type != EVENT_CARD_ACTION:
+            return None
+        eid = str(raw.get("event_id") or "").strip()
+        op_id = str(raw.get("operator_id") or "").strip()
+        cid = str(raw.get("chat_id") or "").strip()
+        mid = str(raw.get("message_id") or "").strip()
+        tok = str(raw.get("token") or "").strip()
+        atag = str(raw.get("action_tag") or "").strip()
+        aval = raw.get("action_value")
+
+    if op_id != owner or cid != exp_chat:
+        return None
+    if atag != "button":
+        return None
+    if isinstance(aval, str):
+        aval = _parse_json_obj(aval)
+    if not isinstance(aval, dict):
+        return None
+    if str(aval.get("dudu_action") or "").strip() != "approval_decide":
+        return None
+    apr_id = str(aval.get("approval_id") or "").strip()
+    dec = str(aval.get("decision") or "").strip().lower()
+    if not apr_id or dec not in _ALLOWED_CARD_DECISIONS:
+        return None
+    if not eid:
+        if not tok:
+            return None
+        eid = hashlib.sha256(json.dumps([tok, mid, apr_id, dec], ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
+    return {
+        "event_kind": "card_action",
+        "event_id": eid,
+        "dedup_key": f"card:{eid}",
+        "operator_id": op_id,
+        "chat_id": cid,
+        "message_id": mid,
+        "token": tok,
+        "dudu_action": "approval_decide",
+        "approval_id": apr_id,
+        "decision": dec,
+    }
+
+
 def _mentions_bot(mentions, *, bot_open_id=""):
     return _mentions_target(mentions, bot_open_id)
 
@@ -551,6 +621,9 @@ class Lark:
     def patch_card(self, message_id, card):
         return self.api("PATCH", f"{IM_PATH}/{message_id}", data={"content": json.dumps(card, ensure_ascii=False)}, timeout=20)
 
+    def update_card_by_token(self, token, card, *, timeout=15):
+        return self.api("POST", CARD_UPDATE_PATH, data={"token": str(token), "card": card}, timeout=timeout)
+
     def message_read_users(self, message_id, *, timeout=10):
         mid = str(message_id or "").strip()
         if not mid or mid.startswith("sent-"):
@@ -721,12 +794,15 @@ class FeishuChannel:
         self.send_retry_base, self.max_send_retries = float(send_retry_base), int(max_send_retries)
         self.state_path, self.lock_path = self.base / "feishu_state.json", self.base / "feishu_state.lock"
         self._pushed = queue.Queue(maxsize=1024)
+        self._card_pushed = queue.Queue(maxsize=256)
         self._stop, self._outbox_wake = threading.Event(), threading.Event()
         self._proc_lock, self._deliver_lock = threading.Lock(), threading.Lock()
         self._procs, self._threads, self._outbox_thread = {}, [], None
         self._chat_members, self._sender_names, self._member_lock = {}, {}, threading.Lock()
         self._chat_names, self._user_lookup_done = {}, set()
-        self.connected, self.next_poll_at, self.next_social_poll_at, self.needs_catchup_poll = False, 0.0, 0.0, False
+        self.connected, self.card_connected = False, False
+        self.card_actions_enabled = bool(get_setting("feishu.card_actions", True, config=self._cfg()))
+        self.next_poll_at, self.next_social_poll_at, self.needs_catchup_poll = 0.0, 0.0, False
 
     def _cfg(self):
         return load_config(self.config_override)
@@ -1104,24 +1180,32 @@ class FeishuChannel:
             except (OSError, subprocess.TimeoutExpired):
                 continue
 
-    def _run_consumer(self):
+    def _run_consumer(self, event_key=EVENT_MESSAGE):
+        is_msg = (event_key == EVENT_MESSAGE)
+        dest_q = self._pushed if is_msg else self._card_pushed
         while not self._stop.is_set():
             cfg = self._cfg()
             delay = max(0.05, float(get_setting("feishu.reconnect_delay", 2.0, config=cfg) or 2.0))
             profile = str(get_setting("feishu.profile", "dudu", config=cfg) or "").strip()
-            cmd = [resolve_lark_cli(cfg), *(["--profile", profile] if profile else []), "event", "consume", EVENT_MESSAGE, "--as", "bot"]
+            cmd = [resolve_lark_cli(cfg), *(["--profile", profile] if profile else []), "event", "consume", event_key, "--as", "bot"]
             try:
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             except OSError as exc:
-                logging.warning("飞书事件长连接启动失败：%s", exc)
-                self.connected, self.needs_catchup_poll = False, True
+                logging.warning("飞书事件长连接启动失败（%s）：%s", event_key, exc)
+                if is_msg:
+                    self.connected, self.needs_catchup_poll = False, True
+                else:
+                    self.card_connected = False
                 self._wake()
                 self._stop.wait(delay)
                 continue
 
             with proc:
                 with self._proc_lock:
-                    self._procs[EVENT_MESSAGE] = proc
+                    if self._stop.is_set():
+                        self._terminate_proc(proc)
+                        break
+                    self._procs[event_key] = proc
 
                 def read_stderr(child):
                     try:
@@ -1131,15 +1215,21 @@ class FeishuChannel:
                             s = line.rstrip("\r\n")
                             low = s.lower()
                             if _ERR_SIGNAL_RE.search(s):
-                                logging.warning("飞书长连接 stderr 报错断连：%s", s[:240])
-                                self.connected, self.needs_catchup_poll = False, True
+                                logging.warning("飞书长连接 stderr 报错断连（%s）：%s", event_key, s[:240])
+                                if is_msg:
+                                    self.connected, self.needs_catchup_poll = False, True
+                                else:
+                                    self.card_connected = False
                                 self._terminate_proc(child)
                                 self._wake()
                                 break
                             if "[event] ready" in low or ("ready" in low and "error" not in low):
-                                if not self.connected:
-                                    self.needs_catchup_poll = True
-                                self.connected = True
+                                if is_msg:
+                                    if not self.connected:
+                                        self.needs_catchup_poll = True
+                                    self.connected = True
+                                else:
+                                    self.card_connected = True
                                 self._wake()
                     except (OSError, ValueError):
                         pass
@@ -1153,20 +1243,26 @@ class FeishuChannel:
                         if not (line := raw_line.strip()):
                             continue
                         if isinstance(ev := _parse_json_obj(line), dict):
-                            self.connected = True
+                            if is_msg:
+                                self.connected = True
+                            else:
+                                self.card_connected = True
                             try:
-                                self._pushed.put_nowait(ev)
+                                dest_q.put_nowait(ev)
                             except queue.Full:
-                                logging.warning("飞书入站队列已满，丢弃 1 条推送事件（将由轮询补漏）")
+                                logging.warning("飞书入站队列已满（%s），丢弃 1 条推送事件", event_key)
                             self._wake()
                 except (OSError, ValueError):
                     pass
                 finally:
-                    self.connected, self.needs_catchup_poll = False, True
+                    if is_msg:
+                        self.connected, self.needs_catchup_poll = False, True
+                    else:
+                        self.card_connected = False
                     self._terminate_proc(proc)
                     with self._proc_lock:
-                        if self._procs.get(EVENT_MESSAGE) is proc:
-                            self._procs.pop(EVENT_MESSAGE, None)
+                        if self._procs.get(event_key) is proc:
+                            self._procs.pop(event_key, None)
                     err_t.join(timeout=1.0)
                     self._wake()
 
@@ -1185,21 +1281,28 @@ class FeishuChannel:
         self._outbox_thread = threading.Thread(target=self._outbox_loop, name="dudu-feishu-outbox", daemon=True)
         self._outbox_thread.start()
         if self.enable_listener:
-            t = threading.Thread(target=self._run_consumer, daemon=True)
-            t.start()
-            self._threads.append(t)
+            t_msg = threading.Thread(target=self._run_consumer, args=(EVENT_MESSAGE,), daemon=True)
+            t_msg.start()
+            self._threads.append(t_msg)
+            self.card_actions_enabled = bool(get_setting("feishu.card_actions", True, config=self._cfg()))
+            if self.card_actions_enabled:
+                t_card = threading.Thread(target=self._run_consumer, args=(EVENT_CARD_ACTION,), daemon=True)
+                t_card.start()
+                self._threads.append(t_card)
+        else:
+            self.card_actions_enabled = bool(get_setting("feishu.card_actions", True, config=self._cfg()))
 
     def stop(self):
-        self._stop.set()
-        self._outbox_wake.set()
         with self._proc_lock:
+            self._stop.set()
             procs = list(self._procs.values())
+        self._outbox_wake.set()
         for p in procs:
             self._terminate_proc(p)
         for t in (*self._threads, *([self._outbox_thread] if self._outbox_thread else ())):
             t.join(timeout=2.0)
         self._threads.clear()
-        self._outbox_thread, self.connected = None, False
+        self._outbox_thread, self.connected, self.card_connected = None, False, False
 
     def check_heartbeat(self):
         """G14：仅检查消费子进程是否存活，不再以 60 秒静默误判断线或杀进程。"""
@@ -1344,6 +1447,44 @@ class FeishuChannel:
                 return out
             if (item := accept_fn(raw)) is not None:
                 out.append(item)
+
+    def accept_card_action(self, raw_item):
+        cfg = self._cfg()
+        norm = normalize_card_action(
+            raw_item,
+            owner_open_id=get_setting("owner.open_id", "", config=cfg),
+            dm_chat_id=get_setting("feishu.dm_chat_id", "", config=cfg),
+        )
+        if norm is None:
+            return None
+        dkey = norm["dedup_key"]
+
+        def _mark(st):
+            if dkey in st["seen"]:
+                return False
+            st["seen"][dkey] = int(float(self.wall_clock()) * 1000)
+            return True
+
+        return norm if self._mutate_state(_mark) else None
+
+    def step_receive_card_actions(self):
+        return self._drain_queue(self._card_pushed, self.accept_card_action)
+
+    def refresh_card_after_action(self, *, token="", message_id="", card):
+        tok, mid = str(token or "").strip(), str(message_id or "").strip()
+        if tok:
+            try:
+                self.lark.update_card_by_token(tok, card)
+                return True
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logging.warning("卡片 token 延时刷新失败，尝试按 message_id 降级更新（%s）：%s", mid or "no-mid", exc)
+        if mid:
+            try:
+                self.lark.patch_card(mid, card)
+                return True
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                logging.warning("卡片 patch 降级更新失败（%s）：%s", mid, exc)
+        return False
 
     def step_receive(self):
         accepted = self._drain_queue(self._pushed, self.accept_raw)

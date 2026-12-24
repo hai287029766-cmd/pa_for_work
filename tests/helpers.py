@@ -215,6 +215,15 @@ def make_fake_lark_cli(bin_dir, store_path):
             print(json.dumps({{"ok": True, "data": {{"message_id": mid}}}}))
             sys.exit(0)
 
+        if method == "POST" and path == "/open-apis/interactive/v1/card/update":
+            st = load()
+            if st.get("card_update_fail"):
+                print(json.dumps({{"ok": False, "code": 200340, "msg": "token expired"}}))
+                sys.exit(1)
+            mutate(lambda s: s.setdefault("card_updates", []).append({{"token": (data_payload or {{}}).get("token"), "card": (data_payload or {{}}).get("card"), "profile": profile}}))
+            print(json.dumps({{"ok": True, "data": {{}}}}))
+            sys.exit(0)
+
         if method == "POST" and path == "/open-apis/im/v1/pins":
             mid = (data_payload or {{}}).get("message_id")
             st = load()

@@ -471,9 +471,13 @@ class TestSendBotAttachment(IsolatedDuduTestCase):
             )
             self.assertEqual(p1["mode"], "pending_approval")
             aid = p1["approval"]["id"]
-            # 审批卡包含 /同意目录 提示且不含交互按钮
+            # 审批卡包含 /同意目录 提示及 Card 2.0 按目录放行按钮
             card = build_outward_approval_card(p1["approval"], dir_targets={"file": str(proj_root.resolve())})
-            self.assertFalse(any(el.get("tag") == "action" for el in card["elements"]))
+            self.assertEqual(card["schema"], "2.0")
+            col_sets = [el for el in card["body"]["elements"] if el.get("tag") == "column_set"]
+            self.assertEqual(len(col_sets), 1)
+            decs = [c["elements"][0]["behaviors"][0]["value"]["decision"] for c in col_sets[0]["columns"]]
+            self.assertIn("approve_dir", decs)
             self.assertIn(f"/同意目录 {aid}", json.dumps(card, ensure_ascii=False))
 
             # 私聊走 /同意目录 → 自动取关联项目 cwd，并剥离冗余 kind 与 chat_id

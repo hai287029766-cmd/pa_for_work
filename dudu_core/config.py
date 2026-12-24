@@ -34,12 +34,12 @@ _PROTECTED_SEG_PATTERNS = (
     "credential", "secret", "token", "password", "passwd", "keychain", "pat_file",
     "kubeconfig", "api_key", "apikey", "auth_file", "auth_path", "private_key", "master_key",
 )
-RESTART_REQUIRED_KEYS = frozenset({"feishu.profile", "feishu.reconnect_delay", "board.port", "board.enabled"})
+RESTART_REQUIRED_KEYS = frozenset({"feishu.profile", "feishu.reconnect_delay", "feishu.card_actions", "board.port", "board.enabled"})
 
 DEFAULT_CONFIG = {
     "assistant": {"name": "Dudu"},
     "owner": {"open_id": ""},
-    "feishu": {"profile": "dudu", "dm_chat_id": "", "team_chat_id": "", "bot_open_id": "", "bot_app_id": "", "social_groups": {}, "auto_pin_roster": True, "notify_dispatch": False, "dm_quote_reply": True, "heartbeat_timeout": 60, "poll_interval": 30, "reconnect_delay": 2},
+    "feishu": {"profile": "dudu", "dm_chat_id": "", "team_chat_id": "", "bot_open_id": "", "bot_app_id": "", "social_groups": {}, "auto_pin_roster": True, "notify_dispatch": False, "dm_quote_reply": True, "card_actions": True, "heartbeat_timeout": 60, "poll_interval": 30, "reconnect_delay": 2},
     "paths": {
         "knowledge": "~/dudu-workspace", "projects": "~/Projects",
         "projects_registry": "~/.config/dudu-core/projects",
@@ -401,6 +401,7 @@ _VALIDATION_RULES = (
     ("feishu.auto_pin_roster", _BOOL, "feishu.auto_pin_roster 必须为布尔值（true/false）"),
     ("feishu.notify_dispatch", _BOOL, "feishu.notify_dispatch 必须为布尔值（true/false）"),
     ("feishu.dm_quote_reply", _BOOL, "feishu.dm_quote_reply 必须为布尔值（true/false）"),
+    ("feishu.card_actions", _BOOL, "feishu.card_actions 必须为布尔值（true/false）"),
     ("feishu.heartbeat_timeout", _POS_NUM, "feishu.heartbeat_timeout 必须为正数"),
     ("feishu.poll_interval", _POS_NUM, "feishu.poll_interval 必须为正数"),
     ("feishu.reconnect_delay", _POS_NUM, "feishu.reconnect_delay 必须为正数"),

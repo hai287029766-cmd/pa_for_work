@@ -677,7 +677,11 @@ class TestM4bPlugins(IsolatedDuduTestCase):
 
                 sent1 = _sent_items(self.read_lark_store())
                 self.assertEqual(sent1[-1]["msg_type"], "interactive")
-                _assert_no_interactive_elements(self, sent1[-1]["content"])
+                gl_card = json.loads(sent1[-1]["content"]) if isinstance(sent1[-1]["content"], str) else sent1[-1]["content"]
+                self.assertEqual(gl_card["schema"], "2.0")
+                gl_cols = [el for el in gl_card["body"]["elements"] if el.get("tag") == "column_set"]
+                self.assertEqual(len(gl_cols), 1)
+                self.assertEqual([c["elements"][0]["behaviors"][0]["value"]["decision"] for c in gl_cols[0]["columns"]], ["approve_once", "approve_always", "reject"])
 
                 apr_gl = kernel.tools.list_approvals(statuses=("pending",))[0]["id"]
                 msg_ok = kernel.feishu.accept_raw(_dm_msg("om_r9_gl_1", f"/同意并以后不再问 {apr_gl}", ts_ms=1797400001000))

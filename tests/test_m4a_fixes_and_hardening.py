@@ -582,7 +582,7 @@ class TestM4aFixesAndHardening(IsolatedDuduTestCase):
             sock.unlink(missing_ok=True)
 
     def test_display_only_cards_and_single_event_consumer(self):
-        """方案 A：只启动 im.message.receive_v1 单事件长连接，不启动 card.action.trigger；看板和审批卡均不含交互按钮。"""
+        """feishu.card_actions=False 时仅启单事件长连接且审批卡无按钮；默认 True 时启双事件长连接且审批卡为 Card 2.0 按钮卡（看板卡仍纯展示）。"""
         from dudu_core.board import build_board_card, build_outward_approval_card
 
         started_events = self.root / "started_events.log"
@@ -606,18 +606,36 @@ class TestM4aFixesAndHardening(IsolatedDuduTestCase):
             """,
         )
 
-        ch = FeishuChannel(self.state_dir, config_override=self.config_path, enable_listener=True)
-        ch.start()
+        # 1) card_actions=False：仅单连接 im.message.receive_v1
+        cfg_off = json.loads(json.dumps(self.default_cfg))
+        cfg_off.setdefault("feishu", {})["card_actions"] = False
+        self.write_config(cfg_off)
+        ch_off = FeishuChannel(self.state_dir, config_override=self.config_path, enable_listener=True)
+        ch_off.start()
         try:
-            self.assertTrue(wait_until(lambda: ch.connected and started_events.exists(), timeout=5.0))
+            self.assertTrue(wait_until(lambda: ch_off.connected and started_events.exists(), timeout=5.0))
             time.sleep(0.15)
         finally:
-            ch.stop()
+            ch_off.stop()
+        events_off = [ln.strip() for ln in started_events.read_text("utf-8").splitlines() if ln.strip()]
+        self.assertTrue(events_off)
+        self.assertTrue(all(ev == "im.message.receive_v1" for ev in events_off))
+        self.assertNotIn("card.action.trigger", events_off)
 
-        events = [ln.strip() for ln in started_events.read_text("utf-8").splitlines() if ln.strip()]
-        self.assertTrue(events)
-        self.assertTrue(all(ev == "im.message.receive_v1" for ev in events))
-        self.assertNotIn("card.action.trigger", events)
+        # 2) card_actions=True（默认）：双连接 im.message.receive_v1 + card.action.trigger
+        started_events.write_text("", encoding="utf-8")
+        cfg_on = json.loads(json.dumps(self.default_cfg))
+        cfg_on.setdefault("feishu", {})["card_actions"] = True
+        self.write_config(cfg_on)
+        ch_on = FeishuChannel(self.state_dir, config_override=self.config_path, enable_listener=True)
+        ch_on.start()
+        try:
+            self.assertTrue(wait_until(lambda: ch_on.connected and ch_on.card_connected, timeout=5.0))
+            time.sleep(0.15)
+        finally:
+            ch_on.stop()
+        events_on = {ln.strip() for ln in started_events.read_text("utf-8").splitlines() if ln.strip()}
+        self.assertEqual(events_on, {"im.message.receive_v1", "card.action.trigger"})
 
         board_card = build_board_card({
             "generated_text": "2026-12-16 19:00",
@@ -625,14 +643,26 @@ class TestM4aFixesAndHardening(IsolatedDuduTestCase):
             "projects": [],
             "usage": {"overall": {"today": {"tokens_text": "0", "cost_text": "$0.00"}, "7d": {"tokens_text": "0", "cost_text": "$0.00"}, "30d": {"tokens_text": "0", "cost_text": "$0.00"}}},
         })
-        self.assertFalse(any(el.get("tag") == "action" for el in board_card["elements"]))
+        self.assertFalse(any(el.get("tag") in ("action", "button") for el in board_card["elements"]))
 
-        apr_card = build_outward_approval_card({"id": "apr-1", "tool": "send-msg", "command": ["echo", "hi"]})
-        self.assertFalse(any(el.get("tag") == "action" for el in apr_card["elements"]))
-        apr_text = json.dumps(apr_card, ensure_ascii=False)
-        self.assertIn("/同意 apr-1", apr_text)
-        self.assertIn("/拒绝 apr-1", apr_text)
-        self.assertIn("以后这类不再问 apr-1", apr_text)
+        apr_plain = build_outward_approval_card({"id": "apr-1", "tool": "send-msg", "command": ["echo", "hi"]}, interactive=False)
+        self.assertEqual(apr_plain["schema"], "2.0")
+        self.assertFalse(any(el.get("tag") in ("action", "column_set") for el in apr_plain["body"]["elements"]))
+        apr_plain_text = json.dumps(apr_plain, ensure_ascii=False)
+        self.assertIn("/同意 apr-1", apr_plain_text)
+        self.assertIn("/拒绝 apr-1", apr_plain_text)
+        self.assertIn("以后这类不再问 apr-1", apr_plain_text)
+
+        apr_btn = build_outward_approval_card({"id": "apr-1", "tool": "send-msg", "command": ["echo", "hi"]})
+        self.assertEqual(apr_btn["schema"], "2.0")
+        col_sets = [el for el in apr_btn["body"]["elements"] if el.get("tag") == "column_set"]
+        self.assertEqual(len(col_sets), 1)
+        decs = [c["elements"][0]["behaviors"][0]["value"]["decision"] for c in col_sets[0]["columns"]]
+        self.assertEqual(decs, ["approve_once", "approve_always", "reject"])
+        apr_btn_text = json.dumps(apr_btn, ensure_ascii=False)
+        self.assertIn("/同意 apr-1", apr_btn_text)
+        self.assertIn("/拒绝 apr-1", apr_btn_text)
+        self.assertIn("以后这类不再问 apr-1", apr_btn_text)
 
     def test_g14_silent_long_connection_no_kill_no_poll(self):
         """G14：长连接静默超过原 60 秒阈值时不误判断线、不杀子进程、不触发轮询。"""

@@ -841,7 +841,7 @@ def build_board_card(snapshot, *, url=""):
             "header": {"title": {"tag": "plain_text", "content": f"{aname} Agent 管理看板（{snapshot['generated_text']}）"}, "template": "blue"}, "elements": elements}
 
 
-def build_outward_approval_card(apr, *, project_label="", dir_targets=None):
+def build_outward_approval_card(apr, *, project_label="", dir_targets=None, interactive=True, resolved_status=None, resolved_note=""):
     cmd_str = " ".join(apr.get("command") or [])
     irrev = "\n- **风险提示**：该工具标记为不可逆动作" if apr.get("irreversible") else ""
     eff_dirs = dir_targets if dir_targets is not None else extract_approval_dir_targets(
@@ -851,7 +851,7 @@ def build_outward_approval_card(apr, *, project_label="", dir_targets=None):
         free_params=apr.get("free_params") or (),
     )
     dir_hint = ""
-    if eff_dirs:
+    if eff_dirs and not apr.get("authz_managed"):
         first_dir = next(iter(eff_dirs.values()))
         dir_hint = (
             f"\n如需按目录长期放行（同目标批量发文件免逐个确认），可回复：`/同意目录 {apr['id']}`"
@@ -868,21 +868,81 @@ def build_outward_approval_card(apr, *, project_label="", dir_targets=None):
         else:
             sd = "无"
         job_hint = f"\n- **执行模式**：后台原生托管作业（退出自动回调）｜互斥组：{mg}（{js.get('mutex_mode') or 'exclusive'}）｜软止损：{sd}"
-    body = (
+    base_body = (
         f"- **申请编号**：`{apr['id']}`\n- **工具**：{apr['tool']}"
         + (f"（{apr['description']}）" if apr.get("description") else "")
         + f"\n- **发起方**：{apr.get('caller_role') or '未知'}"
         + (f"（任务 {apr['task_id']}）" if apr.get("task_id") else "")
         + job_hint
-        + f"\n- **完整命令**：`{cmd_str}`{irrev}\n"
-        + f"请直接回复文字：`/同意 {apr['id']}`、`/拒绝 {apr['id']}`，或回复「以后这类不再问 {apr['id']}」。"
-        + dir_hint
+        + f"\n- **完整命令**：`{cmd_str}`{irrev}"
     )
-    elements = [{"tag": "div", "text": {"tag": "lark_md", "content": body}}]
     topic = str(project_label or apr.get("project") or apr.get("tool") or "对外工具").strip()
     caller = str(apr.get("caller_role") or "系统").strip()
-    return {"config": {"wide_screen_mode": True, "update_multi": True},
-            "header": {"title": {"tag": "plain_text", "content": f"【待审批｜{topic}｜{caller}】对外工具执行确认：{apr['tool']}"}, "template": "orange"}, "elements": elements}
+    status_norm = str(resolved_status or "").strip().lower()
+    elements = []
+    if status_norm:
+        if status_norm == "approved":
+            template = "green"
+            title = f"【已同意｜{topic}｜{caller}】对外工具已放行：{apr['tool']}"
+        elif status_norm == "rejected":
+            template = "red"
+            title = f"【已拒绝｜{topic}｜{caller}】对外工具已拒绝：{apr['tool']}"
+        else:
+            template = "grey"
+            title = f"【已处理｜{topic}｜{caller}】对外工具审批：{apr['tool']}"
+        note_text = str(resolved_note or resolved_status).strip()[:300]
+        elements.append({"tag": "markdown", "content": f"{base_body}\n- **处理结果**：{note_text}"})
+    else:
+        template = "orange"
+        title = f"【待审批｜{topic}｜{caller}】对外工具执行确认：{apr['tool']}"
+        hint_prefix = "可直接点下方按钮处理，或回复文字" if interactive else "请直接回复文字"
+        body = (
+            f"{base_body}\n"
+            + f"{hint_prefix}：`/同意 {apr['id']}`、`/拒绝 {apr['id']}`，或回复「以后这类不再问 {apr['id']}」。"
+            + dir_hint
+        )
+        elements.append({"tag": "markdown", "content": body})
+        if interactive:
+            btn_specs = [
+                ("同意本次", "primary_filled", "approve_once"),
+                ("同意并长期放行", "default", "approve_always"),
+            ]
+            if eff_dirs and not apr.get("authz_managed"):
+                btn_specs.append(("按目录放行", "default", "approve_dir"))
+            btn_specs.append(("拒绝", "danger", "reject"))
+            cols = [
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [{
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": label},
+                        "type": btype,
+                        "size": "small",
+                        "behaviors": [{
+                            "type": "callback",
+                            "value": {
+                                "dudu_action": "approval_decide",
+                                "approval_id": str(apr["id"]),
+                                "decision": dec,
+                            },
+                        }],
+                    }],
+                }
+                for label, btype, dec in btn_specs
+            ]
+            elements.append({
+                "tag": "column_set",
+                "flex_mode": "flow",
+                "horizontal_spacing": "small",
+                "columns": cols,
+            })
+    return {
+        "schema": "2.0",
+        "config": {"update_multi": True, "width_mode": "default", "enable_forward": False},
+        "header": {"title": {"tag": "plain_text", "content": title}, "template": template},
+        "body": {"direction": "vertical", "vertical_spacing": "medium", "elements": elements},
+    }
 
 
 def render_board_html(snapshot=None, *, token=""):
