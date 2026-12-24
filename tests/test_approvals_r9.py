@@ -204,7 +204,7 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 self.assertEqual(len(kernel.approvals.list_rules()), 1)
 
                 # 等待：第 1 次动作执行完成（含状态落盘与后台空闲）
-                apr1_id = kernel.tools.list_approvals(statuses=("pending", "approved", "done"))[0]["id"]
+                apr1_id = kernel.tools.list_approvals(statuses=("pending", "approved", "executing", "done"))[0]["id"]
                 self.assertTrue(wait_until(
                     lambda: (
                         call_log.is_file()

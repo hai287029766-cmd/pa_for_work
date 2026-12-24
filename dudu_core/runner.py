@@ -293,11 +293,22 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
             if str(it.get("reply_target") or "").strip()
         }
         multi_route = (not role.get("lead")) and len(distinct_routes) > 1
-        hdr_note = (
-            "（各信回传目标或原话题不同：请按信件编号逐封分段输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需回传写 `[NO_REPLY]`，内核将严格按原归属分别投递，严禁跨事项误回）"
-            if multi_route
-            else "（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"
-        )
+        lead_anchors = {
+            (
+                str(it.get("reply_chat_id") or "").strip(),
+                str(it.get("reply_to") or "").strip(),
+                bool(it.get("reply_in_thread", False)),
+                bool(it.get("is_team", False)),
+            )
+            for it in batched
+        }
+        lead_multi_anchor = bool(role.get("lead")) and len(lead_anchors) > 1
+        if multi_route:
+            hdr_note = "（各信回传目标或原话题不同：请按信件编号逐封分段输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需回传写 `[NO_REPLY]`，内核将严格按原归属分别投递，严禁跨事项误回）"
+        elif lead_multi_anchor:
+            hdr_note = "（本批含不同原话题/锚点的内部回执：如需分别回原话题，请按信件编号逐封输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需汇报写 `[NO_REPLY]`；若只需在私聊发一条综合汇总，可直接正常输出正文，内核将自动以无引用私聊发出，不会串话题）"
+        else:
+            hdr_note = "（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"
         b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】{hdr_note}"]
         for idx, it in enumerate(batched, 1):
             it_meta = [f"编号：{it.get('id', '')}", f"来源：{it.get('from', 'system')}", f"类型：{it.get('kind', 'task')}"]

@@ -73,6 +73,50 @@ def latest_slot(sched, minute):
     return minute - min((cur - o) % period for o in offsets)
 
 
+_MAX_EXPIRES_TS = dt.datetime(9999, 12, 30, 23, 59, 59, tzinfo=BEIJING).timestamp()
+
+
+def parse_expires_at(val):
+    """解析临时盯办到期时间（Unix epoch 秒、YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS] 或 ISO-8601，无时区默认北京时间）。"""
+    if isinstance(val, bool) or val is None:
+        raise RoutineError("expires_at 须为有效的 Unix 时间戳或日期时间字符串")
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0 or fval > _MAX_EXPIRES_TS:
+            raise RoutineError("expires_at 时间戳须为合法正有限数值（且不超过 9999-12-30）")
+        try:
+            fmt_bj(fval)
+        except (OverflowError, ValueError, OSError) as exc:
+            raise RoutineError(f"expires_at 超出平台可表示范围：{val}") from exc
+        return fval
+    if not isinstance(val, str) or not (raw := val.strip()) or has_forbidden_char(raw):
+        raise RoutineError("expires_at 格式无效")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            d = dt.date.fromisoformat(raw)
+        except ValueError as exc:
+            raise RoutineError(f"expires_at 日期无效：{raw}") from exc
+        return dt.datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=BEIJING).timestamp()
+    iso_s = raw.replace(" ", "T", 1)
+    if iso_s.endswith(("Z", "z")):
+        iso_s = iso_s[:-1] + "+00:00"
+    iso_s = re.sub(r"\.(\d{1,5})(?=[+-]\d{2}:\d{2}|$)", lambda m: "." + m.group(1).ljust(6, "0"), iso_s)
+    try:
+        parsed = dt.datetime.fromisoformat(iso_s)
+    except ValueError as exc:
+        raise RoutineError(f"expires_at 时间格式无效：{raw}（示例：2026-12-26 18:00 或 2026-12-26）") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=BEIJING)
+    ts = parsed.timestamp()
+    if not math.isfinite(ts) or ts <= 0 or ts > _MAX_EXPIRES_TS:
+        raise RoutineError(f"expires_at 超出允许范围：{raw}")
+    try:
+        fmt_bj(ts)
+    except (OverflowError, ValueError, OSError) as exc:
+        raise RoutineError(f"expires_at 超出平台可表示范围：{raw}") from exc
+    return ts
+
+
 def validate_row(row):
     if not isinstance(row, dict):
         raise RoutineError("例行任务须为 JSON 对象")
@@ -142,6 +186,16 @@ def validate_row(row):
             extra_policy["gate"] = validate_gate(row["gate"])
         except ValueError as exc:
             err(str(exc))
+    if "expires_at" in row and row["expires_at"] is not None:
+        try:
+            extra_policy["expires_at"] = parse_expires_at(row["expires_at"])
+        except RoutineError as exc:
+            err(str(exc))
+    if "expire_notify" in row and row["expire_notify"] is not None:
+        if type(row["expire_notify"]) is not bool:
+            err("expire_notify 须为布尔值")
+        if row["expire_notify"]:
+            extra_policy["expire_notify"] = True
     return {
         "id": ident, "to": to_name.strip(), "enabled": bool(row.get("enabled", False)),
         "schedule": copy.deepcopy(row["schedule"]), "task": task, "wake": wake,
@@ -177,8 +231,11 @@ def format_command_echo(operation, rows, *, limit=ECHO_CHUNK_LIMIT):
     hdr = f"【内核回显】dudu-core 将要在本机执行以下命令（沙箱外）（当前操作：{op_lbl}，触发时间为北京时间）："
     parts = []
     for r in rows:
-        body = json.dumps({"id": r["id"], "to": r["to"], "schedule": schedule_text(r["schedule"]),
-                           "cwd": r.get("cwd"), "wake": r.get("wake", "always"), "command": r["command"]}, ensure_ascii=False, indent=2)
+        body = json.dumps({
+            "id": r["id"], "to": r["to"], "schedule": schedule_text(r["schedule"]),
+            "cwd": r.get("cwd"), "wake": r.get("wake", "always"), "command": r["command"],
+            **({"expires_at": fmt_bj(r["expires_at"])} if r.get("expires_at") is not None else {}),
+        }, ensure_ascii=False, indent=2)
         fence = "`" * max(3, max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0) + 1)
         msg = f"{hdr}\n\n{fence}json\n{body}\n{fence}\n如不同意，可停用：dudu routines disable {r['id']}"
         if len(msg) > limit:
@@ -730,6 +787,51 @@ class RoutineManager:
                 continue
         return removed
 
+    def format_watches(self, *, include_all=False, now=None):
+        """格式化临时盯办（或全部例行）清单，供 /盯 指令直接回复。"""
+        ts = float(self.wall_clock() if now is None else now)
+        with file_lock(self.lock_path, exclusive=False):
+            rows = self._load_rows_unlocked() if self.path.is_file() else []
+            st = self._load_state_unlocked()
+        rt_map = st.get("routines") or {}
+        if include_all:
+            items = list(rows)
+            hdr = "全部例行与盯办"
+        else:
+            items = [r for r in rows if r.get("expires_at") is not None or str(r.get("id") or "").startswith("watch-")]
+            hdr = "当前临时盯办"
+        if not items:
+            tip = "暂无临时盯办。" if not include_all else "当前没有任何例行任务。"
+            return f"{tip}\n停用发 `/盯 停 <id>`，删除发 `/盯 删 <id>`，看全部例行发 `/盯 全部`。"
+        lines = [f"{hdr}（共 {len(items)} 项）："]
+        for r in items:
+            ident = r["id"]
+            rs = rt_map.get(ident) if isinstance(rt_map.get(ident), dict) else {}
+            if rs.get("phase") == "expired" and not r.get("enabled"):
+                status_lbl = "已到期"
+            elif r.get("enabled"):
+                status_lbl = "启用中"
+            else:
+                status_lbl = "已停用"
+            exp_part = ""
+            if r.get("expires_at") is not None:
+                exp_ts = float(r["expires_at"])
+                rem = int(exp_ts - ts)
+                if rem > 0:
+                    if rem >= 86400:
+                        rem_s = f"剩余 {rem // 86400}天{(rem % 86400) // 3600}小时"
+                    elif rem >= 3600:
+                        rem_s = f"剩余 {rem // 3600}小时{(rem % 3600) // 60}分钟"
+                    else:
+                        rem_s = f"剩余 {max(1, rem // 60)}分钟"
+                else:
+                    rem_s = "已过截止时间"
+                exp_part = f"｜截止：{fmt_bj(exp_ts)}（{rem_s}）"
+            brief = " ".join(str(r.get("task") or "").split())[:60]
+            lines.append(f"- `{ident}`｜{status_lbl}｜→ {r['to']}｜{schedule_text(r['schedule'])}{exp_part}｜{brief}")
+        lines.append("停用发 `/盯 停 <id>`，删除发 `/盯 删 <id>`，看全部例行发 `/盯 全部`。")
+        return "\n".join(lines)
+
     def stop(self):
         with self._active_lock:
             threads = list(self._active_cmds.values())
@@ -761,13 +863,36 @@ class RoutineManager:
                 if not rows:
                     self._has_deferred_cache = False
                     return 0
-                st, changed = self._load_state_unlocked(), False
+                st, changed, rows_changed = self._load_state_unlocked(), False, False
                 for row in rows:
                     if not row.get("enabled"):
                         continue
                     ident = row["id"]
-                    rt, slot = st["routines"].setdefault(ident, {}), latest_slot(row["schedule"], minute)
+                    rt = st["routines"].setdefault(ident, {})
                     ver = _sig_obj(row)
+                    if row.get("expires_at") is not None and ts >= float(row["expires_at"]):
+                        exp_ts = float(row["expires_at"])
+                        row["enabled"] = False
+                        rows_changed = True
+                        if self.resources is not None:
+                            self.resources.cancel_wait(f"routine:{ident}")
+                        _clear_defer_state(rt)
+                        rt.update(
+                            last_run=ts, phase="expired", woke=False,
+                            result=f"临时盯办已到期自动停止（截止：{fmt_bj(exp_ts)}）",
+                            expired_at=ts, version=_sig_obj(row),
+                        )
+                        changed = True
+                        if row.get("expire_notify") and self.mailbox is not None and self.roles is not None and self.roles.get_role(row["to"]) is not None:
+                            brief = str(row.get("task") or "").strip().splitlines()[0][:120]
+                            self.mailbox.enqueue(
+                                row["to"],
+                                f"【临时盯办到期】{ident}\n已于 {fmt_bj(exp_ts)} 自动停止，不再执行或唤醒。\n说明：{brief}",
+                                sender="routine", kind="notice", title=f"盯办到期：{ident}",
+                                event_key=f"routine-expired:{ident}:{int(exp_ts)}",
+                            )
+                        continue
+                    slot = latest_slot(row["schedule"], minute)
                     exec_sig = _exec_signature(row)
                     sched_sig = _schedule_signature(row)
                     res_sig = _resource_signature(row)
@@ -907,6 +1032,8 @@ class RoutineManager:
                     isinstance(st["routines"].get(r["id"]), dict) and st["routines"][r["id"]].get("phase") == "deferred"
                     for r in rows if r.get("enabled")
                 )
+                if rows_changed:
+                    atomic_json(self.path, rows)
                 if changed:
                     atomic_json(self.state_path, st)
         except Exception:

@@ -497,7 +497,7 @@ class BoardBuilder:
             "active_approvals_count": len(self.approvals.list_rules(include_revoked=False)) if self.approvals is not None else 0,
             "authz": authz_view,
             "active_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("queued", "running", "draining"), limit=30)] if self.jobs is not None else [],
-            "recent_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("done", "failed", "cancelled", "exited"), limit=10)] if self.jobs is not None else [],
+            "recent_jobs": [public_job_view(j, include_command=False) for j in self.jobs.list_jobs(statuses=("done", "failed", "cancelled", "exited", "unknown"), limit=10)] if self.jobs is not None else [],
             "resource_locks": self.resources.snapshot(now=now) if self.resources is not None else {"groups": []},
         }
 

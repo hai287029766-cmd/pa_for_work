@@ -554,11 +554,14 @@ class ToolStore:
                 rc, out, err, status = 126, "", f"启动工具失败：{exc}", "os_error"
 
             dur = max(0, int((float(self.clock()) - started) * 1000))
+            is_unknown = (status == "timeout") and bool(approval_id or tool.get("outward"))
+            log_status = "unknown" if is_unknown else status
             extra = {"returncode": rc, "duration_ms": dur, "stdout_preview": _clip(out, 1000), "stderr_preview": _clip(err, 1000),
                      **({"approval_id": approval_id} if approval_id else {})}
-            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode=mode_label, status=status, role=caller_role,
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode=mode_label, status=log_status, role=caller_role,
                                     task_id=task_id, run_id=run_id, letter_id=letter_id, project=project, command=full_argv, cwd=tool.get("cwd") or "", **extra))
             return {"mode": "proxied", "call_id": call_id, "tool": tool["name"], "returncode": rc,
+                    "status": status, "outcome_status": log_status,
                     "stdout": out[:MAX_IPC_OUTPUT], "stderr": err[:MAX_IPC_OUTPUT], "duration_ms": dur}
         finally:
             with self._active_lock:
@@ -712,20 +715,138 @@ class ToolStore:
                 "timeout_seconds": apr.get("timeout_seconds") or DEFAULT_TOOL_TIMEOUT,
                 "needs_credentials": bool(apr.get("needs_credentials")), "outward": True,
                 "strip_proxy": bool(apr.get("strip_proxy"))}
-        res = self._execute_proxied(
-            spec, list(apr["command"]), call_id=apr.get("call_id") or self.next_call_id(),
-            caller_role=caller, task_id=apr.get("task_id"), run_id=apr.get("run_id"),
-            letter_id=apr.get("letter_id"), project=apr.get("project"), mode_label="outward_approved",
-            approval_id=apr["id"], inject_ctx=is_managed,
-        )
         with file_lock(self.pending_lock, exclusive=True):
             data = self._load_pending_unlocked()
             if isinstance(rec := data.get(apr["id"]), dict):
-                rec["status"] = "done" if res["returncode"] == 0 else "failed"
+                rec["status"] = "executing"
+                rec["started_at"] = float(self.clock())
+                atomic_json(self.pending_path, data)
+        try:
+            res = self._execute_proxied(
+                spec, list(apr["command"]), call_id=apr.get("call_id") or self.next_call_id(),
+                caller_role=caller, task_id=apr.get("task_id"), run_id=apr.get("run_id"),
+                letter_id=apr.get("letter_id"), project=apr.get("project"), mode_label="outward_approved",
+                approval_id=apr["id"], inject_ctx=is_managed,
+            )
+        except Exception as exc:
+            err_msg = f"执行异常（{type(exc).__name__}：{exc}），外部结果不明，请先对账后再决定是否补发"
+            res = {
+                "mode": "proxied", "call_id": apr.get("call_id") or self.next_call_id(),
+                "tool": apr["tool"], "returncode": 125, "status": "error", "outcome_status": "unknown",
+                "stdout": "", "stderr": err_msg, "duration_ms": 0,
+            }
+        now_done = float(self.clock())
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            if isinstance(rec := data.get(apr["id"]), dict):
+                if res.get("outcome_status") == "unknown":
+                    rec["status"] = "unknown"
+                    rec["unknown_reason"] = (
+                        "对外工具执行超时（退出码 124），外部动作可能已实际生效，请先核对外部状态再决定是否补发，切勿盲目重跑"
+                        if res.get("returncode") == 124
+                        else (res.get("stderr") or "对外工具执行异常，外部结果不明，请先对账")[:500]
+                    )
+                    rec["reconciled_at"] = now_done
+                else:
+                    rec["status"] = "done" if res["returncode"] == 0 else "failed"
                 rec["result"] = {"returncode": res["returncode"], "stdout_preview": _clip(res["stdout"], 2000),
                                  "stderr_preview": _clip(res["stderr"], 2000), "duration_ms": res["duration_ms"]}
                 atomic_json(self.pending_path, data)
         return res
+
+    def reconcile_interrupted_approvals(self, *, now=None, include_approved=False, active_job_aprs=None, done_job_aprs=None):
+        """启动恢复或异常对账：默认仅回收 executing；启动期传 include_approved=True 且排除已重挂/已完成作业。"""
+        ts = float(self.clock() if now is None else now)
+        reason = "执行中途服务重启或进程中断，外部结果不明，请先对账确认后再决定是否补发"
+        target_statuses = ("executing", "approved") if include_approved else ("executing",)
+        act_map = active_job_aprs if isinstance(active_job_aprs, dict) else {}
+        done_map = done_job_aprs if isinstance(done_job_aprs, dict) else {}
+        marked = []
+        changed = False
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            for rec in data.values():
+                if not isinstance(rec, dict) or rec.get("status") not in target_statuses:
+                    continue
+                aid = rec.get("id")
+                if aid in act_map:
+                    rec["status"] = "launched"
+                    rec["job_id"] = str(act_map[aid])
+                    changed = True
+                    continue
+                if aid in done_map:
+                    rec["status"] = "done"
+                    rec["job_id"] = str(done_map[aid])
+                    changed = True
+                    continue
+                rec["status"] = "unknown"
+                rec["unknown_reason"] = reason
+                rec["reconciled_at"] = ts
+                marked.append(copy.deepcopy(rec))
+                changed = True
+            if changed:
+                atomic_json(self.pending_path, data)
+        for rec in marked:
+            self.log_call(self._rec(
+                call_id=rec.get("call_id") or self.next_call_id(),
+                tool=rec["tool"], mode="outward_reconcile", status="unknown",
+                role=rec.get("caller_role") or "user", task_id=rec.get("task_id"), run_id=rec.get("run_id"),
+                letter_id=rec.get("letter_id"), project=rec.get("project"), command=rec.get("command"),
+                cwd=rec.get("cwd") or "", stderr_preview=reason, approval_id=rec["id"],
+            ))
+        return marked
+
+    def mark_approval_unknown(self, apr_id, *, reason="", job_id=None):
+        """仅允许从活跃过渡态（approved/executing/launched）转入 unknown，严禁覆写已结案终态。"""
+        msg = str(reason or "后台托管作业脱离期间退出或超时中止，外部结果不明，请先对账后再决定是否补发").strip()[:500]
+        ts = float(self.clock())
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            if isinstance(rec := data.get(str(apr_id or "").strip()), dict):
+                cur_st = rec.get("status")
+                if cur_st == "unknown":
+                    if job_id and not rec.get("job_id"):
+                        rec["job_id"] = str(job_id)
+                        atomic_json(self.pending_path, data)
+                    return copy.deepcopy(rec)
+                if cur_st not in ("approved", "executing", "launched"):
+                    return copy.deepcopy(rec)
+                rec["status"] = "unknown"
+                rec["unknown_reason"] = msg
+                rec["reconciled_at"] = ts
+                if job_id:
+                    rec["job_id"] = str(job_id)
+                atomic_json(self.pending_path, data)
+                return copy.deepcopy(rec)
+        return None
+
+    def resolve_unknown_approval(self, apr_id, *, resolution, note=""):
+        res_s = str(resolution or "").strip().lower()
+        if res_s not in ("done", "failed"):
+            raise ValueError("对账结案状态仅支持 done 或 failed")
+        target = str(apr_id or "").strip()
+        resolved_rec = None
+        with file_lock(self.pending_lock, exclusive=True):
+            data = self._load_pending_unlocked()
+            rec = data.get(target)
+            if not isinstance(rec, dict):
+                return None, False
+            if rec.get("status") != "unknown":
+                return copy.deepcopy(rec), False
+            rec["status"] = res_s
+            rec["reconciled_resolution"] = res_s
+            rec["reconciled_note"] = _clip(str(note or ""), 500)
+            rec["resolved_at"] = float(self.clock())
+            atomic_json(self.pending_path, data)
+            resolved_rec = copy.deepcopy(rec)
+        self.log_call(self._rec(
+            call_id=resolved_rec.get("call_id") or self.next_call_id(),
+            tool=resolved_rec["tool"], mode="outward_reconcile_resolved", status=res_s,
+            role=resolved_rec.get("caller_role") or "user", task_id=resolved_rec.get("task_id"), run_id=resolved_rec.get("run_id"),
+            letter_id=resolved_rec.get("letter_id"), project=resolved_rec.get("project"), command=resolved_rec.get("command"),
+            cwd=resolved_rec.get("cwd") or "", stdout_preview=resolved_rec.get("reconciled_note") or "", approval_id=resolved_rec["id"],
+        ))
+        return resolved_rec, True
 
     def mark_approval_launched(self, apr_id, *, job_id=None, error=None):
         with file_lock(self.pending_lock, exclusive=True):

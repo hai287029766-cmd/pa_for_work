@@ -25,7 +25,7 @@ from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode
 from .tools_reg import _expand_env_map
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "draining"})
-TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "exited"})
+TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled", "exited", "unknown"})
 VALID_SOFT_SIGNALS = {
     "none": None,
     "term": signal.SIGTERM,
@@ -550,7 +550,7 @@ class JobManager:
                cwd="", env=None, strip_proxy=False, strip_secrets=False, title="", project=None,
                mutex_groups=(), mutex_mode="exclusive", gate=None, soft_deadline=None, soft_signal="none",
                hard_drain_timeout_seconds=None, timeout_seconds=None, reply_anchor=None,
-               approval_id=None, call_id=None):
+               approval_id=None, call_id=None, outward=False):
         now_ts = float(self.wall_clock())
         if not isinstance(command, (list, tuple)) or not command or not all(isinstance(x, str) for x in command) or not command[0].strip():
             raise JobError("作业命令须为非空字符串数组")
@@ -604,6 +604,7 @@ class JobManager:
             "reply_anchor": dict(reply_anchor) if isinstance(reply_anchor, dict) else {},
             "approval_id": approval_id,
             "call_id": call_id,
+            "outward": bool(outward or approval_id),
             "run_dir": str(rdir),
             "control_file": str(rdir / "control.json"),
             "drain_flag": str(rdir / "DRAIN"),
@@ -652,6 +653,7 @@ class JobManager:
             reply_anchor=spec.get("reply_anchor") or {},
             approval_id=apr.get("id"),
             call_id=apr.get("call_id"),
+            outward=True,
         )
 
     def adopt(self, *, pid, owner_role, callback_role=None, report_to=None, title="", project=None,
@@ -960,6 +962,8 @@ class JobManager:
             lines.append("业务摘要：" + str(receipt["summary"])[:800])
         if receipt.get("error"):
             lines.append("异常：" + str(receipt["error"])[:600])
+        if receipt.get("status") == "unknown":
+            lines.append("注意：外部动作结果不明（脱离期间退出或超时中止，无明确退出码），请先核对外部实际状态再决定是否补发，严禁盲目重跑。")
         if receipt.get("stdout_tail"):
             lines.append("stdout 尾部：\n" + receipt["stdout_tail"][-1200:])
         if receipt.get("stderr_tail"):
@@ -1025,14 +1029,17 @@ class JobManager:
                         rc = biz["rc"]
                     elif type(biz.get("returncode")) is int:
                         rc = biz["returncode"]
+                is_outward = bool(job.get("approval_id") or job.get("outward"))
                 if force_status:
                     status, exit_status = force_status, force_status
                 elif cancelled_reason:
                     status, exit_status = "cancelled", "cancelled"
+                elif hard_timeout and is_outward and rc != 0:
+                    status, exit_status = "unknown", "unknown"
                 elif rc == 0:
                     status, exit_status = "done", "ok"
                 elif rc is None:
-                    status, exit_status = "exited", "exited"
+                    status, exit_status = ("unknown", "unknown") if is_outward else ("exited", "exited")
                 else:
                     status, exit_status = "failed", f"exit_{rc}"
                 if hard_timeout:
@@ -1054,6 +1061,15 @@ class JobManager:
                 self.resources.release(f"job:{job_id}")
         if finalized_job is None:
             return None
+        if finalized_job.get("status") == "unknown" and finalized_job.get("approval_id") and self.tools is not None:
+            try:
+                self.tools.mark_approval_unknown(
+                    finalized_job["approval_id"],
+                    reason="对外后台托管作业脱离期间退出或硬超时中止，外部结果不明，请先对账再决定是否补发",
+                    job_id=finalized_job["id"],
+                )
+            except Exception:
+                logging.exception("联动标记关联审批单 unknown 失败（job=%s, apr=%s）", finalized_job["id"], finalized_job["approval_id"])
         if finalized_job.get("tool_name") and self.tools is not None:
             try:
                 rec = finalized_job["receipt"]
@@ -1210,15 +1226,18 @@ class JobManager:
                 if (now_ts - float(job["started_at"])) >= float(job["timeout_seconds"]):
                     hard_hit = True
             if hard_hit:
+                is_outward = bool(job.get("approval_id") or job.get("outward"))
+                hard_status = "unknown" if is_outward else "failed"
+                hard_reason = "硬超时终止（外部结果不明，请先对账）" if is_outward else "硬超时终止"
                 with self._mem_lock:
-                    self._pending_exit_override[jid] = ("failed", "硬超时终止", True)
+                    self._pending_exit_override[jid] = (hard_status, hard_reason, True)
                 self._signal_job(job, signal.SIGTERM)
                 deadline = time.monotonic() + 1.0
                 while time.monotonic() < deadline and is_same_process_alive(job.get("pid"), job.get("lstart") or ""):
                     time.sleep(0.05)
                 if is_same_process_alive(job.get("pid"), job.get("lstart") or ""):
                     self._signal_job(job, signal.SIGKILL)
-                self._finalize_job_exit(jid, returncode=None, cancelled_reason="硬超时终止", force_status="failed", hard_timeout=True)
+                self._finalize_job_exit(jid, returncode=None, cancelled_reason=hard_reason, force_status=hard_status, hard_timeout=True)
                 continue
             with self._mem_lock:
                 has_inproc_waiter = jid in self._procs

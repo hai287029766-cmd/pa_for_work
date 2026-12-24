@@ -44,7 +44,7 @@ from .paths import has_forbidden_char, state_dir
 from .projects import ProjectError, ProjectStore
 from .resources import ResourceCoordinator
 from .roles import RoleError, RoleStore
-from .routines import RoutineManager
+from .routines import RoutineError, RoutineManager
 from .runner import Runner, TokenRegistry
 from .skills import SkillStore
 from .social_fast import fast_social_triage
@@ -66,7 +66,7 @@ _DIR_APPROVE_EXACT = frozenset({
 _BULK_REJECT_CMDS = frozenset({"/拒绝全部", "/拒绝所有", "/清空审批"})
 _BULK_REJECT_ARGS = frozenset({"全部", "所有", "all", "--all", "*"})
 _DM_ONLY_PREFIXES = (
-    "/绑定", "/授权", "/同意", "/拒绝", "/拒绝全部", "/拒绝所有", "/清空审批",
+    "/绑定", "/授权", "/盯", "/同意", "/拒绝", "/拒绝全部", "/拒绝所有", "/清空审批",
     "/同意目录", "/同意并按目录放行", "/同意并以后不再问", "/同意并以后这类不再问", "/长期同意", "/切换", "/助手名", "/改名",
 )
 
@@ -637,6 +637,33 @@ class Kernel:
                     if (req := self.mailbox.mark_stalled_requeue(rn, lt["id"])) is not None:
                         self.recovered_letters.append(req)
         self.routines.recover_on_startup(now=float(self.wall_clock()))
+        active_job_aprs = {
+            str(j["approval_id"]): str(j["id"])
+            for j in self.jobs.list_jobs(statuses=("queued", "running", "draining"), limit=500)
+            if j.get("approval_id")
+        }
+        done_job_aprs = {
+            str(j["approval_id"]): str(j["id"])
+            for j in self.jobs.list_jobs(statuses=("done",), include_done=True, limit=500)
+            if j.get("approval_id")
+        }
+        self.reconciled_unknown_approvals = self.tools.reconcile_interrupted_approvals(
+            now=float(self.wall_clock()),
+            include_approved=True,
+            active_job_aprs=active_job_aprs,
+            done_job_aprs=done_job_aprs,
+        )
+        for uapr in self.reconciled_unknown_approvals:
+            u_id, u_tool, u_caller = uapr["id"], uapr["tool"], uapr.get("caller_role") or "未知"
+            u_msg = (
+                f"【结果不明｜需先对账｜{self._project_label(uapr.get('project')) or u_tool}】\n"
+                f"对外工具「{u_tool}」（申请：{u_id}，发起方：{u_caller}）在执行中途遇到服务重启或中断，外部动作可能已生效。\n"
+                f"已标记为 unknown，请先核对外部实际状态再决定是否补发，切勿盲目重跑。"
+            )
+            if u_caller and u_caller != "user" and self.roles.get_role(u_caller):
+                self.mailbox.enqueue(u_caller, u_msg, sender="system", project=uapr.get("project"), kind="tool_result", event_key=f"outward-unknown:{u_id}")
+            if self.feishu is not None and is_paired(load_config(self.config_override)):
+                self.feishu.send(f"outward-unknown-{u_id}", u_msg)
 
     def _start_takeovers(self):
         if self._takeovers_started:
@@ -693,7 +720,13 @@ class Kernel:
             return len(self._active_roles) + len(self._active_social) + len(self._active_tasks)
 
     def format_status(self):
-        return format_status_text(self.roles, self.mailbox, self.tasks, now=float(self.wall_clock()), cfg=load_config(self.config_override))
+        base = format_status_text(self.roles, self.mailbox, self.tasks, now=float(self.wall_clock()), cfg=load_config(self.config_override))
+        unknowns = self.tools.list_approvals(statuses=("unknown",))
+        if unknowns:
+            ids = "、".join(u["id"] for u in unknowns[:5])
+            suffix = f" 等 {len(unknowns)} 条" if len(unknowns) > 5 else ""
+            base += f"\n待对账外部动作（unknown）：{len(unknowns)} 条（编号：{ids}{suffix}）"
+        return base
 
     def refresh_team_roster(self, *, force=False):
         with self._roster_lock:
@@ -928,6 +961,35 @@ class Kernel:
         if not is_team:
             if _match_cmd(body, "/授权"):
                 self.feishu.send(f"cmd-{mid}", self.approvals.format_list(include_revoked=body[len("/授权"):].strip() in ("全部", "all", "--all")))
+                return
+            if _match_cmd(body, "/盯"):
+                w_rest = body[len("/盯"):].strip()
+                w_parts = w_rest.split() if w_rest else []
+                if not w_parts or w_parts[0] in ("列表", "list"):
+                    self.feishu.send(f"cmd-{mid}", self.routines.format_watches(include_all=False, now=float(self.wall_clock())))
+                elif w_parts[0].lower() in ("全部", "all", "--all"):
+                    self.feishu.send(f"cmd-{mid}", self.routines.format_watches(include_all=True, now=float(self.wall_clock())))
+                elif w_parts[0].lower() in ("停", "暂停", "disable") and len(w_parts) == 2:
+                    if w_parts[1].lower() == "all":
+                        self.feishu.send(f"cmd-{mid}", "为防误停全部常驻例行，`/盯 停` 不支持 `all`，请填写具体盯办 id。")
+                    else:
+                        try:
+                            res_w = self.routines.set_enabled(w_parts[1], False)
+                            cnt = len(res_w.get("changed") or ())
+                            self.feishu.send(f"cmd-{mid}", f"已停用盯办 `{w_parts[1]}`。" if cnt else f"盯办 `{w_parts[1]}` 本来就已停用。")
+                        except RoutineError as exc:
+                            self.feishu.send(f"cmd-{mid}", str(exc))
+                elif w_parts[0].lower() in ("删", "撤", "remove", "rm") and len(w_parts) == 2:
+                    if w_parts[1].lower() == "all":
+                        self.feishu.send(f"cmd-{mid}", "为防误删全部常驻例行，`/盯 删` 不支持 `all`，请填写具体盯办 id。")
+                    else:
+                        try:
+                            self.routines.remove_row(w_parts[1])
+                            self.feishu.send(f"cmd-{mid}", f"已删除盯办 `{w_parts[1]}`。")
+                        except RoutineError as exc:
+                            self.feishu.send(f"cmd-{mid}", str(exc))
+                else:
+                    self.feishu.send(f"cmd-{mid}", "用法：`/盯`（看临时盯办）、`/盯 全部`（看全部例行）、`/盯 停 <id>`、`/盯 删 <id>`")
                 return
             if (m_rev := _REVOKE_RULE_RE.match(body)) is not None:
                 try:
@@ -1296,7 +1358,14 @@ class Kernel:
             res = self.tools.execute_approved(apr)
             plabel = self._project_label(apr.get("project")) or apr["tool"]
             caller_lbl = apr.get("caller_role") or "系统"
-            summary = f"【已交付｜{plabel}｜{caller_lbl}】\n【对外工具执行完成】{apr['tool']}（{apr['id']}）｜退出码：{res['returncode']}"
+            if res.get("outcome_status") == "unknown":
+                summary = (
+                    f"【结果不明｜需先对账｜{plabel}｜{caller_lbl}】\n"
+                    f"【对外工具执行超时】{apr['tool']}（{apr['id']}）｜退出码：{res['returncode']}｜状态：unknown\n"
+                    f"外部动作可能已实际生效，请先核对外部状态再决定是否补发，切勿盲目重跑。"
+                )
+            else:
+                summary = f"【已交付｜{plabel}｜{caller_lbl}】\n【对外工具执行完成】{apr['tool']}（{apr['id']}）｜退出码：{res['returncode']}"
             if op := (res.get("stdout") or "").strip()[:1500]:
                 summary += f"\n输出：\n{op}"
             if ep := (res.get("stderr") or "").strip()[:800]:
@@ -2878,6 +2947,56 @@ class Kernel:
             action_tag = "纯告知" if pending_children else "已交付"
         any_children = pending_children or bool(explicit_targets)
         if outcome.get("lead"):
+            if is_batched:
+                valid_ids = [str(it.get("id") or "") for it in batched if it.get("id")]
+                seg_replies = _extract_batch_letter_replies(cleaned, valid_ids) if outcome.get("ok") else {}
+                if seg_replies:
+                    for it in batched:
+                        it_id = str(it.get("id") or "")
+                        if it_id not in seg_replies:
+                            logging.warning("主理合并批次分段回传遗漏信件 %s（主信=%s），按原归属发兜底通知", it_id, lt["id"])
+                            fb_body = f"本批合并处理结果未单独包含信件 {it_id} 的分段结论，为防跨事项串话题，请核查主信件 {lt['id']} 或按需重试。"
+                            self._send_letter_reply(
+                                it,
+                                self._sign_reply(rn, it, outcome, fb_body, action_tag="纯告知", meta_topic=it.get("title") or "", has_pending_children=any_children),
+                            )
+                            continue
+                        it_act, it_topic, it_body = _parse_meta_and_classify(
+                            seg_replies[it_id],
+                            has_pending_children=(pending_children and it_id == lt["id"]),
+                            is_result_letter=(it.get("kind") == "result"),
+                        )
+                        if _is_no_reply(it_body):
+                            continue
+                        self._send_letter_reply(
+                            it,
+                            self._sign_reply(rn, it, outcome, it_body, action_tag=it_act, meta_topic=it_topic, has_pending_children=(any_children and it_id == lt["id"])),
+                        )
+                    return
+                lead_anchors = {
+                    (
+                        str(it.get("reply_chat_id") or "").strip(),
+                        str(it.get("reply_to") or "").strip(),
+                        bool(it.get("reply_in_thread", False)),
+                        bool(it.get("is_team", False)),
+                    )
+                    for it in batched
+                }
+                if len(lead_anchors) > 1:
+                    if any(bool(it.get("is_team")) for it in batched):
+                        for anc_it in batched:
+                            warn_body = f"本批合并处理结果未按信件编号分段，为防跨群话题串台，已暂缓自动回传混合正文，请核查主信件 {lt['id']}。"
+                            self._send_letter_reply(
+                                anc_it,
+                                self._sign_reply(rn, anc_it, outcome, warn_body, action_tag="纯告知", meta_topic=anc_it.get("title") or "", has_pending_children=any_children),
+                            )
+                        return
+                    unquoted_lt = dict(lt, reply_to="", reply_chat_id="", reply_in_thread=False, is_team=False)
+                    self.feishu.send_md(
+                        f"reply-{lt['id']}",
+                        self._sign_reply(rn, unquoted_lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children),
+                    )
+                    return
             self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
             return
         if is_batched:

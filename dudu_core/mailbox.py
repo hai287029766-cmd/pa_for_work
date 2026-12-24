@@ -14,6 +14,7 @@ _SEQ = itertools.count(1)
 _CTRL_CLEAN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 ACTIVE_STATUSES, TERMINAL_STATUSES = frozenset({"queued", "running"}), frozenset({"done", "failed", "cancelled", "superseded"})
 _VALID_PRIORITIES = frozenset({"", "high", "normal", "low"})
+_PURE_INTERNAL_RECEIPT_KINDS = frozenset({"task_summary", "result", "job_result", "tool_result"})
 
 
 def _letter_tier(letter, lead_name="主理"):
@@ -389,7 +390,13 @@ class Mailbox:
                             continue
                         cand_anchor = _anchor_key(lc)
                         if is_lead:
-                            if cand_anchor != anchor1:
+                            both_pure = (
+                                not bool(l1.get("is_team"))
+                                and l1.get("kind") in _PURE_INTERNAL_RECEIPT_KINDS
+                                and lc.get("kind") in _PURE_INTERNAL_RECEIPT_KINDS
+                                and str(lc.get("channel_tag") or "") == str(l1.get("channel_tag") or "")
+                            )
+                            if not both_pure and cand_anchor != anchor1:
                                 continue
                         elif is_rt1:
                             if cand_anchor != anchor1:
