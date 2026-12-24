@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
 from ..paths import socket_path
-from ..permissions import SANDBOX_EXEC, resolved, sandbox_wrap, sbpl
+from ..permissions import SANDBOX_EXEC, filter_safe_tool_paths, protected_paths, resolved, safe_task_read_path, sandbox_wrap, sbpl, task_read_boundary
 from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 DEFAULT_MODEL = "deepseek-v4-pro"
@@ -191,7 +191,7 @@ def build_sbpl_profile(*, task_session, cwd, writable_roots=(), home, work, sock
 
 
 def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
+        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, dsh_home=None, clock=time.monotonic,
         stop_event=None, cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
@@ -199,7 +199,31 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
     rmodel, binary = resolve_model(model=model, cfg=cfg), resolve_binary(cfg)
     if not binary:
         return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
-    raw_dirs = (list(read_allow_roots or ([cwd] if cwd else ())) if read_only
+    eff_read_allow = read_allow_roots
+    if read_only and isinstance(read_dirs, (list, tuple)) and read_dirs:
+        w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
+        r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
+            cfg, r_den=r_den, state_base=state_base, config_override=config_override,
+        )
+        def _safe_is_dir(p):
+            try:
+                return p.is_dir()
+            except (OSError, ValueError):
+                return False
+
+        safe_rds = [
+            str(rp) for rd in read_dirs
+            if (rp := safe_task_read_path(
+                rd, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+                kb_roots=kb_roots, runtime_blocked=runtime_blocked,
+                allowed_scratch_dirs=(), allow_worktree_child=None, allow_worktrees_root=False,
+            )) is not None and _safe_is_dir(rp)
+        ]
+        safe_rds = filter_safe_tool_paths(safe_rds, write_protected=w_den, read_protected=r_den)
+        if safe_rds:
+            base_allows = list(read_allow_roots) if isinstance(read_allow_roots, (list, tuple)) else ([cwd] if (read_allow_roots is None and cwd) else [])
+            eff_read_allow = list(dict.fromkeys([*base_allows, *safe_rds]))
+    raw_dirs = (list(eff_read_allow or ([cwd] if cwd else ())) if read_only
                 else ([*(writable_roots or ()), *([cwd] if cwd else ())] if task_session else [*add_dirs, cwd, knowledge_dir(cfg), projects_dir(cfg)]))
     dirs = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in raw_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     base_url = _resolve_base_url(cfg)
@@ -233,7 +257,7 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
             argv = sandbox_wrap(_resolve_exec(argv), build_sbpl_profile(
                 task_session=task_session, cwd=cwd, writable_roots=writable_roots or (), home=home, work=work,
                 sock=sock, cfg=cfg, state_base=state_base, config_override=config_override, tool_state_dirs=tool_state_dirs,
-                allow_write_files=log_files, read_only=read_only, read_allow_roots=read_allow_roots,
+                allow_write_files=log_files, read_only=read_only, read_allow_roots=eff_read_allow,
             ))
         merged = {**(extra_env or {}), "DSH_HOME": str(home), "DUDU_SOCKET": str(sock),
                   "TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)}

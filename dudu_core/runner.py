@@ -345,7 +345,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
     else:
         cmds = [
             f"本轮可用 dudu 命令（路径：{BIN_DIR / 'dudu'}，已加入 PATH）：",
-            '- `dudu run --to <角色|codex|gemini|claude> [--tier light|standard|heavy] [--model M] [--effort E] [--repo 路径] [--project P] [--title T] [--notify-each] "任务"`',
+            '- `dudu run --to <角色|codex|gemini|claude> [--tier light|standard|heavy] [--model M] [--effort E] [--repo 路径] [--read-dir 路径] [--project P] [--title T] [--notify-each] "任务"`',
             "- 外派任务分档口诀（`--to codex|gemini|claude` 按轻重选档，禁轻活盲跑高配）：`--tier light` 用于 CSV/回执汇总、轻量核验、格式转换；`--tier standard` 用于常规改码、独立只读审查、盲评与方案拆解；`--tier heavy` 仅用于复杂改码、疑难排障与极重推理（极难卡点才显式 `--model gpt-6.3-astra --effort high` 或 `--model gemini-pro-orchestrator-neon`）。",
             "- `dudu cancel <编号>` / `dudu status` / `dudu board --url`",
             "- `dudu project list|show <项目>` / `dudu roles|skills|tools|routines|approvals list`",
@@ -373,7 +373,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
         if role.get("lead"):
             closing.insert(0, (
                 "【主理统筹与分派原则】主理专注拆解、分派、跟进、验收与整合汇报，不把多步改码、大范围读码、长文起草、多路调研或批量脚本塞在主理单会话里硬包办。"
-                "已有对口部门的任务用 `dudu run --to <部门名>` 转交；暂无对口部门的实质重活直接 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径]` 派一次性任务会话（可并发多路取数）。"
+                "已有对口部门的任务用 `dudu run --to <部门名>` 转交；暂无对口部门的实质重活直接 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径] [--read-dir 路径]` 派一次性任务会话（可并发多路取数）。"
                 "系统已默认静默独立的 `【派活】` 系统弹窗，若本轮派出了后台部门或任务会话，请在回复正文中顺带用一句话交代派了谁处理、何时交。"
                 "选型参考：写码/重构/修 Bug/跑数优先 `codex`（必带 `--repo`），综合调研/写作/方案/设计优先 `gemini`，代码审查优先用与作者不同的底座。"
                 "收到部门或任务会话交卷时，先把底层实现细节翻译为用户视角的业务结果与体验变化；除非用户点名追问代码实现，向用户汇报严禁罗列代码文件名、函数/变量名、行号、内部测试命令或任务会话编号（`t-...`），底层证据留存项目卡备查。"
@@ -381,7 +381,7 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
         else:
             closing.insert(0, (
                 "【执行分工原则】简单问答、状态确认、轻量核对可直接答复；凡涉及多步调研、大段写作/改稿、代码实现/重构、批量跑数、排版配图或较长脚本执行等实质重活，"
-                "不要在部门常驻会话里直接包办到底，请调用 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径] [--project P] [--title T] \"任务与交付标准\"` "
+                "不要在部门常驻会话里直接包办到底，请调用 `dudu run --to <codex|gemini|claude> [--tier light|standard|heavy] [--repo 路径] [--read-dir 路径] [--project P] [--title T] \"任务与交付标准\"` "
                 "派发一次性任务会话（独立沙箱与上下文，可并行）执行（写码带 `--repo` 优先 `codex`，调研写作优先 `gemini`），部门负责拆解、验收交付物、更新项目卡/记忆并汇报；"
                 "若本信来自主理（或任务批次归属主理），直接将最终结论作为本轮正文输出即可，内核会自动交回主理，严禁再额外调用 `dudu run --to 主理` 造成双投递；仅当原信来自 `user` 且确需转交主理统筹跨部门或对外动作时，才调 `dudu run --to 主理`。"
             ))
@@ -419,14 +419,25 @@ def build_handoff_prompt(role, role_paths):
 def build_task_prompt(task, *, stalled_retry=False, registered_tools=(), backend=""):
     parts = ["上一轮卡住被中断，请从中断处继续。"] if stalled_retry else []
     hdr = [f"任务会话编号：{task['id']}", f"派出角色：{task['owner_role']}", *(f"{lbl}：{task[k]}" for lbl, k in (("标题", "title"), ("项目", "project"), ("档位", "effective_tier")) if task.get(k))]
+    scratch = str(task.get("scratch_dir") or "").strip() or next(
+        (str(w) for w in (task.get("writable_roots") or ()) if str(w).startswith("/private/tmp/dudu-task-")),
+        "",
+    )
     if task.get("worktree"):
         hdr.append(f"工作树目录：{task['worktree']}（本地分支：{task['branch']}，基准：{task.get('base_sha', '')[:12]}）")
-        if len(task.get("writable_roots") or ()) > 1:
-            hdr.append("额外可写项目知识库目录：" + "、".join(task["writable_roots"][1:]))
-        scope = "你正在沙箱隔离的独立 git worktree 中执行一次性任务。只允许在工作树内新建或修改文件，严禁推送、合并或访问凭据与内核目录；沙箱内禁止直接操作 .git，写好文件后内核会自动在本地分支提交并收集 diff --stat。"
+        extra_kb = [w for w in (task.get("writable_roots") or ())[1:] if w and w != scratch]
+        if extra_kb:
+            hdr.append("额外可写项目知识库目录：" + "、".join(extra_kb))
+        scope = "你正在沙箱隔离的独立 git worktree 中执行一次性任务。只允许在工作树（以及本轮隔离临时目录）内新建或修改文件，严禁推送、合并或访问凭据与内核目录；沙箱内禁止直接操作 .git，写好文件后内核会自动在本地分支提交并收集 diff --stat。"
     else:
         hdr.append(f"本轮临时工作目录：{task['work_dir']}")
-        scope = "你正在沙箱隔离的一次性任务会话中工作，只能在当前工作目录写入文件，严禁访问凭据或内核目录。"
+        scope = "你正在沙箱隔离的一次性任务会话中工作，只能在当前工作目录（以及本轮隔离临时目录）写入文件，严禁访问凭据或内核目录。"
+    if scratch and scratch != str(task.get("work_dir") or ""):
+        hdr.append(f"本轮隔离临时目录：{scratch}（如需建临时目录试打补丁、拷贝隔离副本或放中间产物，请统一建在此目录下，勿在 /tmp 根目录新建目录以免被只读白名单拦截）")
+    elif scratch:
+        hdr.append("临时子目录约束：如需建隔离临时子目录试打补丁或放中间产物，请建在当前工作目录下，勿在 /tmp 根目录新建目录以免被只读白名单拦截")
+    if task.get("read_dirs"):
+        hdr.append("额外只读目录：" + "、".join(str(x) for x in task["read_dirs"]))
     parts.append("\n".join(hdr) + "\n\n" + scope)
     if registered_tools:
         dudu_bin = BIN_DIR / "dudu"
@@ -573,7 +584,7 @@ class Runner:
 
     def _invoke_backend(self, backend, prompt, *, cfg, run_id, session, token, cwd, model, effort,
                         extra_env, meta_obj, process_meta, dsh_sub, task_session=False, lead=False,
-                        add_dirs=(), writable_roots=None, repo=None, cancel_event=None,
+                        add_dirs=(), read_dirs=(), writable_roots=None, repo=None, cancel_event=None,
                         read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
         rdir = runs_root(self.base) / run_id
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -595,6 +606,8 @@ class Runner:
                       stop_event=self.stop_event, cancel_event=cancel_event, stdout_log=out_l,
                       on_spawn=self._make_on_spawn(mpath, fmeta, token=token), process_meta=process_meta,
                       max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
+            if read_dirs:
+                kw["read_dirs"] = tuple(read_dirs)
             if backend == "deepseek":
                 if dsh_sub:
                     kw["dsh_home"] = self.base / "dsh-home" / dsh_sub
@@ -940,6 +953,7 @@ class Runner:
                     process_meta={"task_id": t["id"], "owner_role": t["owner_role"], "lead": False, "run_id": rid,
                                   **({"no_local_tools": True} if is_agy else {})},
                     dsh_sub=f"task-{t['id']}", task_session=True, writable_roots=tuple(t.get("writable_roots") or (t["work_dir"],)),
+                    read_dirs=tuple(t.get("read_dirs") or ()),
                     repo=t.get("repo"), cancel_event=cancel_event,
                     max_tool_steps=(max_steps or None), soft_timeout=(soft_to or None),
                 )

@@ -131,7 +131,7 @@ def build_argv(binary, prompt, *, model, effort=DEFAULT_EFFORT, session=None, sa
 
 
 def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
+        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, network=None, tool_read_dirs=(), tool_state_dirs=(),
         read_only=False, state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,

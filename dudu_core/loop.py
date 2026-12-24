@@ -14,6 +14,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .approvals import (
@@ -41,6 +42,7 @@ from .mailbox import Mailbox
 from .media import enrich_image_attachments, format_enriched_images_block
 from .pairing import PairingError, PairingStore, is_paired
 from .paths import has_forbidden_char, state_dir
+from .permissions import _is_safe_owned_dir, resolved
 from .projects import ProjectError, ProjectStore
 from .resources import ResourceCoordinator
 from .roles import RoleError, RoleStore
@@ -1572,7 +1574,7 @@ class Kernel:
             parent_lt = self.mailbox.get_letter(auth["role"], auth["letter_id"]) if (auth.get("letter_id") and auth["role"] != "user") else None
             eff_title = title or (parent_lt.get("title") if isinstance(parent_lt, dict) else None)
             t = self.tasks.create(owner_role=owner_obj["name"], backend=to_name.lower(), text=text, batch_id=auth.get("letter_id"),
-                                  parent_letter_id=auth.get("letter_id"), report_to=rt, repo=repo, project=proj, title=eff_title,
+                                  parent_letter_id=auth.get("letter_id"), report_to=rt, repo=repo, read_dirs=body.get("read_dirs"), project=proj, title=eff_title,
                                   tier=body.get("tier") or "", model=body.get("model") or "", effort=body.get("effort") or "",
                                   mutex_groups=body.get("mutex_groups"), mutex_mode=body.get("mutex_mode") or "exclusive",
                                   gate=body.get("gate"),
@@ -1597,6 +1599,8 @@ class Kernel:
             raise RoleError("--repo 仅用于一次性任务会话（--to codex|gemini|claude）")
         if body.get("mutex_groups") or body.get("gate"):
             raise RoleError("--mutex 仅用于一次性任务会话（--to codex|gemini|claude）")
+        if "read_dirs" in body and body["read_dirs"] is not None:
+            raise RoleError("--read-dir 仅用于一次性任务会话（--to codex|gemini|claude|deepseek）")
         if body.get("notify_each"):
             raise RoleError("--notify-each 仅用于一次性任务会话（--to codex|gemini|claude|deepseek）")
         if (target := self.roles.get_role(to_name)) is None:
@@ -2779,12 +2783,33 @@ class Kernel:
                 )
                 for it in items:
                     self.tasks.mark_batch_notified(it["bid"], task_ids=[t["id"] for t in it["tasks"] if t.get("id")])
+                    task_tmp_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
+                    troot_safe = _is_safe_owned_dir(task_tmp_root)
                     for t in it["tasks"]:
                         if t.get("worktree"):
                             if not t.get("commit") and not t.get("commits"):
                                 remove_worktree(t.get("repo"), t["worktree"], branch=t.get("branch"))
-                        elif (wd := str(t.get("work_dir") or "")) and wd.startswith("/private/tmp/dudu-task-"):
-                            shutil.rmtree(wd, ignore_errors=True)
+                        if not troot_safe:
+                            continue
+                        tid = str(t.get("id") or "").strip()
+                        if re.fullmatch(r"t-[A-Za-z0-9-]+", tid):
+                            expected = task_tmp_root / tid
+                            for td in {str(t.get("scratch_dir") or ""), str(t.get("work_dir") or "")}:
+                                if not td or has_forbidden_char(td):
+                                    continue
+                                try:
+                                    cand = Path(td)
+                                    if not cand.is_absolute() or ".." in cand.parts:
+                                        continue
+                                    if cand.parent != task_tmp_root or cand.name != tid:
+                                        continue
+                                    if not _is_safe_owned_dir(cand):
+                                        continue
+                                    if resolved(cand) != resolved(expected):
+                                        continue
+                                except (OSError, ValueError):
+                                    continue
+                                shutil.rmtree(cand, ignore_errors=True)
                 self._last_task_flush_at[gkey] = now_ts
                 self.wake()
 

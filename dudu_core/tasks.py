@@ -11,10 +11,10 @@ from pathlib import Path
 
 from .backends import agy as agy_backend, codex as codex_backend, dsh as dsh_backend
 from .config import DEFAULT_CONFIG, get_setting, knowledge_dir, load_config
-from .paths import atomic_json, file_lock, fmt_bj, read_json, state_dir, tasks_root
-from .permissions import is_under, protected_paths, resolved
+from .paths import atomic_json, file_lock, fmt_bj, has_forbidden_char, read_json, state_dir, tasks_root
+from .permissions import _is_safe_owned_dir, is_under, protected_paths, resolved, safe_task_read_path, task_read_boundary
 from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode
-from .worktree import prepare_worktree
+from .worktree import prepare_worktree, remove_worktree
 
 _TASK_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/@?=&-])((?:~/|/(?:Users|private|etc|var|opt|Volumes|tmp|System|Library)/)[^\s\"'`,;；，。！？()（）\[\]{}<>*]+)"
@@ -172,9 +172,58 @@ def resolve_task_budget(task, cfg):
     return _pick("max_tool_steps"), _pick("soft_timeout_seconds")
 
 
+def _normalize_read_dirs(read_dirs, *, cfg, state_base=None, config_override=None):
+    if read_dirs is None:
+        return []
+    if not isinstance(read_dirs, (list, tuple)):
+        raise TaskError("--read-dir 须为目录路径列表")
+    r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
+        cfg, state_base=state_base, config_override=config_override,
+    )
+    out = []
+    for raw in read_dirs:
+        if not isinstance(raw, str):
+            raise TaskError(f"只读目录路径须为字符串：{raw!r}")
+        if has_forbidden_char(raw):
+            raise TaskError(f"只读目录路径包含非法字符：{raw!r}")
+        s = raw.strip()
+        if not s or not (s.startswith("/") or s == "~" or s.startswith("~/")):
+            raise TaskError(f"只读目录须为合法绝对路径：{raw!r}")
+        try:
+            is_abs = Path(s).expanduser().is_absolute()
+        except (RuntimeError, OSError, ValueError):
+            is_abs = False
+        if not is_abs:
+            raise TaskError(f"只读目录须为合法绝对路径：{raw!r}")
+        rp = safe_task_read_path(
+            s, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+            kb_roots=kb_roots, runtime_blocked=runtime_blocked,
+            allowed_scratch_dirs=(), allow_worktree_child=None, allow_worktrees_root=False,
+        )
+        if rp is None:
+            raise TaskError(f"只读目录受安全策略保护禁止访问：{s}")
+        try:
+            st = os.stat(rp)
+        except PermissionError:
+            raise TaskError(f"只读目录无访问权限：{s}") from None
+        except OSError as exc:
+            raise TaskError(f"只读目录不可访问：{s}（{exc.strerror or type(exc).__name__}）") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise TaskError(f"只读目录不是目录：{s}")
+        if not os.access(rp, os.R_OK | os.X_OK):
+            raise TaskError(f"只读目录缺少读取或进入权限：{s}")
+        rp_s = str(rp)
+        if rp_s not in out:
+            out.append(rp_s)
+    return out
+
+
 def preflight_task_access(task, *, cfg=None, state_base=None, config_override=None):
     """启动任务 CLI 前执行最小路径与权限预检；命中硬拦截或无读取权限时立即返回 (False, 原因)。"""
     w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
+        cfg, r_den=r_den, state_base=state_base, config_override=config_override,
+    )
     repo = task.get("repo")
     if repo:
         rp = Path(str(repo)).expanduser()
@@ -192,6 +241,40 @@ def preflight_task_access(task, *, cfg=None, state_base=None, config_override=No
         if not os.access(rp, os.R_OK | os.X_OK):
             return False, f"任务代码仓缺少读取或进入权限（{repo}）"
 
+    task_root = runtime_blocked["task_root"]
+    wt_root = runtime_blocked["worktrees_root"]
+    raw_tid = task.get("id")
+    tid_ok = isinstance(raw_tid, str) and not has_forbidden_char(raw_tid) and bool(re.fullmatch(r"t-[A-Za-z0-9-]+", raw_tid))
+    own_sc = None
+    if tid_ok:
+        cand_sc = task_root / raw_tid
+        try:
+            if not cand_sc.is_symlink() and _is_safe_owned_dir(cand_sc):
+                expected_sc = resolved(cand_sc)
+                raw_sc = task.get("scratch_dir")
+                if raw_sc is None:
+                    own_sc = expected_sc
+                elif isinstance(raw_sc, str) and not has_forbidden_char(raw_sc):
+                    sc_res = resolved(raw_sc)
+                    if sc_res == expected_sc:
+                        own_sc = expected_sc
+        except (RuntimeError, OSError, ValueError):
+            own_sc = None
+    own_wt = None
+    raw_wt = task.get("worktree")
+    if isinstance(raw_wt, str) and raw_wt.strip() and not has_forbidden_char(raw_wt):
+        try:
+            wt_p = Path(raw_wt).expanduser()
+            wt_res = resolved(wt_p)
+            if is_under(wt_res, [wt_root]) or is_under(wt_p.absolute(), [wt_root]):
+                if tid_ok:
+                    cand_wt = wt_root / raw_tid
+                    if not cand_wt.is_symlink() and _is_safe_owned_dir(cand_wt) and wt_res == resolved(cand_wt):
+                        own_wt = wt_res
+            else:
+                own_wt = wt_res
+        except (RuntimeError, OSError, ValueError):
+            own_wt = None
     w_targets = []
     if task.get("work_dir"):
         w_targets.append(("工作目录", str(task["work_dir"])))
@@ -199,17 +282,25 @@ def preflight_task_access(task, *, cfg=None, state_base=None, config_override=No
         if wr and str(wr) != str(task.get("work_dir") or ""):
             w_targets.append(("可写目录", str(wr)))
     for label, raw_w in w_targets:
-        wp = Path(raw_w).expanduser()
-        w_abs, w_res = wp.absolute(), resolved(wp)
-        if is_under(w_res, r_den) or is_under(w_abs, r_den):
-            return False, f"任务{label}受安全策略保护禁止访问（{raw_w}）"
-        in_w_den = is_under(w_res, w_den) or is_under(w_abs, w_den)
+        if has_forbidden_char(raw_w):
+            return False, f"任务{label}路径包含非法字符（{raw_w!r}）"
         try:
+            wp = Path(raw_w).expanduser()
+            w_abs, w_res = wp.absolute(), resolved(wp)
+            if is_under(w_res, r_den) or is_under(w_abs, r_den):
+                return False, f"任务{label}受安全策略保护禁止访问（{raw_w}）"
+            if is_under(w_res, [task_root]) or is_under(w_abs, [task_root]):
+                if not (runtime_blocked.get("task_root_safe") and own_sc is not None and w_res == own_sc and not wp.is_symlink() and _is_safe_owned_dir(wp)):
+                    return False, f"任务{label}越界指向非本任务临时目录（{raw_w}）"
+            if is_under(w_res, [wt_root]) or is_under(w_abs, [wt_root]):
+                if not (runtime_blocked.get("worktrees_root_safe") and own_wt is not None and w_res == own_wt and not wp.is_symlink() and _is_safe_owned_dir(wp)):
+                    return False, f"任务{label}越界指向非本任务工作树目录（{raw_w}）"
+            in_w_den = is_under(w_res, w_den) or is_under(w_abs, w_den)
             st = os.stat(wp)
         except PermissionError:
             return False, f"任务{label}无访问权限（{raw_w}）"
-        except OSError as exc:
-            return False, f"任务{label}不可访问（{raw_w}：{exc.strerror or type(exc).__name__}）"
+        except (RuntimeError, OSError, ValueError) as exc:
+            return False, f"任务{label}不可访问（{raw_w}：{getattr(exc, 'strerror', None) or type(exc).__name__}）"
         if not stat.S_ISDIR(st.st_mode):
             return False, f"任务{label}不是目录（{raw_w}）"
         if in_w_den:
@@ -218,6 +309,39 @@ def preflight_task_access(task, *, cfg=None, state_base=None, config_override=No
             continue
         if not os.access(wp, os.R_OK | os.W_OK | os.X_OK):
             return False, f"任务{label}缺少读写权限（{raw_w}）"
+
+    raw_rds = task.get("read_dirs")
+    if raw_rds is not None and not isinstance(raw_rds, (list, tuple)):
+        return False, "任务只读目录配置格式无效"
+    for raw_rd in (raw_rds or ()):
+        if not isinstance(raw_rd, str):
+            return False, f"任务只读目录路径无效（{raw_rd!r}）"
+        if has_forbidden_char(raw_rd):
+            return False, f"任务只读目录路径无效（{raw_rd!r}）"
+        rd_s = raw_rd.strip()
+        try:
+            rd_abs_ok = bool(rd_s and (rd_s.startswith("/") or rd_s == "~" or rd_s.startswith("~/")) and Path(rd_s).expanduser().is_absolute())
+        except (RuntimeError, OSError, ValueError):
+            rd_abs_ok = False
+        if not rd_abs_ok:
+            return False, f"任务只读目录路径无效（{raw_rd}）"
+        rp = safe_task_read_path(
+            rd_s, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+            kb_roots=kb_roots, runtime_blocked=runtime_blocked,
+            allowed_scratch_dirs=(), allow_worktree_child=None, allow_worktrees_root=False,
+        )
+        if rp is None:
+            return False, f"任务只读目录受安全策略保护禁止访问（{rd_s}）"
+        try:
+            st = os.stat(rp)
+        except PermissionError:
+            return False, f"任务只读目录无访问权限（{rd_s}）"
+        except OSError as exc:
+            return False, f"任务只读目录不可访问（{rd_s}：{exc.strerror or type(exc).__name__}）"
+        if not stat.S_ISDIR(st.st_mode):
+            return False, f"任务只读目录不是目录（{rd_s}）"
+        if not os.access(rp, os.R_OK | os.X_OK):
+            return False, f"任务只读目录缺少读取或进入权限（{rd_s}）"
 
     text = str(task.get("text") or "")
     is_review_discuss = bool(_REVIEW_DISCUSS_RE.search(text))
@@ -319,7 +443,7 @@ class TaskStore:
         return moved
 
     def create(self, *, owner_role, backend, text, batch_id=None, parent_letter_id=None,
-               report_to=None, repo=None, project=None, title=None, tier="", model="", effort="",
+               report_to=None, repo=None, read_dirs=None, project=None, title=None, tier="", model="", effort="",
                mutex_groups=None, mutex_mode="exclusive", gate=None, notify_each=None):
         if (cb := str(backend or "").strip().lower()) not in TASK_BACKENDS:
             raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
@@ -336,6 +460,7 @@ class TaskStore:
         if pobj is not None:
             cproj = pobj["id"]
         cfg, now, seq, short = load_config(self.config_override), float(self.clock()), next(_TASK_SEQ), uuid.uuid4().hex[:8]
+        norm_read_dirs = _normalize_read_dirs(read_dirs, cfg=cfg, state_base=self.base, config_override=self.config_override)
         eff_notify_each = bool(get_setting("tasks.notify_each", False, config=cfg)) if notify_each is None else bool(notify_each)
         spec = resolve_task_spec(cb, tier=tier, model=model, effort=effort, cfg=cfg)
         tid = f"t-{dt.datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}"
@@ -346,28 +471,59 @@ class TaskStore:
                 wt = prepare_worktree(repo, tid, cfg=cfg, state_base=self.base, config_override=self.config_override)
             except ValueError as exc:
                 raise TaskError(str(exc)) from exc
+        troot = Path(f"/private/tmp/dudu-task-{os.getuid()}")
+        try:
+            troot.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st_tr = troot.lstat()
+            if not (stat.S_ISDIR(st_tr.st_mode) and st_tr.st_uid == os.getuid() and (st_tr.st_mode & 0o022) == 0):
+                raise TaskError(f"任务临时根目录权限或属主异常：{troot}")
+            tdir = troot / tid
+            tdir.mkdir(mode=0o700, exist_ok=True)
+            if tdir.is_symlink() or not _is_safe_owned_dir(tdir):
+                raise TaskError(f"任务临时目录权限或属主异常：{tdir}")
+            tdir_str = str(resolved(tdir))
+        except TaskError:
+            if wt is not None:
+                remove_worktree(wt["repo_root"], wt["worktree"], branch=wt["branch"])
+            raise
+        except OSError as exc:
+            if wt is not None:
+                remove_worktree(wt["repo_root"], wt["worktree"], branch=wt["branch"])
+            raise TaskError(f"任务临时目录不可用：{troot / tid}（{exc.strerror or type(exc).__name__}）") from None
+        troot_res = resolved(troot)
+        wt_root_res = resolved(Path(f"/private/tmp/dudu-worktrees-{os.getuid()}"))
+        if wt is not None:
             wdir, wroots = wt["worktree"], [wt["worktree"]]
             if pobj is not None or cproj:
-                pkb = Path(pobj["card_dir"]) if pobj is not None else (knowledge_dir(cfg) / "项目" / cproj)
-                pkb.mkdir(mode=0o700, parents=True, exist_ok=True)
-                wroots.append(str(resolved(pkb)))
+                pkb = Path(pobj["card_dir"]).expanduser() if pobj is not None else (knowledge_dir(cfg) / "项目" / cproj)
+                pkb_res = resolved(pkb)
+                if not is_under(pkb_res, [troot_res, wt_root_res]):
+                    pkb.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    wroots.append(str(pkb_res))
             elif (inferred := knowledge_dir(cfg) / "项目" / Path(wt["repo_root"]).name).is_dir():
-                wroots.append(str(resolved(inferred)))
+                inf_res = resolved(inferred)
+                if not is_under(inf_res, [troot_res, wt_root_res]):
+                    wroots.append(str(inf_res))
+            wroots = list(dict.fromkeys([*wroots, tdir_str]))
         else:
-            tdir = Path(f"/private/tmp/dudu-task-{os.getuid()}") / tid
-            tdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            tdir_str = str(resolved(tdir))
             proj_dirs = []
             if pobj is not None:
                 if pobj.get("card_dir"):
-                    Path(pobj["card_dir"]).expanduser().mkdir(mode=0o700, parents=True, exist_ok=True)
+                    cd_p = Path(pobj["card_dir"]).expanduser()
+                    if not is_under(resolved(cd_p), [troot_res, wt_root_res]):
+                        cd_p.mkdir(mode=0o700, parents=True, exist_ok=True)
                 for raw_d in (pobj.get("cwd"), *(pobj.get("paths") or ()), pobj.get("card_dir")):
                     if raw_d and str(raw_d).strip():
                         cand = Path(str(raw_d)).expanduser()
                         if cand.is_dir():
-                            proj_dirs.append(str(resolved(cand)))
+                            cand_res = resolved(cand)
+                            if is_under(cand_res, [troot_res, wt_root_res]):
+                                continue
+                            proj_dirs.append(str(cand_res))
             elif cproj and (inferred := knowledge_dir(cfg) / "项目" / cproj).is_dir():
-                proj_dirs.append(str(resolved(inferred)))
+                inf_res = resolved(inferred)
+                if not is_under(inf_res, [troot_res, wt_root_res]):
+                    proj_dirs.append(str(inf_res))
             proj_dirs = list(dict.fromkeys(proj_dirs))
             wdir = proj_dirs[0] if proj_dirs else tdir_str
             wroots = list(dict.fromkeys([tdir_str, *proj_dirs]))
@@ -382,10 +538,11 @@ class TaskStore:
             "title": str(title or "").strip()[:80], "project": cproj,
             "repo": wt["repo_root"] if wt else None, "worktree": wt["worktree"] if wt else None,
             "branch": wt["branch"] if wt else None, "base_sha": wt["base_sha"] if wt else None,
-            "base_branch": wt["base_branch"] if wt else None, "work_dir": wdir, "writable_roots": wroots,
+            "base_branch": wt["base_branch"] if wt else None, "work_dir": wdir, "scratch_dir": tdir_str, "writable_roots": wroots,
             "text": body, "status": "queued", "created": now, "started_at": None, "finished_at": None,
             "session": None, "stall_count": 0, "runs": [], "result": None, "error": None,
             "commit": None, "commits": [], "diff_stat": "", "batch_notified": False,
+            **({"read_dirs": norm_read_dirs} if norm_read_dirs else {}),
             **({"notify_each": True} if eff_notify_each else {}),
             **({"mutex_groups": norm_mg, "mutex_mode": norm_mm} if norm_mg else {}),
             **({"gate": norm_gate} if norm_gate else {}),

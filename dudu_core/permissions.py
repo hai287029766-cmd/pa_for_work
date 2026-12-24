@@ -2,13 +2,26 @@
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 import unicodedata
 from pathlib import Path
 
 from .config import config_path, get_setting, knowledge_dir, load_config, owner_key_path, projects_dir
-from .paths import BIN_DIR, ROOT, socket_dir, socket_path, state_dir
+from .paths import BIN_DIR, ROOT, has_forbidden_char, socket_dir, socket_path, state_dir
+
+_RUNTIME_TMP_DENY_PREFIXES = ("dudu-dsh-", "dudu-agy-cfg-", "dudu-rg-")
+_RUNTIME_CORE_DIR_RE = re.compile(r"^dudu-core-\d+$", re.I)
+_RULE_META_CHARS = frozenset("()*?\n\r\0")
+
+
+def _is_safe_owned_dir(path):
+    try:
+        st = Path(path).lstat()
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 WRITE_REL = (
@@ -55,7 +68,13 @@ def norm_path_cmp(path_obj):
         s = "/" + s.lstrip("/")
     if sys.platform == "darwin":
         s = unicodedata.normalize("NFC", s).casefold()
-    return s.rstrip("/") or "/"
+    s = s.rstrip("/") or "/"
+    if sys.platform == "darwin":
+        if s == "/system/volumes/data":
+            s = "/"
+        elif s.startswith("/system/volumes/data/"):
+            s = s[len("/system/volumes/data"):]
+    return s
 
 
 def is_under(path, roots):
@@ -113,6 +132,15 @@ def role_write_roots(cfg=None, *, cwd=None, extra=()):
 
 def agy_settings_payload(cfg=None, *, state_base=None, config_override=None):
     write, read = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    if sys.platform == "darwin":
+        read = list(dict.fromkeys([
+            *read,
+            *(f"/System/Volumes/Data{p}" for p in read if p.startswith("/") and not p.casefold().startswith("/system/")),
+        ]))
+        write = list(dict.fromkeys([
+            *write,
+            *(f"/System/Volumes/Data{p}" for p in write if p.startswith("/") and not p.casefold().startswith("/system/")),
+        ]))
     return {"permissions": {"deny": list(dict.fromkeys([
         "schedule", "ask_question",
         *(f"read_file({p})" for p in read),
@@ -140,6 +168,142 @@ def filter_safe_tool_paths(paths, *, write_protected, read_protected):
             continue
         out.add(str(rp))
     return sorted(out)
+
+
+def task_read_boundary(cfg=None, *, r_den=None, state_base=None, config_override=None):
+    eff_cfg = cfg if isinstance(cfg, dict) else load_config(config_override)
+    if r_den is None:
+        _, r_den = protected_paths(eff_cfg, state_base=state_base, config_override=config_override)
+    kb_root = knowledge_dir(eff_cfg)
+    kb_abs_root = Path(kb_root).expanduser().absolute()
+    kb_abs_sec = kb_abs_root / "配置信息"
+    kb_res_root = resolved(kb_root)
+    kb_res_sec = resolved(kb_abs_sec)
+    kb_roots = [kb_abs_root, kb_res_root]
+    kb_secret = [str(kb_abs_sec)]
+    if is_under(kb_res_sec, [kb_res_root]):
+        kb_secret.append(str(kb_res_sec))
+    r_den_strict = [d for d in r_den if not is_under(d, kb_secret)]
+    uid = os.getuid()
+    t_root = temp_root()
+    t_root_res = resolved(t_root)
+    sdir = socket_dir()
+    sdir_res = resolved(sdir)
+    env_sock = (os.environ.get("DUDU_SOCKET") or "").strip()
+    sparent_list = []
+    if env_sock:
+        try:
+            sparent = Path(env_sock).expanduser().parent
+            sparent_list = [sparent, resolved(sparent)]
+        except (RuntimeError, OSError, ValueError):
+            sparent_list = []
+    task_root_raw = Path(f"/private/tmp/dudu-task-{uid}")
+    task_root = resolved(task_root_raw)
+    wt_root_raw = Path(f"/private/tmp/dudu-worktrees-{uid}")
+    wt_root = resolved(wt_root_raw)
+    core_root = Path(f"/private/tmp/dudu-core-{uid}")
+    core_root_res = resolved(core_root)
+    blocked_exact = {
+        norm_path_cmp(x) for x in (
+            Path("/"), Path("/private"), Path("/tmp"), Path("/private/tmp"), Path.home(), resolved(Path.home()),
+            t_root, t_root_res, task_root_raw, task_root, core_root, core_root_res,
+            sdir, sdir_res, *sparent_list,
+        )
+    }
+    runtime_blocked = {
+        "temp_roots": [t_root, t_root_res],
+        "task_root": task_root,
+        "task_root_safe": _is_safe_owned_dir(task_root_raw),
+        "worktrees_root": wt_root,
+        "worktrees_root_safe": _is_safe_owned_dir(wt_root_raw),
+        "core_roots": list(dict.fromkeys([sdir, sdir_res, *sparent_list, core_root, core_root_res])),
+    }
+    return r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked
+
+
+def safe_task_read_path(path, *, r_den, r_den_strict, blocked_exact, kb_roots=None,
+                        runtime_blocked=None, allowed_scratch_dirs=(),
+                        allow_worktree_child=None, allow_worktrees_root=False):
+    if not isinstance(path, (str, Path)):
+        return None
+    raw = str(path)
+    if not raw or has_forbidden_char(raw) or any(ch in _RULE_META_CHARS for ch in raw):
+        return None
+    if not (raw.startswith("/") or raw == "~" or raw.startswith("~/")):
+        return None
+    try:
+        exp_p = Path(raw).expanduser()
+        if not exp_p.is_absolute():
+            return None
+        abs_p = exp_p.absolute()
+        rp = resolved(raw)
+    except (RuntimeError, OSError, ValueError):
+        return None
+    rp_str = str(rp)
+    if has_forbidden_char(rp_str) or any(ch in _RULE_META_CHARS for ch in rp_str):
+        return None
+    if sys.platform == "darwin":
+        darwin_blocked = {"/system", "/system/volumes", "/system/volumes/data", "/volumes"}
+        for raw_cand in (str(abs_p), rp_str):
+            cs = os.path.normpath(raw_cand)
+            if cs.startswith("//"):
+                cs = "/" + cs.lstrip("/")
+            cs = cs.casefold()
+            if cs in darwin_blocked or cs.startswith("/system/volumes/data/"):
+                return None
+    if norm_path_cmp(abs_p) in blocked_exact or norm_path_cmp(rp) in blocked_exact:
+        return None
+    if is_under(abs_p, r_den) or is_under(rp, r_den):
+        return None
+    anc_targets = (
+        r_den_strict
+        if (kb_roots and is_under(abs_p, kb_roots) and is_under(rp, kb_roots))
+        else r_den
+    )
+    if is_ancestor(abs_p, anc_targets) or is_ancestor(rp, anc_targets):
+        return None
+    if runtime_blocked:
+        if is_ancestor(abs_p, runtime_blocked["temp_roots"]) or is_ancestor(rp, runtime_blocked["temp_roots"]):
+            return None
+        core_roots = runtime_blocked["core_roots"]
+        if is_under(abs_p, core_roots) or is_under(rp, core_roots) or is_ancestor(abs_p, core_roots) or is_ancestor(rp, core_roots):
+            return None
+        for parts in (abs_p.parts, rp.parts):
+            if any(part.lower().startswith(_RUNTIME_TMP_DENY_PREFIXES) or _RUNTIME_CORE_DIR_RE.match(part) for part in parts):
+                return None
+        task_root = runtime_blocked["task_root"]
+        if is_under(abs_p, [task_root]) or is_under(rp, [task_root]):
+            allowed_sc = set(allowed_scratch_dirs or ())
+            if not (
+                runtime_blocked.get("task_root_safe")
+                and rp in allowed_sc
+                and not abs_p.is_symlink()
+                and rp.parent == task_root
+                and rp.name.startswith("t-")
+                and _is_safe_owned_dir(rp)
+            ):
+                return None
+        wt_root = runtime_blocked["worktrees_root"]
+        if is_under(abs_p, [wt_root]) or is_under(rp, [wt_root]):
+            if rp == wt_root:
+                if not (allow_worktrees_root and runtime_blocked.get("worktrees_root_safe") and not abs_p.is_symlink()):
+                    return None
+            else:
+                if not (
+                    runtime_blocked.get("worktrees_root_safe")
+                    and not abs_p.is_symlink()
+                    and _is_safe_owned_dir(rp)
+                    and (
+                        allow_worktrees_root
+                        or (
+                            allow_worktree_child is not None
+                            and rp == allow_worktree_child
+                            and rp.parent == wt_root
+                        )
+                    )
+                ):
+                    return None
+    return rp
 
 
 def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None, config_override=None,

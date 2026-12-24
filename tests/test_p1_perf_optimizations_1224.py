@@ -19,7 +19,7 @@ from dudu_core.paths import BIN_DIR, ROOT, routines_path, routines_state_path
 from dudu_core.permissions import codex_sandbox_settings, is_under, protected_paths, resolved, sbpl
 from dudu_core.routines import BEIJING
 from dudu_core.runner import build_handoff_prompt, build_prompt, build_task_prompt, rotation_due, snapshot_doc_fingerprints
-from dudu_core.tasks import preflight_task_access, resolve_task_budget
+from dudu_core.tasks import TaskError, preflight_task_access, resolve_task_budget
 from tests.helpers import FakeClock, IsolatedDuduTestCase, wait_until, write_executable
 
 
@@ -926,3 +926,389 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
                 out_tk = kernel.runner.run_task(t_tk, takeover_meta={"backend": "gemini", "session": "s-tk", "run_id": "r-tk-1"})
             self.assertTrue(out_tk["ok"])
             self.assertIs(seen_pmeta.get("no_local_tools"), True)
+
+    def test_3f_read_dirs_cli_ipc_validation_and_agy_ro_only(self):
+        """验证 --read-dir 经 CLI/IPC/TaskStore/preflight 全链路只进 agy read_file 白名单，绝不进 write/edit/--add-dir，且拒绝全部危险与运行时目录。"""
+        import shutil
+        import tempfile
+        from io import StringIO
+        from dudu_core.permissions import temp_root
+
+        extra_ro = self.root / "extra_ro"
+        extra_ro.mkdir(parents=True, exist_ok=True)
+        ro_file = self.root / "not_a_dir.txt"
+        ro_file.write_text("hi", encoding="utf-8")
+        ssh_dir = Path.home() / ".ssh"
+        link_to_ssh = self.root / "link_to_ssh"
+        link_to_ssh.symlink_to(ssh_dir)
+        tmp_ro = Path(tempfile.mkdtemp(prefix="ut-ro-explicit-", dir="/private/tmp"))
+        tmp_comma = Path(tempfile.mkdtemp(prefix="ut-comma,dir-", dir="/private/tmp"))
+        tmp_meta = Path(tempfile.mkdtemp(prefix="ut-meta)dir-", dir="/private/tmp"))
+        tmp_core_v2 = self.root / "dudu-core-v2"
+        tmp_core_v2.mkdir(parents=True, exist_ok=True)
+        task_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
+        core_root = Path(f"/private/tmp/dudu-core-{os.getuid()}")
+        wt_root = Path(f"/private/tmp/dudu-worktrees-{os.getuid()}")
+        dsh_fake = Path(tempfile.mkdtemp(prefix="dudu-dsh-", dir="/private/tmp"))
+        agy_fake = Path(tempfile.mkdtemp(prefix="dudu-agy-cfg-", dir="/private/tmp"))
+        rg_fake = Path(tempfile.mkdtemp(prefix="dudu-rg-", dir="/private/tmp"))
+        sibling_task = task_root / "t-other-secret"
+        created_tmp = [tmp_ro, tmp_comma, tmp_meta, dsh_fake, agy_fake, rg_fake]
+        for p in (task_root, core_root, wt_root, sibling_task):
+            if not p.exists():
+                p.mkdir(mode=0o700, parents=True, exist_ok=True)
+                created_tmp.append(p)
+        for p in created_tmp:
+            self.addCleanup(shutil.rmtree, p, True)
+        os.chmod(tmp_ro, 0o700)
+        os.chmod(tmp_comma, 0o700)
+        os.chmod(tmp_meta, 0o700)
+
+        parser = dudu_cli.build_parser()
+        parsed = parser.parse_args(["run", "--to", "gemini", "--read-dir", str(extra_ro), "--read-dir", f" {tmp_comma} ", "审查代码"])
+        self.assertEqual(parsed.read_dirs, [str(extra_ro), f" {tmp_comma} "])
+
+        # _dispatch_table 不拆含逗号路径，也不吞空字符串
+        seen_ipc = {}
+        def _fake_req(op, **kw):
+            seen_ipc.clear()
+            seen_ipc["op"] = op
+            seen_ipc.update(kw)
+            return {"text": "ok"}
+        with mock.patch.object(dudu_cli, "request", side_effect=_fake_req):
+            dudu_cli._dispatch_table()[("run", None)](parsed, self.state_dir, {}, StringIO())
+        self.assertEqual(seen_ipc["op"], "run")
+        self.assertEqual(seen_ipc["read_dirs"], [str(extra_ro.absolute()), str(tmp_comma.absolute())])
+
+        parsed_empty = parser.parse_args(["run", "--to", "gemini", "--read-dir", "", "审查代码"])
+        with mock.patch.object(dudu_cli, "request", side_effect=_fake_req):
+            dudu_cli._dispatch_table()[("run", None)](parsed_empty, self.state_dir, {}, StringIO())
+        self.assertEqual(seen_ipc["read_dirs"], [""])
+
+        # cli.py 保留尾随换行与未知 ~user（不剥除 \n、不抛 RuntimeError）
+        parsed_nl = parser.parse_args(["run", "--to", "gemini", "--read-dir", f"{tmp_ro}\n", "--read-dir", "~nonexistentuser99999/dir", "审查代码"])
+        with mock.patch.object(dudu_cli, "request", side_effect=_fake_req):
+            dudu_cli._dispatch_table()[("run", None)](parsed_nl, self.state_dir, {}, StringIO())
+        self.assertEqual(seen_ipc["read_dirs"], [f"{tmp_ro}\n", "~nonexistentuser99999/dir"])
+
+        # safe_task_read_path 直接调用：拒绝 ~nonexistentuser 与 //System/Volumes/Data/...
+        from dudu_core.permissions import safe_task_read_path, task_read_boundary
+        _r_den, _r_den_strict, _blocked_exact, _kb_roots, _rt_blk = task_read_boundary(
+            load_config(self.config_path), state_base=self.state_dir, config_override=self.config_path,
+        )
+        self.assertIsNone(safe_task_read_path(
+            "~nonexistentuser99999/dir", r_den=_r_den, r_den_strict=_r_den_strict,
+            blocked_exact=_blocked_exact, kb_roots=_kb_roots, runtime_blocked=_rt_blk,
+        ))
+        if sys.platform == "darwin":
+            self.assertIsNone(safe_task_read_path(
+                "//System/Volumes/Data/Users", r_den=_r_den, r_den_strict=_r_den_strict,
+                blocked_exact=_blocked_exact, kb_roots=_kb_roots, runtime_blocked=_rt_blk,
+            ))
+
+        cfg = load_config(self.config_path)
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=False) as kernel:
+            # 非 task（常驻角色）拒绝 --read-dir（含空列表/空字符串）
+            lead_name = kernel.roles.get_lead()["name"]
+            for bad_role_rds in ([str(extra_ro)], [""], []):
+                with self.assertRaises(ValueError, msg=f"expected ValueError for role read_dirs={bad_role_rds!r}"):
+                    kernel._ipc_run({"to": lead_name, "text": "hello", "read_dirs": bad_role_rds}, {"role": "user", "lead": True, "is_owner": True})
+
+            # tasks.create 拒绝危险/无效/运行时/firmlink/相对路径/非字符串/含元字符的只读目录
+            bad_rds = [
+                "/private/tmp",
+                "/tmp",
+                str(ssh_dir),
+                str(self.knowledge_dir.parent),
+                str(self.root / "nonexistent_dir"),
+                str(ro_file),
+                str(link_to_ssh),
+                f"{extra_ro}\nfoo",
+                f"{extra_ro}\n",
+                "",
+                "foo/bar",
+                "~nonexistentuser12345/dir",
+                123,
+                str(task_root),
+                str(sibling_task),
+                str(core_root),
+                str(wt_root),
+                str(temp_root()),
+                str(dsh_fake),
+                str(agy_fake),
+                str(rg_fake),
+                str(tmp_meta),
+            ]
+            if sys.platform == "darwin":
+                bad_rds.extend([
+                    "/System",
+                    "/System/Volumes",
+                    "/Volumes",
+                    "/System/Volumes/Data",
+                    "/System/Volumes/../Volumes/Data/Users",
+                    "/System/Volumes/Data/Users",
+                    "/System/Volumes/Data/private/tmp",
+                    f"/System/Volumes/Data{ssh_dir}",
+                ])
+            for bad_rd in bad_rds:
+                with self.assertRaises(TaskError, msg=f"expected TaskError for {bad_rd!r}"):
+                    kernel.tasks.create(owner_role="研发部", backend="gemini", text="bad rd", read_dirs=[bad_rd])
+
+            # 合法 read_dirs（含逗号目录、dudu-core-v2 正常目录及 w_den 非 r_den 的 ROOT）创建并通过 preflight
+            t_ok = kernel.tasks.create(
+                owner_role="研发部", backend="gemini", text="审查",
+                read_dirs=[str(extra_ro), str(tmp_ro), str(tmp_comma), str(tmp_core_v2), str(ROOT)],
+            )
+            self.assertIn(str(resolved(extra_ro)), t_ok["read_dirs"])
+            self.assertIn(str(resolved(tmp_ro)), t_ok["read_dirs"])
+            self.assertIn(str(resolved(tmp_comma)), t_ok["read_dirs"])
+            self.assertIn(str(resolved(tmp_core_v2)), t_ok["read_dirs"])
+            self.assertIn(str(resolved(ROOT)), t_ok["read_dirs"])
+            ok_pf, reason_pf = preflight_task_access(t_ok, cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertTrue(ok_pf, reason_pf)
+
+            # preflight 在 read_dirs 被替换成危险目标/非列表/尾随换行，或 writable_roots 指向兄弟任务/wt_root 时拦截
+            for bad_pf in (str(ssh_dir), str(self.knowledge_dir.parent), str(task_root), str(sibling_task), "rel/path", f"{extra_ro}\n", "~nonexistentuser12345/x", "/System/Volumes", 123):
+                ok_bad, _ = preflight_task_access(dict(t_ok, read_dirs=[bad_pf]), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+                self.assertFalse(ok_bad, f"preflight should block {bad_pf!r}")
+            ok_nonlist, _ = preflight_task_access(dict(t_ok, read_dirs=str(extra_ro)), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_nonlist)
+            ok_sib_w, _ = preflight_task_access(dict(t_ok, writable_roots=[*t_ok["writable_roots"], str(sibling_task)]), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_sib_w)
+            ok_wt_w, _ = preflight_task_access(dict(t_ok, writable_roots=[*t_ok["writable_roots"], str(wt_root)]), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_wt_w)
+            ok_spoof_sc, _ = preflight_task_access(dict(t_ok, scratch_dir=str(sibling_task), work_dir=str(sibling_task), writable_roots=[str(sibling_task)]), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_spoof_sc)
+            ok_spoof_wt, _ = preflight_task_access(dict(t_ok, worktree=str(wt_root), work_dir=str(wt_root), writable_roots=[str(wt_root)]), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_spoof_wt)
+            ok_nul_wd, _ = preflight_task_access(dict(t_ok, work_dir=f"{extra_ro}\x00bad"), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(ok_nul_wd)
+            # t-own 被替换为指向 sibling_task 的符号链接时，preflight 不得放行 sibling_task
+            sym_tid = "t-sym-preflight-test"
+            sym_own = task_root / sym_tid
+            sym_own.symlink_to(sibling_task)
+            self.addCleanup(lambda p=sym_own: p.unlink(missing_ok=True))
+            for sc_val in (None, str(sibling_task)):
+                ok_sym_pf, _ = preflight_task_access(
+                    {"id": sym_tid, "scratch_dir": sc_val, "work_dir": str(sibling_task), "writable_roots": [str(sibling_task)], "text": "check"},
+                    cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+                )
+                self.assertFalse(ok_sym_pf, f"preflight should reject symlinked own_sc with scratch_dir={sc_val!r}")
+
+            self.assertIn("额外只读目录：", build_task_prompt(t_ok))
+
+            # Runner.run_task 透传 read_dirs 给 agy.run，且 agy settings 仅写入 read_file(...)
+            captured = {}
+            def _fake_exec(argv, **kw):
+                sp = Path(argv[argv.index("--settings") + 1])
+                captured["argv"] = argv
+                captured["data"] = json.loads(sp.read_text(encoding="utf-8"))
+                return {"ok": True, "text": "ok", "session": "s-rd", "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+                res = kernel.runner.run_task(t_ok)
+            self.assertTrue(res["ok"])
+            allow = captured["data"]["permissions"]["allow"]
+            add_dirs_argv = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+            read_roots = [Path(x[len("read_file("):-1]) for x in allow if x.startswith("read_file(") and x.endswith(")")]
+            for rd_p in (resolved(extra_ro), resolved(tmp_ro), resolved(tmp_comma), resolved(ROOT)):
+                self.assertTrue(any(rd_p.is_relative_to(rr) for rr in read_roots), f"{rd_p} not covered by {read_roots}")
+                self.assertNotIn(str(rd_p), add_dirs_argv)
+                self.assertNotIn(f"write_file({rd_p})", allow)
+                self.assertNotIn(f"edit_file({rd_p})", allow)
+            # 确保任务自身的 scratch_dir 未被剪枝收拢到父目录 dudu-task-<uid>
+            self.assertNotIn(task_root, read_roots)
+            self.assertNotIn(resolved(task_root), read_roots)
+
+            # codex/dsh 签名兼容；dsh read_only=True 仅合并安全 read_dirs
+            with mock.patch.object(codex_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(codex_backend, "exec_backend", return_value={"ok": True, "text": "ok", "session": "s-c", "model": "m", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}):
+                self.assertTrue(codex_backend.run("hi", read_dirs=(str(tmp_ro),), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)["ok"])
+            seen_dsh = {}
+            def _fake_dsh_exec(argv, **kw):
+                seen_dsh["argv"] = argv
+                return {"ok": True, "text": "ok", "session": "s-d", "model": "m", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            with mock.patch.object(dsh_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(dsh_backend, "exec_backend", side_effect=_fake_dsh_exec):
+                self.assertTrue(dsh_backend.run("hi", read_only=True, cwd=str(self.root), read_dirs=(str(tmp_ro), str(ssh_dir), str(task_root), str(ROOT)), cfg=cfg, state_base=self.state_dir, config_override=self.config_path)["ok"])
+            self.assertIn(str(resolved(tmp_ro)), seen_dsh["argv"])
+            self.assertNotIn(str(resolved(ssh_dir)), seen_dsh["argv"])
+            self.assertNotIn(str(resolved(task_root)), seen_dsh["argv"])
+            self.assertNotIn(str(resolved(ROOT)), seen_dsh["argv"])
+
+    def test_3g_no_implicit_tmp_scan_and_scratch_dir_safe_lifecycle(self):
+        """验证 prompt 文本提及 /tmp 目录不再隐式放行 read_file，且 scratch_dir 创建/提示/防误删清理均严格受控。"""
+        import shutil
+        import subprocess
+        import tempfile
+
+        d_mentioned = Path(tempfile.mkdtemp(prefix="ut-tmp-mention-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, d_mentioned, True)
+        os.chmod(d_mentioned, 0o700)
+        cfg = load_config(self.config_path)
+        wt_dir = self.root / "wt_tmp"
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        captured = {}
+        def _fake_exec(argv, **kw):
+            sp = Path(argv[argv.index("--settings") + 1])
+            captured["argv"] = argv
+            captured["data"] = json.loads(sp.read_text(encoding="utf-8"))
+            return {"ok": True, "text": "ok", "session": "s-tmp", "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+        with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            agy_backend.run(f"请审查 /tmp/{d_mentioned.name}/a.py 和 /private/tmp/{d_mentioned.name}", backend="gemini",
+                            cwd=str(wt_dir), writable_roots=[str(wt_dir)],
+                            task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+        allow = captured["data"]["permissions"]["allow"]
+        add_dirs_argv = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+        self.assertNotIn(f"read_file({d_mentioned})", allow)
+        self.assertNotIn(f"write_file({d_mentioned})", allow)
+        self.assertNotIn(f"edit_file({d_mentioned})", allow)
+        self.assertNotIn(str(d_mentioned), add_dirs_argv)
+
+        # 验证 agy 忽略非法的显式 read_dirs（含 /System/Volumes、/System/Volumes/Data、dudu-task-<uid>）与兄弟 scratch/wt_root 越权写入，并放行本任务 scratch_dir
+        captured.clear()
+        task_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
+        wt_root = Path(f"/private/tmp/dudu-worktrees-{os.getuid()}")
+        own_sc = task_root / "t-own-probe"
+        sib_sc = task_root / "t-sibling-probe"
+        for p in (own_sc, sib_sc):
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.addCleanup(shutil.rmtree, p, True)
+        with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            agy_backend.run("explicit check", backend="gemini", cwd=str(wt_dir),
+                            writable_roots=[str(wt_dir), str(own_sc), str(sib_sc), str(wt_root)],
+                            add_dirs=[str(sib_sc)],
+                            read_dirs=(str(task_root), "/System/Volumes", "/System", "/Volumes", f"/System/Volumes/Data{Path.home() / '.ssh'}", str(d_mentioned)),
+                            process_meta={"task_id": "t-own-probe"},
+                            task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path)
+        allow2 = captured["data"]["permissions"]["allow"]
+        deny2 = captured["data"]["permissions"]["deny"]
+        self.assertIn(f"read_file({d_mentioned})", allow2)
+        self.assertIn(f"read_file({own_sc})", allow2)
+        self.assertIn(f"write_file({own_sc})", allow2)
+        self.assertNotIn(f"read_file({task_root})", allow2)
+        self.assertNotIn(f"read_file({sib_sc})", allow2)
+        self.assertNotIn(f"write_file({sib_sc})", allow2)
+        self.assertNotIn(f"write_file({wt_root})", allow2)
+        self.assertNotIn("read_file(/System/Volumes)", allow2)
+        self.assertNotIn("read_file(/System)", allow2)
+        self.assertNotIn("read_file(/Volumes)", allow2)
+        self.assertFalse(any("System/Volumes/Data" in r for r in allow2))
+        if sys.platform == "darwin":
+            self.assertIn(f"read_file(/System/Volumes/Data{resolved(Path.home() / '.ssh')})", deny2)
+
+        # 验证无 task_id 或伪造 task_id（含 .. / \x00）调用 agy.run 时 fail-closed，不放行 own_sc / sib_sc / wt_root
+        for bad_pm in ({}, {"task_id": "t-a/../t-sibling-probe"}, {"task_id": f"{task_root}/t-sibling-probe"}, {"task_id": "t-bad\x00id"}):
+            captured.clear()
+            with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+                 mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+                agy_backend.run("no tid check", backend="gemini", cwd=str(wt_dir),
+                                writable_roots=[str(wt_dir), str(own_sc), str(sib_sc), str(wt_root)],
+                                process_meta=bad_pm, task_session=True, cfg=cfg,
+                                state_base=self.state_dir, config_override=self.config_path)
+            a_bad = captured["data"]["permissions"]["allow"]
+            self.assertNotIn(f"write_file({own_sc})", a_bad, f"pm={bad_pm!r}")
+            self.assertNotIn(f"write_file({sib_sc})", a_bad, f"pm={bad_pm!r}")
+            self.assertNotIn(f"read_file({sib_sc})", a_bad, f"pm={bad_pm!r}")
+            self.assertNotIn(f"write_file({wt_root})", a_bad, f"pm={bad_pm!r}")
+
+        # 验证 scratch_dir 在 repo=None（含项目）和 repo!=None（worktree）均创建并提示，且 flush_task_batches 仅清本人精确子目录
+        sample_repo = self.projects_dir / "demo_scratch_repo"
+        sample_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(sample_repo)], check=True)
+        subprocess.run(["git", "-C", str(sample_repo), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(sample_repo), "config", "user.name", "Test"], check=True)
+        (sample_repo / "README.md").write_text("demo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sample_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(sample_repo), "commit", "-q", "-m", "init"], check=True)
+
+        proj_dir = self.projects_dir / "demo_proj"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        sibling = task_root / "t-sibling-keep"
+        sibling.mkdir(mode=0o700, parents=True, exist_ok=True)
+        outside_keep = Path(tempfile.mkdtemp(prefix="ut-outside-keep-", dir="/private/tmp"))
+        self.addCleanup(shutil.rmtree, sibling, True)
+        self.addCleanup(shutil.rmtree, outside_keep, True)
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=False) as kernel:
+            kernel.projects.add_project("demo_proj", name="示例项目", paths=[str(proj_dir)], cwd=str(proj_dir))
+            t_nr = kernel.tasks.create(owner_role="研发部", backend="gemini", project="demo_proj", text="项目检查")
+            sd_nr = Path(t_nr["scratch_dir"])
+            self.addCleanup(shutil.rmtree, sd_nr, True)
+            self.assertTrue(sd_nr.is_dir())
+            self.assertIn(str(sd_nr), t_nr["writable_roots"])
+            self.assertNotEqual(t_nr["work_dir"], str(sd_nr))
+            tp_nr = build_task_prompt(t_nr)
+            self.assertIn("本轮隔离临时目录：", tp_nr)
+            self.assertIn(str(sd_nr), tp_nr)
+            self.assertIn("以及本轮隔离临时目录", tp_nr)
+
+            t_wt = kernel.tasks.create(owner_role="研发部", backend="gemini", repo=str(sample_repo), text="改代码")
+            sd_wt = Path(t_wt["scratch_dir"])
+            self.addCleanup(shutil.rmtree, sd_wt, True)
+            self.assertTrue(sd_wt.is_dir())
+            self.assertIn(str(sd_wt), t_wt["writable_roots"])
+            tp_wt = build_task_prompt(t_wt)
+            self.assertIn("本轮隔离临时目录：", tp_wt)
+            self.assertIn(str(sd_wt), tp_wt)
+            self.assertIn("以及本轮隔离临时目录", tp_wt)
+            self.assertNotIn("额外可写项目知识库目录", tp_wt)
+
+            # 篡改 scratch_dir 反例：尾斜杠父目录、.. 穿越、兄弟任务目录、符号链接均不得被误删
+            t_bad1 = kernel.tasks.create(owner_role="研发部", backend="gemini", text="bad1")
+            t_bad2 = kernel.tasks.create(owner_role="研发部", backend="gemini", text="bad2")
+            t_bad3 = kernel.tasks.create(owner_role="研发部", backend="gemini", text="bad3")
+            t_bad4 = kernel.tasks.create(owner_role="研发部", backend="gemini", text="bad4")
+            for tb in (t_bad1, t_bad2, t_bad3, t_bad4):
+                shutil.rmtree(tb["scratch_dir"], ignore_errors=True)
+            sym_path = task_root / t_bad4["id"]
+            sym_path.symlink_to(outside_keep)
+            self.addCleanup(lambda p=sym_path: p.unlink(missing_ok=True))
+            from dudu_core.paths import atomic_json
+            for tb, evil_sd in (
+                (t_bad1, f"{task_root}/"),
+                (t_bad2, f"{task_root}/../{outside_keep.name}"),
+                (t_bad3, str(sibling)),
+                (t_bad4, str(sym_path)),
+            ):
+                p_json = kernel.tasks._task_path(tb["id"])
+                rec = json.loads(p_json.read_text(encoding="utf-8"))
+                rec["scratch_dir"] = evil_sd
+                rec["work_dir"] = evil_sd
+                atomic_json(p_json, rec)
+                kernel.tasks.complete(tb["id"], "done evil")
+
+            kernel.tasks.complete(t_nr["id"], "done nr")
+            kernel.tasks.complete(t_wt["id"], "done wt")
+            # 异常 tid / \0 路径 / task_tmp_root 变为 symlink 时均不得误删
+            t_nul = kernel.tasks.create(owner_role="研发部", backend="gemini", text="nul")
+            sd_nul = Path(t_nul["scratch_dir"])
+            p_nul = kernel.tasks._task_path(t_nul["id"])
+            rec_nul = json.loads(p_nul.read_text(encoding="utf-8"))
+            rec_nul["scratch_dir"] = f"{task_root}/{t_nul['id']}\x00bad"
+            rec_nul["work_dir"] = f"{task_root}/{t_nul['id']}\x00bad"
+            atomic_json(p_nul, rec_nul)
+            kernel.tasks.complete(t_nul["id"], "done nul")
+            self.addCleanup(shutil.rmtree, sd_nul, True)
+
+            t_symroot = kernel.tasks.create(owner_role="研发部", backend="gemini", text="symroot")
+            sd_sr = Path(t_symroot["scratch_dir"])
+            kernel.tasks.complete(t_symroot["id"], "done sr")
+            self.addCleanup(shutil.rmtree, sd_sr, True)
+            with mock.patch("dudu_core.loop._is_safe_owned_dir", return_value=False):
+                kernel.flush_task_batches(force=True)
+            self.assertTrue(sd_sr.is_dir())
+
+            # 重新让 t_nr / t_wt 待清理验证（前一步被 mock 跳过，但已 marked notified；直接验证正常任务）
+            t_clean = kernel.tasks.create(owner_role="研发部", backend="gemini", text="clean ok")
+            sd_clean = Path(t_clean["scratch_dir"])
+            kernel.tasks.complete(t_clean["id"], "done clean")
+            kernel.flush_task_batches(force=True)
+            self.assertFalse(sd_clean.exists())
+            self.assertTrue(sd_sr.is_dir())
+            self.assertTrue(sd_nul.is_dir())
+            self.assertTrue(sd_nr.parent.is_dir())
+            self.assertTrue(sibling.is_dir())
+            self.assertTrue(outside_keep.is_dir())
+            self.assertTrue(sym_path.is_symlink())

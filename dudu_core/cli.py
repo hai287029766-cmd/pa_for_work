@@ -11,6 +11,19 @@ from pathlib import Path
 from .config import clear_pairing_identity, load_config, parse_config_value, read_owner_key
 from .ipc import IPCError, request
 from .pairing import PairingError, PairingStore, is_paired
+from .paths import has_forbidden_char
+
+
+def _normalize_cli_read_dir(d):
+    if not isinstance(d, str) or has_forbidden_char(d):
+        return str(d or "")
+    s = d.strip(" \t")
+    if not s or (s.startswith("~") and s != "~" and not s.startswith("~/")):
+        return s
+    try:
+        return str(Path(s).expanduser().absolute())
+    except (RuntimeError, OSError, ValueError):
+        return s
 
 
 def _format_roles(rows):
@@ -118,7 +131,7 @@ def build_parser():
     parser = argparse.ArgumentParser(prog=prog_name, description="pa_for_work（dudu-core）命令行接口", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     _ap = lambda sp, name: sp.add_parser(name, allow_abbrev=False)
-    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--project", {"default": None}), ("--title", {"default": None}), ("--tier", {"choices": ["light", "standard", "heavy"], "default": ""}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("--notify-each", {"action": "store_true", "dest": "notify_each"}), ("task", {})))
+    _add_args(_ap(sub, "run"), (("--to", {"required": True, "dest": "to_role"}), ("--repo", {"default": None}), ("--read-dir", {"action": "append", "default": [], "dest": "read_dirs"}), ("--project", {"default": None}), ("--title", {"default": None}), ("--tier", {"choices": ["light", "standard", "heavy"], "default": ""}), ("--model", {"default": ""}), ("--effort", {"default": ""}), ("--priority", {"choices": ["high", "normal", "low"], "default": ""}), ("--supersede-key", {"default": "", "dest": "supersede_key"}), ("--mutex", {"action": "append", "default": [], "dest": "mutex_groups"}), ("--mutex-mode", {"choices": ["shared", "exclusive"], "default": "exclusive", "dest": "mutex_mode"}), ("--notify-each", {"action": "store_true", "dest": "notify_each"}), ("task", {})))
     _add_args(_ap(sub, "ask-owner"), (("--title", {"default": ""}), ("message", {})))
     _add_args(_ap(sub, "social-memo"), (("--nickname", {"default": None}), ("--persona", {"default": None}), ("--note", {"default": None}), ("--open-id", {"default": None, "dest": "open_id"})))
     _ap(sub, "cancel").add_argument("id")
@@ -290,7 +303,7 @@ def _dispatch_table():
     return {
         ("status", None): lambda a, s, au, o: print(req("status", s, au), file=o),
         ("cancel", None): lambda a, s, au, o: print(req("cancel", s, au, id=a.id), file=o),
-        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, project=a.project, title=a.title, **({"tier": a.tier} if a.tier else {}), model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), **({"mutex_groups": _split_multi(a.mutex_groups), "mutex_mode": a.mutex_mode} if a.mutex_groups else {}), **({"notify_each": True} if a.notify_each else {}), text=a.task), file=o),
+        ("run", None): lambda a, s, au, o: print(req("run", s, au, to=a.to_role, repo=str(Path(a.repo).expanduser().absolute()) if a.repo else None, **({"read_dirs": [_normalize_cli_read_dir(d) for d in a.read_dirs]} if a.read_dirs else {}), project=a.project, title=a.title, **({"tier": a.tier} if a.tier else {}), model=a.model, effort=a.effort, **({"priority": a.priority} if a.priority else {}), **({"supersede_key": a.supersede_key} if a.supersede_key else {}), **({"mutex_groups": _split_multi(a.mutex_groups), "mutex_mode": a.mutex_mode} if a.mutex_groups else {}), **({"notify_each": True} if a.notify_each else {}), text=a.task), file=o),
         ("ask-owner", None): lambda a, s, au, o: print(req("ask_owner", s, au, title=a.title, message=a.message), file=o),
         ("social-memo", None): lambda a, s, au, o: print(req("social_memo", s, au, nickname=a.nickname, persona=a.persona, note=a.note, open_id=a.open_id), file=o),
         ("board", None): lambda a, s, au, o: (print(request("board_url", state_base=s, **au)["url"], file=o) if a.url else (lambda d: print(json.dumps(d["snapshot"], ensure_ascii=False, indent=2) if a.as_json else d["text"], file=o))(request("board_snapshot", state_base=s, project=a.project, **au))),

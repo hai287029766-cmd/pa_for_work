@@ -3,13 +3,14 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
-from ..paths import BIN_DIR, ROOT, socket_path
-from ..permissions import absolute, agy_settings_payload, filter_safe_tool_paths, is_ancestor, is_under, norm_path_cmp, protected_paths, resolved
+from ..paths import BIN_DIR, ROOT, has_forbidden_char, socket_path
+from ..permissions import _is_safe_owned_dir, absolute, agy_settings_payload, filter_safe_tool_paths, is_ancestor, is_under, protected_paths, resolved, safe_task_read_path, task_read_boundary
 from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
@@ -224,7 +225,7 @@ def _task_skill_read_roots(home=None):
 
 
 def run(prompt, *, backend="claude", model=None, effort="high", session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
+        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
@@ -240,32 +241,45 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
 
     payload = agy_settings_payload(cfg, state_base=state_base, config_override=config_override)
     if task_session:
-        kb_root = knowledge_dir(cfg)
-        kb_abs_sec = Path(kb_root).expanduser().absolute() / "配置信息"
-        kb_res_root = resolved(kb_root)
-        kb_res_sec = resolved(kb_abs_sec)
-        kb_secret = [str(kb_abs_sec)]
-        if is_under(kb_res_sec, [kb_res_root]):
-            kb_secret.append(str(kb_res_sec))
-        r_den_strict = [d for d in r_den if not is_under(d, kb_secret)]
-        blocked_exact = {
-            norm_path_cmp(x) for x in (
-                Path("/"), Path("/private"), Path("/tmp"), Path("/private/tmp"), Path.home(), resolved(Path.home()),
-            )
-        }
+        r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
+            cfg, r_den=r_den, state_base=state_base, config_override=config_override,
+        )
 
-        def _safe_task_path(p):
-            if not p:
-                return None
-            abs_p = Path(p).expanduser().absolute()
-            rp = resolved(p)
-            if norm_path_cmp(abs_p) in blocked_exact or norm_path_cmp(rp) in blocked_exact:
-                return None
-            if is_under(abs_p, r_den) or is_under(rp, r_den):
-                return None
-            if is_ancestor(abs_p, r_den_strict) or is_ancestor(rp, r_den_strict):
-                return None
-            return rp
+        raw_tid = (process_meta or {}).get("task_id")
+        task_id = raw_tid if (isinstance(raw_tid, str) and not has_forbidden_char(raw_tid) and re.fullmatch(r"t-[A-Za-z0-9-]+", raw_tid)) else ""
+        task_root = runtime_blocked["task_root"]
+        wt_root_res = runtime_blocked["worktrees_root"]
+        allowed_scratches = ()
+        if task_id and runtime_blocked.get("task_root_safe"):
+            try:
+                cand_sc = task_root / task_id
+                if not cand_sc.is_symlink() and _is_safe_owned_dir(cand_sc):
+                    allowed_scratches = (resolved(cand_sc),)
+            except (OSError, ValueError):
+                allowed_scratches = ()
+        allowed_wt_child = None
+        if task_id and runtime_blocked.get("worktrees_root_safe"):
+            try:
+                wc = wt_root_res / task_id
+                if not wc.is_symlink() and _is_safe_owned_dir(wc):
+                    allowed_wt_child = resolved(wc)
+            except (OSError, ValueError):
+                allowed_wt_child = None
+
+        def _safe_writable_path(p):
+            return safe_task_read_path(
+                p, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+                kb_roots=kb_roots, runtime_blocked=runtime_blocked,
+                allowed_scratch_dirs=allowed_scratches,
+                allow_worktree_child=allowed_wt_child, allow_worktrees_root=False,
+            )
+
+        def _safe_explicit_read_dir(p):
+            return safe_task_read_path(
+                p, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+                kb_roots=kb_roots, runtime_blocked=runtime_blocked,
+                allowed_scratch_dirs=(), allow_worktree_child=None, allow_worktrees_root=False,
+            )
 
         def _overlaps_repo(p):
             return bool(repo_abs) and (
@@ -278,40 +292,65 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         for p in filter_safe_tool_paths(writable_roots or (), write_protected=w_den, read_protected=r_den):
             if _overlaps_repo(p):
                 continue
-            if (rp := _safe_task_path(p)) is not None:
+            if (rp := _safe_writable_path(p)) is not None:
                 safe_w.append(str(rp))
         safe_w = sorted(set(safe_w))
         if repo_abs:
-            payload["permissions"]["deny"] = list(dict.fromkeys([*payload["permissions"]["deny"], *(f"{op}({rp})" for rp in repo_abs for op in ("write_file", "edit_file"))]))
+            repo_deny = list(repo_abs)
+            if sys.platform == "darwin":
+                repo_deny = list(dict.fromkeys([
+                    *repo_deny,
+                    *(f"/System/Volumes/Data{rp}" for rp in repo_deny if rp.startswith("/") and not rp.casefold().startswith("/system/")),
+                ]))
+            payload["permissions"]["deny"] = list(dict.fromkeys([*payload["permissions"]["deny"], *(f"{op}({rp})" for rp in repo_deny for op in ("write_file", "edit_file"))]))
 
         safe_cwd_dirs = filter_safe_tool_paths([cwd], write_protected=w_den, read_protected=r_den) if cwd else []
-        raw_dirs = [*(safe_w), *safe_cwd_dirs, *s_reads, *s_states]
-        dirs = sorted({str(rp) for d in raw_dirs if (rp := _safe_task_path(d)) is not None and not _overlaps_repo(rp)})
+        safe_cwd_w = [str(rp) for d in safe_cwd_dirs if (rp := _safe_writable_path(d)) is not None]
+        raw_add_dirs = [
+            *(rp for d in (*safe_w, *safe_cwd_w) if (rp := _safe_writable_path(d)) is not None),
+            *(rp for d in (*s_reads, *s_states) if (rp := _safe_explicit_read_dir(d)) is not None),
+        ]
+        dirs = sorted({str(rp) for rp in raw_add_dirs if not _overlaps_repo(rp)})
 
         wt_root = Path(f"/private/tmp/dudu-worktrees-{os.getuid()}")
-        try:
-            st = wt_root.lstat()
-            wt_safe = [wt_root] if (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0) else []
-        except OSError:
-            wt_safe = []
+        wt_safe = [wt_root] if _is_safe_owned_dir(wt_root) else []
+        wt_safe_ro = [
+            rp for p in wt_safe
+            if (rp := safe_task_read_path(
+                p, r_den=r_den, r_den_strict=r_den_strict, blocked_exact=blocked_exact,
+                kb_roots=kb_roots, runtime_blocked=runtime_blocked, allow_worktrees_root=True,
+            )) is not None
+        ]
         cache_dir = Path.home() / ".cache"
         safe_cache = [cache_dir] if _is_real_dir(cache_dir) else []
         safe_add_dirs = filter_safe_tool_paths(add_dirs or (), write_protected=w_den, read_protected=r_den)
+        def _safe_is_dir(p):
+            try:
+                return p.is_dir()
+            except (OSError, ValueError):
+                return False
+
+        safe_read_dirs = [
+            rp for rd in (read_dirs or ())
+            if (rp := _safe_explicit_read_dir(rd)) is not None and _safe_is_dir(rp)
+        ]
         ro_candidates = [
             projects_dir(cfg),
             knowledge_dir(cfg),
             ROOT,
-            *wt_safe,
             *safe_cache,
             *_task_skill_read_roots(),
             *([repo] if repo else ()),
-            *safe_w,
-            *safe_cwd_dirs,
             *s_reads,
             *s_states,
             *safe_add_dirs,
+            *safe_read_dirs,
         ]
-        ro_paths = sorted({rp for p in ro_candidates if (rp := _safe_task_path(p)) is not None})
+        ro_paths = sorted({
+            *(rp for p in ro_candidates if (rp := _safe_explicit_read_dir(p)) is not None),
+            *(resolved(p) for p in (*safe_w, *safe_cwd_w)),
+            *wt_safe_ro,
+        })
         # 剪枝已被更上层安全只读目录覆盖的子目录，避免 settings.json 冗余（如 projects_dir 下的 worktree）
         ro_pruned = [p for p in ro_paths if not any(p != q and p.is_relative_to(q) for q in ro_paths)]
         ro_safe = [str(p) for p in ro_pruned]
