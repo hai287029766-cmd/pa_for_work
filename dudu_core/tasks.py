@@ -444,7 +444,8 @@ class TaskStore:
 
     def create(self, *, owner_role, backend, text, batch_id=None, parent_letter_id=None,
                report_to=None, repo=None, read_dirs=None, project=None, title=None, tier="", model="", effort="",
-               mutex_groups=None, mutex_mode="exclusive", gate=None, notify_each=None):
+               mutex_groups=None, mutex_mode="exclusive", gate=None, notify_each=None,
+               routine_id=None, routine_attempt=None, silent_no_reply=False):
         if (cb := str(backend or "").strip().lower()) not in TASK_BACKENDS:
             raise TaskError("任务会话底座须为：" + "、".join(TASK_BACKENDS))
         if not (body := str(text or "").strip()):
@@ -544,6 +545,9 @@ class TaskStore:
             "commit": None, "commits": [], "diff_stat": "", "batch_notified": False,
             **({"read_dirs": norm_read_dirs} if norm_read_dirs else {}),
             **({"notify_each": True} if eff_notify_each else {}),
+            **({"routine_id": str(routine_id)} if routine_id else {}),
+            **({"routine_attempt": str(routine_attempt)} if routine_attempt else {}),
+            **({"silent_no_reply": True} if silent_no_reply else {}),
             **({"mutex_groups": norm_mg, "mutex_mode": norm_mm} if norm_mg else {}),
             **({"gate": norm_gate} if norm_gate else {}),
         }
@@ -570,12 +574,18 @@ class TaskStore:
             return self._get_unlocked(tid)
         return None
 
-    def list_tasks(self, *, statuses=None, batch_id=None, owner_role=None):
+    def list_tasks(self, *, statuses=None, batch_id=None, owner_role=None, routine_id=None):
         allowed = set(statuses) if statuses is not None else None
         need_done = allowed is None or not allowed.issubset(ACTIVE_STATUSES)
         with file_lock(self.lock_path, exclusive=False):
             items = [d for _, d in self._iter_active_unlocked()] + ([d for _, d in self._iter_done_unlocked()] if need_done else [])
-        items = [d for d in items if (allowed is None or d.get("status") in allowed) and (batch_id is None or d.get("batch_id") == batch_id) and (owner_role is None or d.get("owner_role") == owner_role)]
+        items = [
+            d for d in items
+            if (allowed is None or d.get("status") in allowed)
+            and (batch_id is None or d.get("batch_id") == batch_id)
+            and (owner_role is None or d.get("owner_role") == owner_role)
+            and (routine_id is None or d.get("routine_id") == routine_id)
+        ]
         items.sort(key=lambda d: (float(d.get("created") or 0.0), str(d.get("id") or "")))
         return [copy.deepcopy(d) for d in items]
 

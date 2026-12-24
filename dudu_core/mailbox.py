@@ -2,6 +2,7 @@
 import copy
 import datetime as dt
 import itertools
+import json
 import math
 import re
 import time
@@ -56,6 +57,17 @@ def _is_batchable_internal(letter):
         and letter.get("report_to") != "user"
         and not letter.get("channel_tag")
         and not (letter.get("attachments") or ())
+    )
+
+
+def _is_batchable_user(letter):
+    return (
+        letter.get("from") == "user"
+        and bool(str(letter.get("reply_chat_id") or "").strip())
+        and not letter.get("is_social")
+        and not letter.get("is_team")
+        and not bool(letter.get("reply_in_thread", False))
+        and not letter.get("channel_tag")
     )
 
 
@@ -425,6 +437,21 @@ class Mailbox:
                         continue
                     selected.append((pc, lc))
                     total_chars += cand_len
+            elif lim_n > 1 and not running and _is_batchable_user(l1):
+                chat1 = str(l1.get("reply_chat_id") or "").strip()
+                total_chars = len(str(l1.get("text") or "")) + (len(json.dumps(l1["attachments"], ensure_ascii=False)) if l1.get("attachments") else 0)
+                for pc, lc in queued[1:]:
+                    if len(selected) >= lim_n:
+                        break
+                    if not _is_batchable_user(lc):
+                        break
+                    if str(lc.get("reply_chat_id") or "").strip() != chat1:
+                        break
+                    cand_len = len(str(lc.get("text") or "")) + (len(json.dumps(lc["attachments"], ensure_ascii=False)) if lc.get("attachments") else 0)
+                    if lim_c > 0 and (total_chars + cand_len) > lim_c:
+                        break
+                    selected.append((pc, lc))
+                    total_chars += cand_len
             if len(selected) == 1:
                 runs = list(l1.get("runs") or [])
                 if run_id and run_id not in runs:
@@ -433,17 +460,22 @@ class Mailbox:
                 atomic_json(p1, updated)
                 return copy.deepcopy(updated)
             batched_ids = [lc["id"] for _, lc in selected[1:]]
+            is_user_dm_batch = _is_batchable_user(l1) and len(selected) > 1
             bundled_meta = [
                 {
                     "id": lc["id"],
                     "from": lc.get("from") or "",
                     "kind": lc.get("kind") or "task",
                     "report_to": lc.get("report_to"),
+                    "source_message_id": lc.get("source_message_id"),
+                    "attachments": list(lc.get("attachments") or ()),
                     "reply_target": None if is_lead else _eff_reply_target(lc, lead_name=lead_name),
                     "reply_chat_id": str(lc.get("reply_chat_id") or "").strip(),
                     "reply_to": str(lc.get("reply_to") or "").strip(),
                     "reply_in_thread": bool(lc.get("reply_in_thread", False)),
                     "is_team": bool(lc.get("is_team", False)),
+                    "channel_tag": str(lc.get("channel_tag") or "").strip(),
+                    "is_social": bool(lc.get("is_social", False)),
                     "title": lc.get("title") or "",
                     "project": lc.get("project"),
                     "created": float(lc.get("created") or 0.0),
@@ -468,6 +500,7 @@ class Mailbox:
                 batched_letter_ids=batched_ids,
                 batched_letters=bundled_meta,
                 batch_reply_target=resolved_rt,
+                **({"user_dm_batch": True} if is_user_dm_batch else {}),
             )
             atomic_json(p1, updated)
             return copy.deepcopy(updated)
@@ -559,7 +592,7 @@ class Mailbox:
     def mark_stalled_requeue(self, role_name, letter_id):
         def _primary(l):
             l.update(status="queued", started_at=None, stall_count=int(l.get("stall_count") or 0) + 1, recovered=True)
-            for k in ("batched_letter_ids", "batched_letters", "batch_reply_target", "bundled_into"):
+            for k in ("batched_letter_ids", "batched_letters", "batch_reply_target", "bundled_into", "user_dm_batch"):
                 l.pop(k, None)
         def _companion(l):
             if l.get("status") == "running":

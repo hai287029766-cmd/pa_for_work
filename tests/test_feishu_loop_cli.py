@@ -477,20 +477,21 @@ class TestFeishuLoopCLI(IsolatedDuduTestCase):
             self.assertIn("不写过程流水账", task_prompt)
             self.assertIn("不使用 emoji", task_prompt)
 
-            for mid, txt in (
+            dm_cases = (
                 ("om_dm_m1", "研发部 你在干嘛"),
                 ("om_dm_m2", "研发部，查一下配置"),
                 ("om_dm_m3", "@研发部 汇报进度"),
                 ("om_dm_lead", "研发部怎么样了"),
-            ):
+            )
+            for idx, (mid, txt) in enumerate(dm_cases, 1):
                 kernel.route_inbound(kernel.feishu.accept_raw(_dm_event(mid, txt)))
+                self.assertTrue(wait_until(
+                    lambda n=idx: len(self.read_lark_store().get("replied_messages") or []) >= n,
+                    timeout=6.0, on_tick=kernel.step,
+                ))
 
             self.assertEqual(len(kernel.mailbox.list_letters("研发部")), 3)
             self.assertEqual(len(kernel.mailbox.list_letters("主理")), 1)
-            self.assertTrue(wait_until(
-                lambda: len(self.read_lark_store().get("replied_messages") or []) >= 4,
-                timeout=6.0, on_tick=kernel.step,
-            ))
 
         store = self.read_lark_store()
         self.assertEqual(store.get("sent_messages") or [], [])

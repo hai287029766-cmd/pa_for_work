@@ -282,48 +282,84 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
 
     batched = list(letter.get("batched_letters") or ())
     if len(batched) > 1:
-        distinct_routes = {
-            (
-                str(it.get("reply_target") or "").strip(),
-                str(it.get("reply_chat_id") or "").strip(),
-                str(it.get("reply_to") or "").strip(),
-                bool(it.get("reply_in_thread", False)),
+        batched_chats = {str(it.get("reply_chat_id") or "").strip() for it in batched}
+        is_user_dm_batch = bool(letter.get("user_dm_batch")) or (
+            len(batched_chats) == 1
+            and "" not in batched_chats
+            and all(
+                it.get("from") == "user"
+                and not it.get("is_team")
+                and not it.get("reply_in_thread")
+                and not it.get("channel_tag")
+                and not it.get("is_social")
+                and it.get("kind") != "social"
+                for it in batched
             )
-            for it in batched
-            if str(it.get("reply_target") or "").strip()
-        }
-        multi_route = (not role.get("lead")) and len(distinct_routes) > 1
-        lead_anchors = {
-            (
-                str(it.get("reply_chat_id") or "").strip(),
-                str(it.get("reply_to") or "").strip(),
-                bool(it.get("reply_in_thread", False)),
-                bool(it.get("is_team", False)),
-            )
-            for it in batched
-        }
-        lead_multi_anchor = bool(role.get("lead")) and len(lead_anchors) > 1
-        if multi_route:
-            hdr_note = "（各信回传目标或原话题不同：请按信件编号逐封分段输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需回传写 `[NO_REPLY]`，内核将严格按原归属分别投递，严禁跨事项误回）"
-        elif lead_multi_anchor:
-            hdr_note = "（本批含不同原话题/锚点的内部回执：如需分别回原话题，请按信件编号逐封输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需汇报写 `[NO_REPLY]`；若只需在私聊发一条综合汇总，可直接正常输出正文，内核将自动以无引用私聊发出，不会串话题）"
+        )
+        if is_user_dm_batch:
+            b_lines = [
+                f"【本轮合并处理 {len(batched)} 条连续私聊消息】（用户在你处理期间连续发来以下 {len(batched)} 条补充消息，请一次性完整理解并给出一条统一清晰的回复；无需拆成多段 `[LETTER_REPLY]`）"
+            ]
+            for idx, it in enumerate(batched, 1):
+                it_meta = [f"编号：{it.get('id', '')}"]
+                if it.get("source_message_id"):
+                    it_meta.append(f"来源消息号：{it['source_message_id']}")
+                if it.get("title"):
+                    it_meta.append(f"标题：{it['title']}")
+                if it.get("project"):
+                    it_meta.append(f"项目：{it['project']}")
+                if int(it.get("superseded_count") or 0) > 0:
+                    it_meta.append(f"已折叠同类旧信：{int(it['superseded_count'])} 封")
+                body_parts = [str(it.get("text") or "")]
+                if it.get("attachments"):
+                    body_parts.insert(0, "附件：" + json.dumps(it["attachments"], ensure_ascii=False))
+                    if img_block := format_enriched_images_block(it["attachments"], include_local_path=not is_ro_role):
+                        body_parts.insert(1, img_block)
+                b_lines.append(f"--- 消息 {idx}/{len(batched)}（{'｜'.join(it_meta)}） ---\n" + "\n\n".join(body_parts))
+            parts.append("\n\n".join(b_lines))
         else:
-            hdr_note = "（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"
-        b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】{hdr_note}"]
-        for idx, it in enumerate(batched, 1):
-            it_meta = [f"编号：{it.get('id', '')}", f"来源：{it.get('from', 'system')}", f"类型：{it.get('kind', 'task')}"]
-            if it.get("reply_target"):
-                it_meta.append(f"回传目标：{it['reply_target']}")
-            if it.get("reply_to"):
-                it_meta.append(f"原话题：{it['reply_to']}")
-            if it.get("title"):
-                it_meta.append(f"标题：{it['title']}")
-            if it.get("project"):
-                it_meta.append(f"项目：{it['project']}")
-            if int(it.get("superseded_count") or 0) > 0:
-                it_meta.append(f"已折叠同类旧信：{int(it['superseded_count'])} 封")
-            b_lines.append(f"--- 信件 {idx}/{len(batched)}（{'｜'.join(it_meta)}） ---\n{str(it.get('text') or '')}")
-        parts.append("\n\n".join(b_lines))
+            distinct_routes = {
+                (
+                    str(it.get("reply_target") or "").strip(),
+                    str(it.get("reply_chat_id") or "").strip(),
+                    str(it.get("reply_to") or "").strip(),
+                    bool(it.get("reply_in_thread", False)),
+                )
+                for it in batched
+                if str(it.get("reply_target") or "").strip()
+            }
+            multi_route = (not role.get("lead")) and len(distinct_routes) > 1
+            lead_anchors = {
+                (
+                    str(it.get("reply_chat_id") or "").strip(),
+                    str(it.get("reply_to") or "").strip(),
+                    bool(it.get("reply_in_thread", False)),
+                    bool(it.get("is_team", False)),
+                )
+                for it in batched
+            }
+            lead_multi_anchor = bool(role.get("lead")) and len(lead_anchors) > 1
+            if multi_route:
+                hdr_note = "（各信回传目标或原话题不同：请按信件编号逐封分段输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需回传写 `[NO_REPLY]`，内核将严格按原归属分别投递，严禁跨事项误回）"
+            elif lead_multi_anchor:
+                hdr_note = "（本批含不同原话题/锚点的内部回执：如需分别回原话题，请按信件编号逐封输出 `[LETTER_REPLY:<信件编号>]` … `[/LETTER_REPLY]`，无需汇报写 `[NO_REPLY]`；若只需在私聊发一条综合汇总，可直接正常输出正文，内核将自动以无引用私聊发出，不会串话题）"
+            else:
+                hdr_note = "（按优先级排序；请一次性统筹解读并合并处理，避免重复派重活或重复回执）"
+            b_lines = [f"【本轮合并处理 {len(batched)} 封内部信件】{hdr_note}"]
+            for idx, it in enumerate(batched, 1):
+                it_meta = [f"编号：{it.get('id', '')}", f"来源：{it.get('from', 'system')}", f"类型：{it.get('kind', 'task')}"]
+                if it.get("reply_target"):
+                    it_meta.append(f"回传目标：{it['reply_target']}")
+                if it.get("reply_to"):
+                    it_meta.append(f"原话题：{it['reply_to']}")
+                if it.get("title"):
+                    it_meta.append(f"标题：{it['title']}")
+                if it.get("project"):
+                    it_meta.append(f"项目：{it['project']}")
+                if int(it.get("superseded_count") or 0) > 0:
+                    it_meta.append(f"已折叠同类旧信：{int(it['superseded_count'])} 封")
+                b_lines.append(f"--- 信件 {idx}/{len(batched)}（{'｜'.join(it_meta)}） ---\n{str(it.get('text') or '')}")
+            parts.append("\n\n".join(b_lines))
     else:
         meta = [f"信件编号：{letter['id']}", f"来源：{letter.get('from', 'user')}"]
         meta.extend(f"{lbl}：{letter[k]}" for lbl, k in (("来源消息号", "source_message_id"), ("回复会话", "reply_chat_id"), ("原话题消息号", "reply_to"), ("标题", "title"), ("项目", "project")) if letter.get(k))
@@ -786,7 +822,11 @@ class Runner:
             else:
                 sdirs = self.skills.dirs_for_role(r.get("skills")) if self.skills else []
                 pdirs = [p["card_dir"] for p in rel_projs if p.get("card_dir")]
-                has_local_media = any(isinstance(a, dict) and a.get("local_path") for a in (lt.get("attachments") or ()))
+                all_atts = [
+                    *(lt.get("attachments") or ()),
+                    *(a for it in (lt.get("batched_letters") or ()) for a in (it.get("attachments") or ())),
+                ]
+                has_local_media = any(isinstance(a, dict) and a.get("local_path") for a in all_atts)
                 mdir = (media_dir(self.base),) if has_local_media else ()
                 add_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (rfolder, *pdirs, *sdirs, *mdir), False, None, r["name"]
             pmeta = {"role": r["name"], "lead": bool(r.get("lead")), "run_id": rid, "letter_id": lt["id"],

@@ -58,11 +58,15 @@ class TestMessageTriageAndDedup(IsolatedDuduTestCase):
         self.update_lark_store(lambda st: st.update(
             stream_events=[
                 _dm_event("om_meta_1", "请帮我看看工作树瘦身怎么定", ts_ms=1765895001000),
-                _dm_event("om_meta_2", "帮我看一下当前队列状态", ts_ms=1765895002000),
             ],
         ))
 
         with Kernel(self.state_dir, config_override=self.config_path) as kernel:
+            self.assertTrue(wait_until(
+                lambda: len(self.read_lark_store().get("replied_messages") or []) >= 1,
+                timeout=6.0, on_tick=kernel.step,
+            ))
+            kernel.route_inbound(kernel.feishu.accept_raw(_dm_event("om_meta_2", "帮我看一下当前队列状态", ts_ms=1765895002000)))
             self.assertTrue(wait_until(
                 lambda: len(self.read_lark_store().get("replied_messages") or []) >= 2,
                 timeout=6.0, on_tick=kernel.step,

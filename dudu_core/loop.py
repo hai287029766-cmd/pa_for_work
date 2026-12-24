@@ -165,6 +165,15 @@ def _is_no_reply(text):
     return t.upper() == "[NO_REPLY]"
 
 
+def _is_silent_routine_task(t):
+    if not (isinstance(t, dict) and t.get("silent_no_reply") and t.get("status") == "done"):
+        return False
+    if t.get("commit") or t.get("commits"):
+        return False
+    act, _, body_clean = _parse_meta_and_classify(str(t.get("result") or ""))
+    return act not in ("需决策", "待审批") and _is_no_reply(body_clean)
+
+
 _LETTER_REPLY_BLOCK_RE = re.compile(
     r"(?is)\[LETTER_REPLY\s*[:：]\s*([A-Za-z0-9_.:-]+)\s*\]\s*(.*?)\s*\[/LETTER_REPLY\]"
 )
@@ -545,7 +554,7 @@ class Kernel:
             on_release=self._on_resource_released,
         )
         self.routines = RoutineManager(
-            self.base, roles=self.roles, mailbox=self.mailbox, feishu=self.feishu,
+            self.base, roles=self.roles, mailbox=self.mailbox, feishu=self.feishu, tasks=self.tasks,
             config_override=config_override, wall_clock=wall_clock, on_wake=self.wake,
             resources=self.resources,
         )
@@ -2731,6 +2740,8 @@ class Kernel:
             best = float(default)
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
             for gkey, grp in groups.items():
+                if all(_is_silent_routine_task(t) for it in grp["items"] for t in it["tasks"]):
+                    return 0.05
                 if any(t.get("notify_each") or t.get("_streaming_batch") for it in grp["items"] for t in it["tasks"]):
                     return 0.05
                 first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in grp["items"] for t in it["tasks"])
@@ -2755,36 +2766,11 @@ class Kernel:
             if not groups:
                 return
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
-            for gkey, grp in groups.items():
-                items = grp["items"]
-                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in items for t in it["tasks"])
-                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in items for t in it["tasks"])
-                last_flush = self._last_task_flush_at.get(gkey)
-                recently = last_flush is not None and (now_ts - last_flush) < window_s
-                busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in items)
-                if not is_stream and window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
-                    continue
-                tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
-                body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in items])
-                proj = next((it["proj"] for it in items if it.get("proj")), None)
-                title = next((it["parent_lt"].get("title") for it in items if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
-                all_tids = sorted(t["id"] for it in items for t in it["tasks"] if t.get("id"))
-                if is_stream:
-                    tid_dig = hashlib.sha256(json.dumps(all_tids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-                    ek = f"task-batch-part:{items[0]['bid']}:{tid_dig}" if len(items) == 1 else f"task-batches-part:{tid_dig}"
-                else:
-                    ek = (
-                        f"task-batch:{items[0]['bid']}" if len(items) == 1
-                        else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-                    )
-                self.mailbox.enqueue(
-                    tgt["name"], body, sender="system", project=proj, title=title,
-                    kind="task_summary", report_to=eff_rt, event_key=ek, **anchor,
-                )
-                for it in items:
+            def _cleanup_flushed_items(items_list):
+                task_tmp_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
+                troot_safe = _is_safe_owned_dir(task_tmp_root)
+                for it in items_list:
                     self.tasks.mark_batch_notified(it["bid"], task_ids=[t["id"] for t in it["tasks"] if t.get("id")])
-                    task_tmp_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
-                    troot_safe = _is_safe_owned_dir(task_tmp_root)
                     for t in it["tasks"]:
                         if t.get("worktree"):
                             if not t.get("commit") and not t.get("commits"):
@@ -2810,6 +2796,44 @@ class Kernel:
                                 except (OSError, ValueError):
                                     continue
                                 shutil.rmtree(cand, ignore_errors=True)
+
+            for gkey, grp in groups.items():
+                items = grp["items"]
+                notify_items = []
+                for it in items:
+                    rem_tasks = [t for t in it["tasks"] if not _is_silent_routine_task(t)]
+                    if rem_tasks:
+                        notify_items.append({**it, "tasks": rem_tasks})
+                if not notify_items:
+                    silent_ids = [t["id"] for it in items for t in it["tasks"] if t.get("id")]
+                    logging.info("例行并行任务静默闭环（[NO_REPLY]，未打扰 %s）：%s", grp["tgt"]["name"], ",".join(silent_ids))
+                    _cleanup_flushed_items(items)
+                    continue
+                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in notify_items for t in it["tasks"])
+                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in notify_items for t in it["tasks"])
+                last_flush = self._last_task_flush_at.get(gkey)
+                recently = last_flush is not None and (now_ts - last_flush) < window_s
+                busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in notify_items)
+                if not is_stream and window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
+                    continue
+                tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
+                body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in notify_items])
+                proj = next((it["proj"] for it in notify_items if it.get("proj")), None)
+                title = next((it["parent_lt"].get("title") for it in notify_items if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
+                all_tids = sorted(t["id"] for it in notify_items for t in it["tasks"] if t.get("id"))
+                if is_stream:
+                    tid_dig = hashlib.sha256(json.dumps(all_tids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                    ek = f"task-batch-part:{notify_items[0]['bid']}:{tid_dig}" if len(notify_items) == 1 else f"task-batches-part:{tid_dig}"
+                else:
+                    ek = (
+                        f"task-batch:{notify_items[0]['bid']}" if len(notify_items) == 1
+                        else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in notify_items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                    )
+                self.mailbox.enqueue(
+                    tgt["name"], body, sender="system", project=proj, title=title,
+                    kind="task_summary", report_to=eff_rt, event_key=ek, **anchor,
+                )
+                _cleanup_flushed_items(items)
                 self._last_task_flush_at[gkey] = now_ts
                 self.wake()
 
@@ -2971,6 +2995,37 @@ class Kernel:
             body_clean = "已收到并处理完毕。"
             action_tag = "纯告知" if pending_children else "已交付"
         any_children = pending_children or bool(explicit_targets)
+        batched_chats = {str(it.get("reply_chat_id") or "").strip() for it in batched}
+        is_user_dm_batch = is_batched and (
+            bool(lt.get("user_dm_batch"))
+            or (
+                len(batched_chats) == 1
+                and "" not in batched_chats
+                and all(
+                    it.get("from") == "user"
+                    and not it.get("is_team")
+                    and not it.get("reply_in_thread")
+                    and not it.get("channel_tag")
+                    and not it.get("is_social")
+                    and it.get("kind") != "social"
+                    for it in batched
+                )
+            )
+        )
+        if is_user_dm_batch:
+            unique_anchors = {
+                (str(it.get("reply_chat_id") or "").strip(), str(it.get("reply_to") or "").strip(), bool(it.get("reply_in_thread", False)))
+                for it in batched
+            }
+            if len(unique_anchors) == 1 and lt.get("reply_to"):
+                self._send_letter_reply(lt, self._sign_reply(rn, lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children))
+            else:
+                unquoted_lt = dict(lt, reply_to="", reply_chat_id="", reply_in_thread=False, is_team=False)
+                self.feishu.send_md(
+                    f"reply-{lt['id']}",
+                    self._sign_reply(rn, unquoted_lt, outcome, body_clean, action_tag=action_tag, meta_topic=meta_topic, has_pending_children=any_children),
+                )
+            return
         if outcome.get("lead"):
             if is_batched:
                 valid_ids = [str(it.get("id") or "") for it in batched if it.get("id")]

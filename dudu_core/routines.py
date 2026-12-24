@@ -22,6 +22,7 @@ from .config import get_setting
 from .paths import BEIJING, atomic_json, file_lock, fmt_bj, has_forbidden_char, read_json, routines_path, routines_state_path, state_dir
 from .permissions import is_under, protected_paths
 from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode, validate_on_conflict
+from .tasks import TASK_BACKENDS, VALID_TASK_EFFORTS, VALID_TASK_TIERS, TaskError
 
 CATCHUP_SECONDS, ECHO_CHUNK_LIMIT, MAX_FILE_BYTES = 30 * 60, 3500, 2 * 1024 * 1024
 ROUTINE_RUN_RETENTION_SECONDS = 3 * 86400.0
@@ -30,6 +31,8 @@ DEFAULT_OUTPUT_BACKOFF_SECONDS = (300, 900, 3600)
 _ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _TEXT_ALLOWED_CC = frozenset({"\t", "\n"})
 _VALID_WAKE = ("always", "output", "change", "never")
+_VALID_DISPATCH = ("letter", "task")
+_TASK_ONLY_FIELDS = ("backend", "tier", "model", "effort", "repo", "read_dirs")
 _PROXY_ENV_KEYS = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
     "http_proxy", "https_proxy", "all_proxy",
@@ -196,6 +199,73 @@ def validate_row(row):
             err("expire_notify 须为布尔值")
         if row["expire_notify"]:
             extra_policy["expire_notify"] = True
+    dispatch = row.get("dispatch", "letter")
+    if dispatch is None:
+        dispatch = "letter"
+    if not isinstance(dispatch, str) or dispatch.strip().lower() not in _VALID_DISPATCH:
+        err("dispatch 须为 letter 或 task")
+    dispatch = dispatch.strip().lower()
+    if dispatch != "task":
+        for fk in _TASK_ONLY_FIELDS:
+            if row.get(fk) is not None:
+                err("backend/tier/model/effort/repo/read_dirs 仅在 dispatch='task' 时可用")
+    else:
+        extra_policy["dispatch"] = "task"
+        if (rb := row.get("backend")) is not None:
+            if not isinstance(rb, str) or rb.strip().lower() not in TASK_BACKENDS:
+                err("backend 须为：" + "、".join(TASK_BACKENDS))
+            extra_policy["backend"] = rb.strip().lower()
+        if (rtier := row.get("tier")) is not None:
+            if not isinstance(rtier, str) or rtier.strip().lower() not in VALID_TASK_TIERS:
+                err("tier 须为：" + "、".join(VALID_TASK_TIERS))
+            extra_policy["tier"] = rtier.strip().lower()
+        if (rmodel := row.get("model")) is not None:
+            if not isinstance(rmodel, str) or not rmodel.strip() or has_forbidden_char(rmodel) or len(rmodel.strip()) > 120:
+                err("model 须为合法非空字符串（最多 120 字）")
+            extra_policy["model"] = rmodel.strip()
+        if (reff := row.get("effort")) is not None:
+            if not isinstance(reff, str) or reff.strip().lower() not in VALID_TASK_EFFORTS:
+                err("effort 须为：" + "、".join(VALID_TASK_EFFORTS))
+            extra_policy["effort"] = reff.strip().lower()
+        if extra_policy.get("backend") in ("claude", "deepseek") and extra_policy.get("effort") == "xhigh":
+            err(f"底座 {extra_policy['backend']} 不支持 effort=xhigh")
+        if extra_policy.get("backend") in ("codex", "gemini", "claude") and extra_policy.get("effort") == "max":
+            err(f"底座 {extra_policy['backend']} 不支持 effort=max")
+        if (rrepo := row.get("repo")) is not None:
+            if not isinstance(rrepo, str) or has_forbidden_char(rrepo):
+                err("repo 须为合法绝对路径")
+            rs = rrepo.strip()
+            try:
+                repo_abs = bool(rs and (rs.startswith("/") or rs == "~" or rs.startswith("~/")) and Path(rs).expanduser().is_absolute())
+            except (RuntimeError, OSError, ValueError):
+                repo_abs = False
+            if not repo_abs:
+                err("repo 须为合法绝对路径（支持 ~/ 开头）")
+            extra_policy["repo"] = rs
+        if (rdirs := row.get("read_dirs")) is not None:
+            if not isinstance(rdirs, list) or len(rdirs) > 20:
+                err("read_dirs 须为不超过 20 项的目录路径数组")
+            norm_rdirs = []
+            for item_rd in rdirs:
+                if not isinstance(item_rd, str) or has_forbidden_char(item_rd):
+                    err("read_dirs 每项须为不含控制字符的路径字符串")
+                ds = item_rd.strip()
+                try:
+                    d_abs = bool(ds and (ds.startswith("/") or ds == "~" or ds.startswith("~/")) and Path(ds).expanduser().is_absolute())
+                except (RuntimeError, OSError, ValueError):
+                    d_abs = False
+                if not d_abs:
+                    err("read_dirs 每项须为合法绝对路径（支持 ~/ 开头）")
+                norm_rdirs.append(ds)
+            extra_policy["read_dirs"] = norm_rdirs
+    if (rproj := row.get("project")) is not None:
+        if not isinstance(rproj, str) or not rproj.strip() or has_forbidden_char(rproj) or "/" in rproj or "\\" in rproj or ".." in rproj or len(rproj.strip()) > 64:
+            err("project 须为合法非空项目标识（不含路径分隔符或 ..，最多 64 字）")
+        extra_policy["project"] = rproj.strip()
+    if (rtitle := row.get("title")) is not None:
+        if not isinstance(rtitle, str) or not rtitle.strip() or has_forbidden_char(rtitle) or len(rtitle.strip()) > 80:
+            err("title 须为合法非空字符串（最多 80 字）")
+        extra_policy["title"] = rtitle.strip()
     return {
         "id": ident, "to": to_name.strip(), "enabled": bool(row.get("enabled", False)),
         "schedule": copy.deepcopy(row["schedule"]), "task": task, "wake": wake,
@@ -205,6 +275,19 @@ def validate_row(row):
         **({"strip_proxy": True} if row.get("strip_proxy") else {}),
         **extra_policy,
     }
+
+
+def _validate_task_role_compat(item, ro, *, op_label="配置"):
+    if item.get("dispatch") != "task" or ro is None:
+        return
+    if ro.get("read_only"):
+        raise RoutineError(f"例行任务 {item['id']}：只读角色「{item['to']}」仅支持 dispatch='letter'，不允许{op_label} dispatch='task'")
+    eff_b = item.get("backend") or ro.get("backend")
+    eff_e = item.get("effort")
+    if eff_b in ("claude", "deepseek") and eff_e == "xhigh":
+        raise RoutineError(f"例行任务 {item['id']}：底座 {eff_b} 不支持 effort=xhigh")
+    if eff_b in ("codex", "gemini", "claude") and eff_e == "max":
+        raise RoutineError(f"例行任务 {item['id']}：底座 {eff_b} 不支持 effort=max")
 
 
 def validate_config_data(value, *, roles=None):
@@ -217,8 +300,10 @@ def validate_config_data(value, *, roles=None):
         if item["id"] in seen:
             raise RoutineError(f"例行任务 id 重复：{item['id']}")
         seen.add(item["id"])
-        if roles is not None and roles.get_role(item["to"]) is None:
+        if roles is not None and (ro := roles.get_role(item["to"])) is None:
             raise RoutineError(f"例行任务 {item['id']} 的目标角色不存在：{item['to']}")
+        if roles is not None:
+            _validate_task_role_compat(item, ro, op_label="配置")
         out.append(item)
     return out
 
@@ -234,6 +319,10 @@ def format_command_echo(operation, rows, *, limit=ECHO_CHUNK_LIMIT):
         body = json.dumps({
             "id": r["id"], "to": r["to"], "schedule": schedule_text(r["schedule"]),
             "cwd": r.get("cwd"), "wake": r.get("wake", "always"), "command": r["command"],
+            **({"dispatch": "task",
+                **({"tier": r.get("tier") or "light"} if (r.get("tier") or not (r.get("model") or r.get("effort"))) else {}),
+                **{k: r[k] for k in ("backend", "model", "effort", "repo", "read_dirs") if r.get(k) is not None}}
+               if r.get("dispatch") == "task" else {}),
             **({"expires_at": fmt_bj(r["expires_at"])} if r.get("expires_at") is not None else {}),
         }, ensure_ascii=False, indent=2)
         fence = "`" * max(3, max((len(m.group(0)) for m in re.finditer(r"`+", body)), default=0) + 1)
@@ -279,6 +368,7 @@ def _exec_signature(row):
         "command": list(row.get("command") or ()) if row.get("command") is not None else None,
         "cwd": str(row.get("cwd") or ""),
         "wake": str(row.get("wake") or "always"),
+        "dispatch": str(row.get("dispatch") or "letter"),
     })
 
 
@@ -311,9 +401,9 @@ def _clear_defer_state(rt):
 
 
 class RoutineManager:
-    def __init__(self, state_base=None, *, roles, mailbox, feishu, config_override=None,
+    def __init__(self, state_base=None, *, roles, mailbox, feishu, tasks=None, config_override=None,
                  wall_clock=time.time, on_wake=None, resources=None):
-        self.base, self.roles, self.mailbox, self.feishu = state_dir(state_base), roles, mailbox, feishu
+        self.base, self.roles, self.mailbox, self.feishu, self.tasks = state_dir(state_base), roles, mailbox, feishu, tasks
         self.config_override, self.wall_clock, self.on_wake = config_override, wall_clock, on_wake
         self.resources = resources
         self.path, self.state_path = routines_path(self.base), routines_state_path(self.base)
@@ -399,6 +489,7 @@ class RoutineManager:
         return "\n".join([
             "例行任务（北京时间）：",
             *(f"- {r['id']}｜{r['to']}｜{schedule_text(r['schedule'])}{'｜命令' if r.get('command') else '｜投信'}"
+              f"{('｜并行任务(' + tier_lbl + ')' if (tier_lbl := r.get('tier') or ('' if (r.get('model') or r.get('effort')) else 'light')) else '｜并行任务') if r.get('dispatch') == 'task' else ''}"
               f"｜{'启用' if r['enabled'] else '停用'}｜上次：{fmt_bj(rt.get(r['id'], {}).get('last_run'), empty='暂无')}｜结果：{rt.get(r['id'], {}).get('result') or '未运行'}"
               for r in rows),
         ])
@@ -420,8 +511,10 @@ class RoutineManager:
     def upsert_row(self, value, *, enable=None, reset_state=False):
         with file_lock(self.lock_path, exclusive=True):
             item = validate_row(value)
-            if self.roles is not None and self.roles.get_role(item["to"]) is None:
+            if self.roles is not None and (ro := self.roles.get_role(item["to"])) is None:
                 raise RoutineError(f"例行任务 {item['id']}：目标角色「{item['to']}」不存在")
+            if self.roles is not None:
+                _validate_task_role_compat(item, ro, op_label="配置")
             rows = self._load_rows_unlocked() if self.path.is_file() else []
             idx = next((i for i, r in enumerate(rows) if r["id"] == item["id"]), None)
             old_row = copy.deepcopy(rows[idx]) if idx is not None else None
@@ -513,6 +606,10 @@ class RoutineManager:
             if not targets:
                 raise RoutineError("当前没有配置例行任务" if tid == "all" else f"未找到例行任务：{tid}")
             changing = [r for r in targets if r["enabled"] != bool(enabled)]
+            if enabled and self.roles is not None:
+                for r in changing:
+                    if r.get("dispatch") == "task":
+                        _validate_task_role_compat(r, self.roles.get_role(r["to"]), op_label="启用")
             echoed = self._echo_commands("enable", changing) if (enabled and changing) else []
             for r in changing:
                 r["enabled"] = bool(enabled)
@@ -615,6 +712,7 @@ class RoutineManager:
                 body += f"\n命令输出：\n{out}"
         enq = self.mailbox.enqueue(
             row["to"], body, sender="routine", kind="routine",
+            project=row.get("project"), title=row.get("title"),
             event_key=f"routine:{row['id']}:{attempt}", supersede_key=f"routine:{row['id']}",
         )
         if enq is not None:
@@ -622,16 +720,88 @@ class RoutineManager:
             return True
         return False
 
+    def _dispatch_routine_task(self, row, rt, attempt, *, evidence=None):
+        if self.tasks is None:
+            logging.warning("例行任务 %s 跳过并行派发：tasks 存储未初始化", row["id"])
+            return False, "，任务存储未初始化"
+        role_obj = self.roles.get_role(row["to"])
+        if role_obj is None:
+            return False, "，目标角色不存在"
+        if role_obj.get("read_only"):
+            return False, "，只读角色不支持并行任务派发"
+        if str(rt.get("last_dispatched_attempt") or "") == str(attempt):
+            return False, "，同批次例行任务已派发"
+        if self.tasks.list_tasks(statuses=("queued", "running"), routine_id=row["id"]):
+            return False, "，上轮例行任务仍在运行，未重复派发"
+        body = f"【例行并行任务：{row['id']}】\n{row['task']}"
+        if evidence is not None:
+            body += f"\n\n命令退出码：{evidence.get('returncode')}"
+            if out := (evidence.get("output") or "").strip():
+                body += f"\n命令输出：\n{out}"
+        body += (
+            "\n\n【静默闭环约束】若经核查无异常、无需拍板且无需打扰用户/主理，"
+            "请只输出 `[NO_REPLY]`（内核将自动静默归档并清理临时目录）；"
+            "仅在发现异常、需要决策或确需汇报时，才输出精简结构化结论（结论先行、关键依据与建议），"
+            f"内核会自动将结论回投「{row['to']}」。"
+        )
+        rb = str(row.get("backend") or "").strip().lower()
+        if not rb:
+            role_bk = str(role_obj.get("backend") or "").strip().lower()
+            rb = role_bk if role_bk in TASK_BACKENDS else "gemini"
+        lead = self.roles.get_lead() if hasattr(self.roles, "get_lead") else None
+        report_to = None if role_obj.get("lead") else (lead["name"] if isinstance(lead, dict) and lead.get("name") else None)
+        extra_res = {}
+        if not row.get("command"):
+            if row.get("mutex_groups"):
+                extra_res["mutex_groups"] = list(row["mutex_groups"])
+                extra_res["mutex_mode"] = row.get("mutex_mode", "exclusive")
+            if row.get("gate"):
+                extra_res["gate"] = dict(row["gate"])
+        try:
+            t = self.tasks.create(
+                owner_role=row["to"], backend=rb, text=body,
+                batch_id=f"routine:{row['id']}:{attempt}", report_to=report_to,
+                repo=row.get("repo"), read_dirs=row.get("read_dirs"),
+                project=row.get("project"), title=row.get("title") or f"例行：{row['id']}",
+                tier=row.get("tier") or ("" if (row.get("model") or row.get("effort")) else "light"),
+                model=row.get("model") or "", effort=row.get("effort") or "",
+                routine_id=row["id"], routine_attempt=str(attempt), silent_no_reply=True,
+                **extra_res,
+            )
+        except TaskError as exc:
+            logging.warning("例行任务 %s 创建并行任务失败：%s", row["id"], exc)
+            try:
+                record_health_event(
+                    self.base, role=row["to"], project=row.get("project"),
+                    kind="routine_task_failed", level="alert",
+                    message=f"例行任务 {row['id']} 创建并行任务失败：{exc}",
+                    timestamp=float(self.wall_clock()),
+                )
+            except Exception:
+                pass
+            return False, f"，创建并行任务失败：{exc}"
+        rt["last_dispatched_attempt"] = str(attempt)
+        rt["last_task_id"] = t["id"]
+        self._wake()
+        return True, f"，已派并行任务 {t['id']}"
+
+    def _dispatch_routine_wake(self, row, rt, attempt, *, evidence=None):
+        if row.get("dispatch") == "task":
+            return self._dispatch_routine_task(row, rt, attempt, evidence=evidence)
+        ok = self._enqueue_routine_letter(row, attempt, evidence=evidence)
+        return ok, ("" if ok else "，重复事件未入箱")
+
     def _try_wake(self, row, rt, attempt, now_ts, *, code, output):
         if self.roles.get_role(row["to"]) is None:
             return False, "，目标角色不存在"
         ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, now_ts)
         if not ok_brk:
             return False, f"，{brk_msg}"
-        if not self._enqueue_routine_letter(row, attempt, evidence={"returncode": code, "output": output}):
-            return False, "，重复事件未入箱"
+        ok, note = self._dispatch_routine_wake(row, rt, attempt, evidence={"returncode": code, "output": output})
+        if not ok:
+            return False, note
         self._record_wake(rt, now_ts, is_probe=is_probe, probe_gap=probe_gap)
-        return True, ""
+        return True, note
 
     def _finalize_command(self, row, attempt, code, status, *, has_stdout, digest, stdout_digest=None, output=""):
         with file_lock(self.lock_path, exclusive=True):
@@ -646,7 +816,7 @@ class RoutineManager:
                 atomic_json(self.state_path, st)
                 return
             wake, prev_dig = row.get("wake", "always"), rt.get("output_digest", hashlib.sha256(b"").hexdigest())
-            was_fail, prev_fail_dig, woke = bool(rt.get("failing")), rt.get("last_failed_digest"), False
+            was_fail, woke = bool(rt.get("failing")), False
             if code is not None and code != 0:
                 streak = int(rt.get("fail_streak") or 0) + 1
                 rt["failing"] = True
@@ -664,17 +834,16 @@ class RoutineManager:
                         if woke and digest is not None:
                             rt["last_woken_failed_digest"] = digest
                 elif wake != "never":
-                    same_fail = was_fail and digest is not None and digest == prev_fail_dig
+                    same_fail = was_fail and digest is not None and digest == rt.get("last_woken_failed_digest")
                     if same_fail:
                         status += "，与上次失败输出相同，未重复唤醒"
                     else:
                         woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
                         status += note
+                        if woke and digest is not None:
+                            rt["last_woken_failed_digest"] = digest
             else:
-                rt.pop("failing", None)
-                rt.pop("fail_streak", None)
-                rt.pop("last_failed_digest", None)
-                rt.pop("last_woken_failed_digest", None)
+                clear_fail = True
                 if wake == "output":
                     if not has_stdout:
                         _clear_output_dedup(rt)
@@ -708,8 +877,16 @@ class RoutineManager:
                 elif wake != "never" and (was_fail or wake == "always" or (wake == "change" and digest is not None and digest != prev_dig)):
                     woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
                     status += note
+                    if was_fail and not woke:
+                        clear_fail = False
+                if clear_fail:
+                    rt.pop("failing", None)
+                    rt.pop("fail_streak", None)
+                    rt.pop("last_failed_digest", None)
+                    rt.pop("last_woken_failed_digest", None)
+            skip_change_digest = (code is None or code == 0) and wake == "change" and digest is not None and digest != prev_dig and not woke
             if not rt.get("version") or rt.get("version") == _sig_obj(row):
-                if digest is not None:
+                if digest is not None and not skip_change_digest:
                     rt["output_digest"] = digest
                 rt.update(
                     exec_sig=_exec_signature(row), sched_sig=_schedule_signature(row), res_sig=_resource_signature(row),
@@ -828,7 +1005,9 @@ class RoutineManager:
                     rem_s = "已过截止时间"
                 exp_part = f"｜截止：{fmt_bj(exp_ts)}（{rem_s}）"
             brief = " ".join(str(r.get("task") or "").split())[:60]
-            lines.append(f"- `{ident}`｜{status_lbl}｜→ {r['to']}｜{schedule_text(r['schedule'])}{exp_part}｜{brief}")
+            tier_lbl = r.get("tier") or ("" if (r.get("model") or r.get("effort")) else "light")
+            disp_tag = (f"｜并行任务({tier_lbl})" if tier_lbl else "｜并行任务") if r.get("dispatch") == "task" else ""
+            lines.append(f"- `{ident}`｜{status_lbl}｜→ {r['to']}{disp_tag}｜{schedule_text(r['schedule'])}{exp_part}｜{brief}")
         lines.append("停用发 `/盯 停 <id>`，删除发 `/盯 删 <id>`，看全部例行发 `/盯 全部`。")
         return "\n".join(lines)
 
@@ -1022,10 +1201,12 @@ class RoutineManager:
                             if not ok_brk:
                                 rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result=brk_msg, version=ver)
                             else:
-                                ok = self._enqueue_routine_letter(row, attempt)
+                                ok, note = self._dispatch_routine_wake(row, rt, attempt)
                                 if ok:
                                     self._record_wake(rt, ts, is_probe=is_probe, probe_gap=probe_gap)
-                                rt.update(last_run=ts, phase="done", attempt=attempt, woke=ok, result="已投递信箱" if ok else "重复事件未入箱", version=ver)
+                                default_ok = "已派并行任务" if row.get("dispatch") == "task" else "已投递信箱"
+                                res_txt = note.lstrip("，") if note else (default_ok if ok else "重复事件未入箱")
+                                rt.update(last_run=ts, phase="done", attempt=attempt, woke=ok, result=res_txt, version=ver)
                         changed = True
                     triggered += 1
                 self._has_deferred_cache = any(

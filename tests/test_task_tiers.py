@@ -88,7 +88,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         self.assertEqual(t_light_cx["tier"], "")
         self.assertEqual(t_light_cx["effective_tier"], "light")
         self.assertEqual((t_light_cx["model"], t_light_cx["effort"]), ("gpt-6.2-sol", "medium"))
-        self.assertEqual((t_light_gm["model"], t_light_gm["effort"]), ("gemini-4-carbon-medium", "medium"))
+        self.assertEqual((t_light_gm["model"], t_light_gm["effort"]), ("gemini-4-neon-medium", "medium"))
 
         # 常驻角色完全不受影响
         mailbox.enqueue("研发部", "role cx", sender="user")
@@ -106,7 +106,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         self.assertIn("gemini-4-neon-high", calls[1]["args"])
         self.assertIn("gpt-6.2-sol", calls[2]["args"])
         self.assertIn('model_reasoning_effort="medium"', calls[2]["args"])
-        self.assertIn("gemini-4-carbon-medium", calls[3]["args"])
+        self.assertIn("gemini-4-neon-medium", calls[3]["args"])
 
         # 3) tasks.defaults[backend] 优先于 tasks.default_tier；仅配 effort 时继承 default_tier 的 model
         set_config_value("tasks.defaults", {"codex": {"model": "gpt-6.2-sol", "effort": "low"}}, path=self.config_path)
@@ -134,7 +134,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         # 3 档默认映射
         for tier, bk, exp_m, exp_e in (
             ("light", "codex", "gpt-6.2-sol", "medium"),
-            ("light", "gemini", "gemini-4-carbon-medium", "medium"),
+            ("light", "gemini", "gemini-4-neon-medium", "medium"),
             ("light", "claude", "claude-opus-5-5-medium", "medium"),
             ("light", "deepseek", "deepseek-v4.1-flash-1214", "medium"),
             ("standard", "codex", "gpt-6.2-sol", "high"),
@@ -162,10 +162,10 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         self.assertEqual((sp_gm["model"], sp_gm["effort"]), ("gemini-4-neon-high", "high"))
         # gemini effort=low 映射真实 low 模型；模型后缀冲突时以模型后缀为准
         sp_gl = resolve_task_spec("gemini", effort="low", cfg=DEFAULT_CONFIG)
-        self.assertEqual((sp_gl["model"], sp_gl["effort"]), ("gemini-4-carbon-low", "low"))
+        self.assertEqual((sp_gl["model"], sp_gl["effort"]), ("gemini-4-neon-low", "low"))
         cfg_gl_def = _deep_merge(DEFAULT_CONFIG, {"tasks": {"defaults": {"gemini": {"effort": "low"}}}})
         sp_gld = resolve_task_spec("gemini", cfg=cfg_gl_def)
-        self.assertEqual((sp_gld["model"], sp_gld["effort"]), ("gemini-4-carbon-low", "low"))
+        self.assertEqual((sp_gld["model"], sp_gld["effort"]), ("gemini-4-neon-low", "low"))
         cfg_suf = _deep_merge(DEFAULT_CONFIG, {"tasks": {"tiers": {"light": {"gemini": {"model": "gemini-4-neon-low"}}}}})
         sp_suf = resolve_task_spec("gemini", tier="light", cfg=cfg_suf)
         self.assertEqual((sp_suf["model"], sp_suf["effort"]), ("gemini-4-neon-low", "low"))
@@ -178,7 +178,7 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         cfg_c_eo = _deep_merge(DEFAULT_CONFIG, {"tasks": {"default_tier": "standard", "defaults": {"claude": {"effort": "low"}}}})
         self.assertEqual((resolve_task_spec("claude", cfg=cfg_c_eo)["model"], resolve_task_spec("claude", cfg=cfg_c_eo)["effort"]), ("claude-opus-5-5-low", "low"))
         cfg_t_eo = _deep_merge(DEFAULT_CONFIG, {"tasks": {"tiers": {"light": {"gemini": {"effort": "low"}}}}})
-        self.assertEqual((resolve_task_spec("gemini", tier="light", cfg=cfg_t_eo)["model"], resolve_task_spec("gemini", tier="light", cfg=cfg_t_eo)["effort"]), ("gemini-4-carbon-low", "low"))
+        self.assertEqual((resolve_task_spec("gemini", tier="light", cfg=cfg_t_eo)["model"], resolve_task_spec("gemini", tier="light", cfg=cfg_t_eo)["effort"]), ("gemini-4-neon-low", "low"))
         self.assertEqual(agy.adapt_model_effort("gemini", "Gemini-4-Neon-High", "low"), "gemini-4-neon-low")
 
         # 非法值拦截（含 claude / deepseek effort=xhigh）
@@ -280,9 +280,9 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "conversa
         after = tasks.get(t["id"])
         self.assertEqual(after["backend"], "gemini")
         self.assertEqual(after["effective_tier"], "light")
-        self.assertEqual((after["model"], after["effort"]), ("gemini-4-carbon-medium", "medium"))
+        self.assertEqual((after["model"], after["effort"]), ("gemini-4-neon-medium", "medium"))
         agy_args = json.loads(argv_log.read_text(encoding="utf-8").splitlines()[-1])["args"]
-        self.assertIn("gemini-4-carbon-medium", agy_args)
+        self.assertIn("gemini-4-neon-medium", agy_args)
 
         # deepseek (effort=max) 切到 codex 时不能因 max 报错
         t_ds = tasks.create(owner_role="主理", backend="deepseek", tier="heavy", effort="max", text="跨底座过滤 max")

@@ -28,7 +28,7 @@ _MODEL_FAMILY_EFFORTS = (
 )
 DEFAULT_MODELS = {
     "claude": {"low": "claude-opus-5-5-low", "medium": "claude-opus-5-5-medium", "high": "claude-opus-5-5-high"},
-    "gemini": {"low": "gemini-4-carbon-low", "medium": "gemini-4-carbon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"},
+    "gemini": {"low": "gemini-4-neon-low", "medium": "gemini-4-neon-medium", "high": "gemini-4-neon-high", "xhigh": "gemini-4-neon-xhigh"},
 }
 NON_EXEC_TOOLS = frozenset({"todo_list", "todo", "update_steps"})
 
