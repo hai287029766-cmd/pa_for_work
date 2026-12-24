@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -173,6 +174,55 @@ def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(
     ]
 
 
+def _is_real_dir(path):
+    try:
+        return stat.S_ISDIR(Path(path).lstat().st_mode)
+    except OSError:
+        return False
+
+
+def _task_skill_read_roots(home=None):
+    h = Path(home).expanduser() if home is not None else Path.home()
+    out = []
+    skill_parents = []
+    if _is_real_dir(h / ".agents"):
+        out.append(h / ".agents")
+    for p in (h / ".agents/skills", h / ".codex/skills", h / ".claude/skills"):
+        if _is_real_dir(p.parent) and _is_real_dir(p):
+            skill_parents.append(p)
+            if p.parent != h / ".agents":
+                out.append(p)
+    allowed_targets = [resolved(p) for p in skill_parents]
+    codex_dir = h / ".codex"
+    if _is_real_dir(codex_dir):
+        try:
+            for cand in codex_dir.iterdir():
+                if (cand.name == "team-skills" or cand.name.startswith("team-skills-")) and _is_real_dir(cand):
+                    allowed_targets.append(resolved(cand))
+        except OSError:
+            pass
+    for parent in skill_parents:
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_symlink():
+                    continue
+                target = resolved(entry)
+                if not target.is_dir():
+                    continue
+                if not any(target.is_relative_to(ar) for ar in allowed_targets):
+                    continue
+                out.append(target)
+                if _is_real_dir(target.parent / "references") and any(target.parent.is_relative_to(ar) for ar in allowed_targets):
+                    out.append(target.parent)
+            except OSError:
+                continue
+    return out
+
+
 def run(prompt, *, backend="claude", model=None, effort="high", session=None, cwd=None, cfg=None,
         idle=1200, extra_env=None, add_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
@@ -238,15 +288,40 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         raw_dirs = [*(safe_w), *safe_cwd_dirs, *s_reads, *s_states]
         dirs = sorted({str(rp) for d in raw_dirs if (rp := _safe_task_path(d)) is not None and not _overlaps_repo(rp)})
 
-        ro_candidates = [projects_dir(cfg), knowledge_dir(cfg), ROOT, *([repo] if repo else ()), *([cwd] if cwd else ()), *s_reads]
-        ro_safe = sorted({str(rp) for p in ro_candidates if (rp := _safe_task_path(p)) is not None})
+        wt_root = Path(f"/private/tmp/dudu-worktrees-{os.getuid()}")
+        try:
+            st = wt_root.lstat()
+            wt_safe = [wt_root] if (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and (st.st_mode & 0o022) == 0) else []
+        except OSError:
+            wt_safe = []
+        cache_dir = Path.home() / ".cache"
+        safe_cache = [cache_dir] if _is_real_dir(cache_dir) else []
+        safe_add_dirs = filter_safe_tool_paths(add_dirs or (), write_protected=w_den, read_protected=r_den)
+        ro_candidates = [
+            projects_dir(cfg),
+            knowledge_dir(cfg),
+            ROOT,
+            *wt_safe,
+            *safe_cache,
+            *_task_skill_read_roots(),
+            *([repo] if repo else ()),
+            *safe_w,
+            *safe_cwd_dirs,
+            *s_reads,
+            *s_states,
+            *safe_add_dirs,
+        ]
+        ro_paths = sorted({rp for p in ro_candidates if (rp := _safe_task_path(p)) is not None})
+        # 剪枝已被更上层安全只读目录覆盖的子目录，避免 settings.json 冗余（如 projects_dir 下的 worktree）
+        ro_pruned = [p for p in ro_paths if not any(p != q and p.is_relative_to(q) for q in ro_paths)]
+        ro_safe = [str(p) for p in ro_pruned]
 
         dudu_pats = [
             f"^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {_DUDU_TOOL_ARG_RE})*)$"
             for p in absolute([BIN_DIR / "dudu"])
         ]
         allow_rules = [
-            *(f"read_file({p})" for p in ro_safe),
+            *(f"read_file({p})" for p in absolute(ro_safe)),
             *(f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")),
             *(f"{op}(regex:{pat})" for pat in dudu_pats for op in ("command", "unsandboxed")),
         ]

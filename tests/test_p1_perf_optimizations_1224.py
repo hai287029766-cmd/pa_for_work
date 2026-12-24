@@ -11,12 +11,12 @@ from unittest import mock
 
 from dudu_core import cli as dudu_cli
 from dudu_core.backends import agy as agy_backend, child_env, codex as codex_backend, dsh as dsh_backend
-from dudu_core.config import DEFAULT_CONFIG, load_config
+from dudu_core.config import ConfigError, DEFAULT_CONFIG, load_config, validate_config
 from dudu_core.ipc import IPCError
 from dudu_core.loop import Kernel
 from dudu_core.mailbox import Mailbox, effective_letter_tier
 from dudu_core.paths import BIN_DIR, ROOT, routines_path, routines_state_path
-from dudu_core.permissions import is_under, resolved
+from dudu_core.permissions import codex_sandbox_settings, is_under, protected_paths, resolved, sbpl
 from dudu_core.routines import BEIJING
 from dudu_core.runner import build_handoff_prompt, build_prompt, build_task_prompt, rotation_due, snapshot_doc_fingerprints
 from dudu_core.tasks import preflight_task_access, resolve_task_budget
@@ -374,7 +374,42 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             self.assertIsNone(re.fullmatch(dudu_res_pat, bad_cmd), f"expected reject: {bad_cmd}")
 
     def test_3b_task_step_and_soft_timeout_budget_preserves_partial_output(self):
-        """#3-b：超 max_tool_steps 或 soft_timeout_seconds 优雅中止、不切备用底座、回执保留阶段输出。"""
+        """#3-b：默认步数上限为 0（仅留 15/30/45min 软超时）；validate_config 合法、0 步放行多步；显式超 max_tool_steps 或 soft_timeout_seconds 优雅中止且不切备用底座。"""
+        validate_config(DEFAULT_CONFIG)
+        self.assertEqual(resolve_task_budget({"effective_tier": "light"}, DEFAULT_CONFIG), (0, 900))
+        self.assertEqual(resolve_task_budget({"effective_tier": "standard"}, DEFAULT_CONFIG), (0, 1800))
+        self.assertEqual(resolve_task_budget({"effective_tier": "heavy"}, DEFAULT_CONFIG), (0, 2700))
+        self.assertEqual(resolve_task_budget({"effective_tier": ""}, DEFAULT_CONFIG), (0, 1800))
+
+        # 空用户配置（未写 tasks）加载合并后仍继承默认 (0, 900/1800/2700)
+        self.write_config({"paths": {"knowledge": str(self.knowledge_dir), "projects": str(self.projects_dir)}})
+        merged_cfg = load_config(self.config_path)
+        self.assertEqual(resolve_task_budget({"effective_tier": "light"}, merged_cfg), (0, 900))
+        self.assertEqual(resolve_task_budget({"effective_tier": "standard"}, merged_cfg), (0, 1800))
+        self.assertEqual(resolve_task_budget({"effective_tier": "heavy"}, merged_cfg), (0, 2700))
+        self.assertEqual(resolve_task_budget({"effective_tier": ""}, merged_cfg), (0, 1800))
+        self.write_config(self.default_cfg)
+
+        # max_tool_steps=0 放行多步工具调用且正常结束
+        write_executable(
+            self.fake_bin / "fake_codex",
+            """
+            import json
+            print(json.dumps({"type": "thread.started", "thread_id": "th-unlimited"}), flush=True)
+            for idx in (1, 2, 3):
+                print(json.dumps({"type": "item.started", "item": {"id": f"c{idx}", "type": "command_execution"}}), flush=True)
+                print(json.dumps({"type": "item.completed", "item": {"id": f"c{idx}", "type": "command_execution", "exit_code": 0}}), flush=True)
+            print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "多步执行完成"}}), flush=True)
+            print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}), flush=True)
+            """,
+        )
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=False) as kernel:
+            t_ok = kernel.tasks.create(owner_role="主理", backend="codex", tier="standard", text="测试 0 步数上限")
+            out_ok = kernel.runner.run_task(t_ok)
+            self.assertTrue(out_ok["ok"])
+            self.assertEqual((out_ok.get("task") or {}).get("session"), "th-unlimited")
+            self.assertIn("多步执行完成", out_ok.get("text") or "")
+
         cfg_b = dict(self.default_cfg, tasks={
             "batch_coalesce_seconds": 0, "max_tool_steps": 2, "soft_timeout_seconds": 60,
             "tiers": {"standard": {"max_tool_steps": 2, "soft_timeout_seconds": 60}},
@@ -470,7 +505,7 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             self.assertTrue(kernel.tasks.get(t_slow["id"])["batch_notified"])
 
     def test_3d_agy_task_sandbox_readonly_roots_and_dudu_guidance(self):
-        """agy task_session=True 严格只读放行项目/知识库/ROOT/repo/cwd，防祖先/大小写/symlink 逃逸，按底座精准注入 BypassSandbox 指引。"""
+        """agy task_session=True 采用显式安全只读白名单（禁 read_file(*) 防 macOS 大小写/NFD 绕过），放行项目/知识库/ROOT/worktrees/cache/安全 skill symlink，阻断外部凭据及其父目录与恶意 skill symlink。"""
         cfg = load_config(self.config_path)
         sample_repo = self.root / "sample_ro_repo"
         wt_dir = self.root / "sample_wt"
@@ -501,17 +536,27 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
         allow_list = captured["data"]["permissions"]["allow"]
         deny_list = captured["data"]["permissions"]["deny"]
         add_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+        read_allow_roots = [Path(x[len("read_file("):-1]) for x in allow_list if x.startswith("read_file(") and x.endswith(")")]
         write_allow_roots = [Path(x[len("write_file("):-1]) for x in allow_list if x.startswith("write_file(") and x.endswith(")")]
         edit_allow_roots = [Path(x[len("edit_file("):-1]) for x in allow_list if x.startswith("edit_file(") and x.endswith(")")]
         add_dir_paths = [Path(x) for x in add_dirs]
-        for ro_dir in (self.projects_dir, self.knowledge_dir, ROOT, sample_repo):
+        self.assertNotIn("read_file(*)", allow_list)
+        self.assertFalse(any(resolved(Path.home() / "Library/Caches").is_relative_to(ra) for ra in read_allow_roots))
+        wt_root = Path(f"/private/tmp/dudu-worktrees-{os.getuid()}")
+        expected_ro = [self.projects_dir, self.knowledge_dir, ROOT, sample_repo, Path.home() / ".cache"]
+        try:
+            if wt_root.is_dir() and not wt_root.is_symlink() and wt_root.stat().st_uid == os.getuid():
+                expected_ro.append(wt_root)
+        except OSError:
+            pass
+        for ro_dir in expected_ro:
             r_path = resolved(ro_dir)
             r_str = str(r_path)
-            self.assertIn(f"read_file({r_str})", allow_list)
+            self.assertTrue(any(r_path.is_relative_to(ra) for ra in read_allow_roots), f"read_file allowlist missing {r_str}")
             self.assertFalse(any(r_path.is_relative_to(w) for w in write_allow_roots), f"write_file ancestor covers {r_str}")
             self.assertFalse(any(r_path.is_relative_to(e) for e in edit_allow_roots), f"edit_file ancestor covers {r_str}")
             self.assertFalse(any(r_path.is_relative_to(a) for a in add_dir_paths), f"--add-dir ancestor covers {r_str}")
-        self.assertIn(f"read_file({resolved(wt_dir)})", allow_list)
+        self.assertTrue(any(resolved(wt_dir).is_relative_to(ra) for ra in read_allow_roots))
         self.assertIn(f"write_file({resolved(wt_dir)})", allow_list)
         self.assertIn(f"edit_file({resolved(wt_dir)})", allow_list)
         self.assertEqual(captured["data"].get("agentMode"), "")
@@ -558,9 +603,106 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
         ):
             self.assertIn(d_entry, deny_list)
 
-        # 负例：/、/private、/tmp、/private/tmp、$HOME、小写路径、r_den 祖先、含密父目录、kb/配置信息/sub、.. 穿越、r_den 内 symlink
+        # 验证 skill symlink 提取：仅放行显式允许技能根（.codex/team-skills* 等）；恶意指向 state_dir / 带 references/ 的任意外部父目录均被拒
+        fake_home = self.root / "fake_home"
+        safe_team = fake_home / ".codex" / "team-skills-demo" / "agent-team"
+        safe_review = safe_team / "reviewing"
+        (safe_team / "references").mkdir(parents=True, exist_ok=True)
+        safe_review.mkdir(parents=True, exist_ok=True)
+        evil_parent = self.root / "evil_parent"
+        evil_skill = evil_parent / "sneaky"
+        (evil_parent / "references").mkdir(parents=True, exist_ok=True)
+        evil_skill.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".agents" / "skills").mkdir(parents=True, exist_ok=True)
+        (fake_home / ".agents" / "skills" / "reviewing").symlink_to(safe_review)
+        (fake_home / ".agents" / "skills" / "evil_state").symlink_to(self.state_dir)
+        (fake_home / ".agents" / "skills" / "evil_refs").symlink_to(evil_skill)
+        extracted_skills = [resolved(x) for x in agy_backend._task_skill_read_roots(home=fake_home)]
+        self.assertIn(resolved(safe_review), extracted_skills)
+        self.assertIn(resolved(safe_team), extracted_skills)
+        self.assertNotIn(resolved(self.state_dir), extracted_skills)
+        self.assertNotIn(resolved(evil_skill), extracted_skills)
+        self.assertNotIn(resolved(evil_parent), extracted_skills)
+
+        # S1 负例：skill 父目录本身为 symlink 或 team-skills-* 为 symlink 时均不被信任
+        sym_home = self.root / "sym_home"
+        (sym_home / ".agents").mkdir(parents=True, exist_ok=True)
+        (sym_home / ".agents" / "skills").symlink_to(evil_parent)
+        (sym_home / ".codex").mkdir(parents=True, exist_ok=True)
+        (sym_home / ".codex" / "team-skills-link").symlink_to(evil_parent)
+        (sym_home / ".claude").mkdir(parents=True, exist_ok=True)
+        (sym_home / ".claude" / "skills").mkdir(parents=True, exist_ok=True)
+        (sym_home / ".claude" / "skills" / "via_link_repo").symlink_to(evil_skill)
+        sym_extracted = [resolved(x) for x in agy_backend._task_skill_read_roots(home=sym_home)]
+        self.assertNotIn(resolved(evil_parent), sym_extracted)
+        self.assertNotIn(resolved(evil_skill), sym_extracted)
+
         home = Path.home()
         home_res = resolved(home)
+        with mock.patch.object(
+            agy_backend, "_task_skill_read_roots",
+            return_value=[safe_review, safe_team, self.state_dir, home / ".ssh", home / ".codex"],
+        ), mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            captured.clear()
+            agy_backend.run(
+                "skill check", backend="gemini", cwd=str(wt_dir), writable_roots=[str(wt_dir)],
+                task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+            )
+        sk_reads = [Path(x[len("read_file("):-1]) for x in captured["data"]["permissions"]["allow"] if x.startswith("read_file(") and x.endswith(")")]
+        self.assertTrue(any(resolved(safe_review).is_relative_to(ra) for ra in sk_reads))
+        self.assertTrue(any(resolved(safe_team).is_relative_to(ra) for ra in sk_reads))
+        for bad_sk in (self.state_dir, home / ".ssh", home / ".codex"):
+            self.assertFalse(any(resolved(bad_sk).is_relative_to(ra) for ra in sk_reads), f"unsafe skill root leaked: {bad_sk}")
+
+        # 验证外部凭据配置路径进入三底座（agy/codex/sbpl）protected_paths 并阻断其父目录放行；相对路径 fail-closed，\0 不崩溃，validate_config 拒绝相对路径
+        custom_cred_dir = self.root / "custom_cred_dir"
+        custom_cred_dir.mkdir(parents=True, exist_ok=True)
+        custom_cred_file = custom_cred_dir / "secret.pat"
+        custom_cred_file.write_text("dummy", encoding="utf-8")
+        cfg_cred = json.loads(json.dumps(cfg))
+        cfg_cred.setdefault("gitlab", {})["pat_file"] = str(custom_cred_file)
+        validate_config(cfg_cred)
+        w_prot, r_prot = protected_paths(cfg_cred, state_base=self.state_dir, config_override=self.config_path)
+        self.assertIn(str(resolved(custom_cred_file)), w_prot)
+        self.assertIn(str(resolved(custom_cred_file)), r_prot)
+        codex_cred = "\n".join(codex_sandbox_settings(cfg=cfg_cred, state_base=self.state_dir, config_override=self.config_path))
+        self.assertIn(f'{json.dumps(str(resolved(custom_cred_file)))}="deny"', codex_cred)
+        sbpl_cred = sbpl(writable_roots=[wt_dir], cfg=cfg_cred, state_base=self.state_dir, config_override=self.config_path)
+        self.assertIn(str(resolved(custom_cred_file)), sbpl_cred)
+
+        cfg_rel = json.loads(json.dumps(cfg))
+        cfg_rel.setdefault("gitlab", {})["pat_file"] = "secrets/rel.pat"
+        with self.assertRaises(ConfigError):
+            validate_config(cfg_rel)
+        w_rel, r_rel = protected_paths(cfg_rel, state_base=self.state_dir, config_override=self.config_path)
+        self.assertIn(str(Path("secrets/rel.pat").absolute()), w_rel)
+        self.assertIn(str(Path("secrets/rel.pat").absolute()), r_rel)
+        cfg_nul = json.loads(json.dumps(cfg))
+        cfg_nul.setdefault("dsh", {})["api_key_file"] = "/tmp/bad\x00.key"
+        with self.assertRaises(ConfigError):
+            validate_config(cfg_nul)
+        protected_paths(cfg_nul, state_base=self.state_dir, config_override=self.config_path)
+
+        cfg_cred.setdefault("paths", {})["projects"] = str(custom_cred_dir)
+        captured.clear()
+        with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
+             mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
+            agy_backend.run(
+                "cred parent check", backend="gemini", cwd=str(wt_dir), writable_roots=[str(wt_dir)],
+                add_dirs=[str(custom_cred_dir)], task_session=True, cfg=cfg_cred,
+                state_base=self.state_dir, config_override=self.config_path,
+            )
+        cred_allow = captured["data"]["permissions"]["allow"]
+        cred_deny = captured["data"]["permissions"]["deny"]
+        cred_reads = [Path(x[len("read_file("):-1]) for x in cred_allow if x.startswith("read_file(") and x.endswith(")")]
+        self.assertIn(f"read_file({resolved(custom_cred_file)})", cred_deny)
+        self.assertIn(f"write_file({resolved(custom_cred_file)})", cred_deny)
+        self.assertFalse(any(resolved(custom_cred_file).is_relative_to(ra) for ra in cred_reads))
+        self.assertNotIn(f"read_file({custom_cred_dir})", cred_allow)
+        self.assertNotIn(f"read_file({resolved(custom_cred_dir)})", cred_allow)
+
+        # 负例：/、/private、/tmp、/private/tmp、$HOME、小写路径、r_den 祖先、含密父目录、kb/配置信息/sub、.. 穿越、r_den 内 symlink
         traversal_state = f"{wt_dir}/../{Path(self.state_dir).name}"
         bad_roots = [
             "/",
@@ -596,13 +738,24 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
                     )
                 self.assertTrue(captured, f"exec_backend not invoked for {field}={bad_root}")
                 bad_read_allows = [x for x in captured["data"]["permissions"]["allow"] if x.startswith("read_file(")]
+                bad_read_paths = [Path(x[len("read_file("):-1]) for x in bad_read_allows if x.endswith(")")]
+                bad_deny = captured["data"]["permissions"]["deny"]
+                self.assertNotIn("read_file(*)", bad_read_allows)
                 self.assertNotIn(f"read_file({bad_root})", bad_read_allows)
                 self.assertNotIn(f"read_file({resolved(bad_root)})", bad_read_allows)
                 self.assertNotIn("read_file(/)", bad_read_allows)
                 self.assertNotIn(f"read_file({home})", bad_read_allows)
                 self.assertNotIn(f"read_file({home_res})", bad_read_allows)
+                for sens in (home / ".ssh", home / ".config", home / ".codex", home / ".dsh", self.state_dir):
+                    self.assertFalse(any(resolved(sens).is_relative_to(ra) for ra in bad_read_paths), f"sensitive dir {sens} covered by {bad_read_paths}")
                 if bad_root == str(escape_link):
                     self.assertNotIn(f"read_file({resolved(outside_dir)})", bad_read_allows)
+                for req_deny in (
+                    f"read_file({resolved(self.state_dir)})",
+                    f"read_file({resolved(Path.home() / '.local/state/dudu-core')})",
+                    f"read_file({resolved(Path.home() / '.ssh')})",
+                ):
+                    self.assertIn(req_deny, bad_deny)
 
         # 同时验证 cwd / writable_roots / repo 入口（含小写 .ssh、/private/tmp、.. 穿越）均不会漏入 --add-dir / write_file / edit_file / read_file
         for bad_arg in (str(home / ".ssh").lower(), "/private/tmp", traversal_state, str(escape_link)):
@@ -611,18 +764,19 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
                  mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec):
                 agy_backend.run(
                     "bad arg", backend="gemini", cwd=bad_arg, writable_roots=[bad_arg], repo=bad_arg,
-                    task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
+                    add_dirs=[bad_arg], task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
                 )
             self.assertTrue(captured)
             b_allow = captured["data"]["permissions"]["allow"]
             b_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
+            self.assertNotIn("read_file(*)", b_allow)
             for forbidden in (bad_arg, str(resolved(bad_arg))):
                 self.assertNotIn(forbidden, b_dirs)
                 self.assertNotIn(f"write_file({forbidden})", b_allow)
                 self.assertNotIn(f"edit_file({forbidden})", b_allow)
                 self.assertNotIn(f"read_file({forbidden})", b_allow)
 
-        # 验证 cwd=ROOT / cwd=knowledge_dir 不进 --add-dir 但保留只读；writable_roots=[repo父目录] 不进 write_file/edit_file/--add-dir
+        # 验证 cwd=ROOT / cwd=knowledge_dir 不进 --add-dir（但仍被显式只读白名单覆盖）；writable_roots=[repo父目录] 不进 write_file/edit_file/--add-dir
         for ro_cwd in (ROOT, self.knowledge_dir):
             captured.clear()
             with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \
@@ -632,9 +786,11 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
                     task_session=True, cfg=cfg, state_base=self.state_dir, config_override=self.config_path,
                 )
             rc_allow = captured["data"]["permissions"]["allow"]
+            rc_read_roots = [Path(x[len("read_file("):-1]) for x in rc_allow if x.startswith("read_file(") and x.endswith(")")]
             rc_dirs = [captured["argv"][i + 1] for i, a in enumerate(captured["argv"]) if a == "--add-dir" and i + 1 < len(captured["argv"])]
             self.assertNotIn(str(resolved(ro_cwd)), rc_dirs)
-            self.assertIn(f"read_file({resolved(ro_cwd)})", rc_allow)
+            self.assertNotIn("read_file(*)", rc_allow)
+            self.assertTrue(any(resolved(ro_cwd).is_relative_to(ra) for ra in rc_read_roots))
 
         captured.clear()
         with mock.patch.object(agy_backend, "resolve_binary", return_value="/bin/echo"), \

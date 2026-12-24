@@ -106,30 +106,30 @@ DEFAULT_CONFIG = {
     "tasks": {
         "batch_coalesce_seconds": 20,
         "notify_each": False,
-        "max_tool_steps": 120,
+        "max_tool_steps": 0,
         "soft_timeout_seconds": 1800,
         "default_tier": "",
         "defaults": {},
         "tiers": {
             "light": {
-                "max_tool_steps": 45,
-                "soft_timeout_seconds": 600,
+                "max_tool_steps": 0,
+                "soft_timeout_seconds": 900,
                 "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
                 "gemini": {"model": "gemini-4-carbon-medium", "effort": "medium"},
                 "claude": {"model": "claude-opus-5-5-medium", "effort": "medium"},
                 "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "medium"},
             },
             "standard": {
-                "max_tool_steps": 120,
-                "soft_timeout_seconds": 1500,
+                "max_tool_steps": 0,
+                "soft_timeout_seconds": 1800,
                 "codex": {"model": "gpt-6.2-sol", "effort": "high"},
                 "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
                 "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
                 "deepseek": {"model": "deepseek-v4.1-flash-1214", "effort": "high"},
             },
             "heavy": {
-                "max_tool_steps": 220,
-                "soft_timeout_seconds": 2400,
+                "max_tool_steps": 0,
+                "soft_timeout_seconds": 2700,
                 "codex": {"model": "gpt-6.2-sol", "effort": "xhigh"},
                 "gemini": {"model": "gemini-4-neon-high", "effort": "high"},
                 "claude": {"model": "claude-opus-5-5-high", "effort": "high"},
@@ -385,6 +385,9 @@ def _valid_quiet_hours(v):
         return False
     return (h1, m1) != (h2, m2)
 
+_CRED_PATH = lambda v: isinstance(v, str) and "\0" not in v and (not v.strip() or Path(v.strip()).expanduser().is_absolute())
+_OPT_CRED_PATH = lambda v: v is None or _CRED_PATH(v)
+
 _VALIDATION_RULES = (
     ("max_parallel", _POS_INT, "max_parallel 必须为正整数（>= 1）"),
     ("stall_seconds", _POS_NUM, "stall_seconds 必须为正数（> 0）"),
@@ -446,9 +449,9 @@ _VALIDATION_RULES = (
     ("dsh.model", _STR, "dsh.model 必须为字符串"),
     ("dsh.base_url", _STR, "dsh.base_url 必须为字符串"),
     ("dsh.api_key_env", _STR, "dsh.api_key_env 必须为字符串"),
-    ("dsh.api_key_file", _STR, "dsh.api_key_file 必须为字符串"),
+    ("dsh.api_key_file", _CRED_PATH, "dsh.api_key_file 必须为空或不含空字符的绝对路径"),
     ("amap.api_key_env", _STR, "amap.api_key_env 必须为字符串"),
-    ("amap.api_key_file", _STR, "amap.api_key_file 必须为字符串"),
+    ("amap.api_key_file", _CRED_PATH, "amap.api_key_file 必须为空或不含空字符的绝对路径"),
     ("location.mode", lambda v: v in ("blurred", "exact", "disabled"), "location.mode 无效（可选：blurred、exact、disabled）"),
     ("location.default_city", _STR, "location.default_city 必须为字符串"),
     ("location.default_coords", _STR, "location.default_coords 必须为字符串"),
@@ -459,7 +462,10 @@ _VALIDATION_RULES = (
     ("feishu_docs.max_chars", _POS_INT, "feishu_docs.max_chars 必须为正整数（>= 1）"),
     ("feishu_docs.lark_cli", _STR, "feishu_docs.lark_cli 必须为字符串"),
     ("memecub.api_key_env", _STR, "memecub.api_key_env 必须为字符串"),
-    ("memecub.api_key_file", _STR, "memecub.api_key_file 必须为字符串"),
+    ("memecub.api_key_file", _CRED_PATH, "memecub.api_key_file 必须为空或不含空字符的绝对路径"),
+    ("gitlab.pat_file", _OPT_CRED_PATH, "gitlab.pat_file 必须为空或不含空字符的绝对路径"),
+    ("release.kubeconfig", _OPT_CRED_PATH, "release.kubeconfig 必须为空或不含空字符的绝对路径"),
+    ("meego.users_config", _OPT_CRED_PATH, "meego.users_config 必须为空或不含空字符的绝对路径"),
     ("memecub.base_url", _STR, "memecub.base_url 必须为字符串"),
     ("web_read.allow_private_network", _BOOL, "web_read.allow_private_network 必须为布尔值（true/false）"),
     ("meego.notify_mode", lambda v: v in ("reminder", "full"), "meego.notify_mode 无效（可选：reminder、full）"),

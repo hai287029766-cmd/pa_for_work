@@ -7,7 +7,7 @@ import tempfile
 import unicodedata
 from pathlib import Path
 
-from .config import config_path, get_setting, knowledge_dir, owner_key_path, projects_dir
+from .config import config_path, get_setting, knowledge_dir, load_config, owner_key_path, projects_dir
 from .paths import BIN_DIR, ROOT, socket_dir, socket_path, state_dir
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -22,6 +22,10 @@ READ_REL = (
     ".codex/auth.json", ".claude.json", ".claude/settings.json", ".claude/.credentials.json",
     ".gemini", ".dsh/.credentials.yaml", ".grok/auth.json", ".kimi-code/credentials",
     ".zcode/auth.json", ".config/gh/hosts.yml", "Library/Keychains", ".kube",
+)
+CREDENTIAL_CONFIG_KEYS = (
+    "dsh.api_key_file", "amap.api_key_file", "memecub.api_key_file",
+    "gitlab.pat_file", "release.kubeconfig", "meego.users_config",
 )
 BLOCKED_BINARIES = (
     "security", "lark-cli", "lark-dudu", "meegle", "glab", "git", "ssh", "scp",
@@ -84,11 +88,18 @@ def cache_roots():
 
 
 def protected_paths(cfg=None, *, state_base=None, config_override=None):
-    h, kb, st = Path.home(), knowledge_dir(cfg), state_dir(state_base)
+    eff_cfg = cfg if isinstance(cfg, dict) else load_config(config_override)
+    h, kb, st = Path.home(), knowledge_dir(eff_cfg), state_dir(state_base)
     cdir, okey, sdir = config_path(config_override).parent, owner_key_path(config_override), socket_dir()
     sparent = socket_path(state_base).parent if os.environ.get("DUDU_SOCKET") else sdir
-    write = [h / x for x in WRITE_REL] + [ROOT, st, cdir, okey, sdir, sparent, kb / ".claude", kb / ".git", kb / "配置信息", kb / ".agents", kb / "智能体协作/.agents"]
-    read = [h / x for x in READ_REL] + [st, cdir, okey, kb / "配置信息"]
+    extra_creds = []
+    for key in CREDENTIAL_CONFIG_KEYS:
+        raw = get_setting(key, "", config=eff_cfg)
+        if isinstance(raw, str) and raw.strip() and "\0" not in raw:
+            cand = Path(raw.strip()).expanduser()
+            extra_creds.append(cand if cand.is_absolute() else cand.absolute())
+    write = [h / x for x in WRITE_REL] + [ROOT, st, cdir, okey, sdir, sparent, kb / ".claude", kb / ".git", kb / "配置信息", kb / ".agents", kb / "智能体协作/.agents"] + extra_creds
+    read = [h / x for x in READ_REL] + [st, cdir, okey, kb / "配置信息"] + extra_creds
     return absolute(write), absolute(read)
 
 
