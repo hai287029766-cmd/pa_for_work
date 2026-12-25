@@ -8,8 +8,8 @@ import time
 from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
-from ..paths import socket_path
-from ..permissions import SANDBOX_EXEC, filter_safe_tool_paths, protected_paths, resolved, safe_task_read_path, sandbox_wrap, sbpl, task_read_boundary
+from ..paths import has_forbidden_char, socket_path
+from ..permissions import SANDBOX_EXEC, filter_safe_tool_paths, is_ancestor, is_under, protected_paths, resolved, safe_task_read_path, sandbox_wrap, sbpl, task_read_boundary
 from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 DEFAULT_MODEL = "deepseek-v4-pro"
@@ -223,8 +223,34 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
         if safe_rds:
             base_allows = list(read_allow_roots) if isinstance(read_allow_roots, (list, tuple)) else ([cwd] if (read_allow_roots is None and cwd) else [])
             eff_read_allow = list(dict.fromkeys([*base_allows, *safe_rds]))
+    safe_role_rds = ()
+    if not read_only and not task_session and read_dirs:
+        _, r_den_role = protected_paths(cfg, state_base=state_base, config_override=config_override)
+        cleaned = []
+        for rd in read_dirs:
+            if not isinstance(rd, (str, Path)):
+                continue
+            raw_s = str(rd)
+            if "\0" in raw_s or has_forbidden_char(raw_s):
+                continue
+            rd_s = raw_s.strip()
+            if not rd_s:
+                continue
+            try:
+                rp = resolved(rd_s)
+                if not rp.is_dir():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            rp_s = str(rp)
+            if has_forbidden_char(rp_s):
+                continue
+            if is_under(rd_s, r_den_role) or is_under(rp, r_den_role) or is_ancestor(rd_s, r_den_role) or is_ancestor(rp, r_den_role):
+                continue
+            cleaned.append(rp_s)
+        safe_role_rds = tuple(cleaned)
     raw_dirs = (list(eff_read_allow or ([cwd] if cwd else ())) if read_only
-                else ([*(writable_roots or ()), *([cwd] if cwd else ())] if task_session else [*add_dirs, cwd, knowledge_dir(cfg), projects_dir(cfg)]))
+                else ([*(writable_roots or ()), *([cwd] if cwd else ())] if task_session else [*add_dirs, *safe_role_rds, cwd, knowledge_dir(cfg), projects_dir(cfg)]))
     dirs = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in raw_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     base_url = _resolve_base_url(cfg)
     cand_eff = str(effort or "").strip().lower()

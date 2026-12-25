@@ -1,4 +1,5 @@
 """Antigravity (agy) 底座适配（主理与部门默认 --dangerously-skip-permissions + permissions.deny 护栏；一次性任务会话强制 --sandbox）。"""
+import itertools
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 from ..config import get_setting, knowledge_dir, projects_dir
 from ..paths import BIN_DIR, ROOT, has_forbidden_char, socket_path
 from ..permissions import (
-    SANDBOX_EXEC, _SESSION_UUID_RE, _dir_has_symlink, _is_safe_owned_dir, absolute,
+    SANDBOX_EXEC, _RULE_META_CHARS, _SESSION_UUID_RE, _dir_has_symlink, _is_safe_owned_dir, absolute,
     agy_extra_write_guard_sbpl, agy_settings_payload, filter_safe_tool_paths, is_ancestor,
     is_under, protected_paths, resolved, safe_task_read_path, sandbox_wrap, task_read_boundary,
 )
@@ -128,6 +129,109 @@ def agy_tool_activity(clock=None):
     return observe
 
 
+_PRIORITY_ERR_KEYS = (
+    "code", "status", "status_code", "http_status", "http_code",
+    "message", "short_error", "error", "error_description",
+    "reason", "detail", "details", "errors", "description", "cause",
+)
+_PRIORITY_ERR_RANK = {k: idx for idx, k in enumerate(_PRIORITY_ERR_KEYS)}
+_HTTP_CODE_KEYS = frozenset({"code", "status", "status_code", "http_status", "http_code"})
+_ASCII_HTTP_3DIGIT_RE = re.compile(r"^[0-9]{3}$")
+
+
+def _ordered_dict_keys(d, *, limit=24, priority_only=False):
+    first_by_concept = {}
+    dup_prio = []
+    for k in d:
+        if isinstance(k, str) and (kl := k.lower()) in _PRIORITY_ERR_RANK:
+            if kl not in first_by_concept:
+                first_by_concept[kl] = k
+            else:
+                dup_prio.append(k)
+    head = [first_by_concept[pk] for pk in _PRIORITY_ERR_KEYS if pk in first_by_concept]
+    if priority_only:
+        return [*head, *dup_prio][:limit]
+    out_keys = list(head)
+    picked = set(head)
+    for k in itertools.chain(dup_prio, d.keys()):
+        if len(out_keys) >= limit:
+            break
+        if k not in picked:
+            picked.add(k)
+            out_keys.append(k)
+    return out_keys[:limit]
+
+
+def _extract_err_texts(raw_v, *, _init_key="", _level_cap=512, _max_depth=5, _pre_visited=()):
+    if raw_v is None or isinstance(raw_v, bool):
+        return []
+    visited_ids = {id(o) for o in _pre_visited}
+    keep_alive = list(_pre_visited)
+    init_k = str(_init_key or "")
+    init_prio = (not init_k) or (init_k.lower() in _PRIORITY_ERR_RANK)
+    cur_prio = [(raw_v, init_k)] if init_prio else []
+    cur_other = [] if init_prio else [(raw_v, init_k)]
+    out = []
+    for depth in range(_max_depth + 1):
+        if not cur_prio and not cur_other:
+            break
+        nxt_prio, nxt_other = [], []
+        for from_prio, bucket in ((True, cur_prio), (False, cur_other)):
+            used = 0
+            for cur, key in bucket:
+                if used >= _level_cap:
+                    break
+                if cur is None or isinstance(cur, bool):
+                    continue
+                if isinstance(cur, (dict, list, tuple)):
+                    oid = id(cur)
+                    if oid in visited_ids:
+                        continue
+                    if depth >= _max_depth:
+                        continue
+                    visited_ids.add(oid)
+                    keep_alive.append(cur)
+                    used += 1
+                    if isinstance(cur, dict):
+                        for k in _ordered_dict_keys(cur, limit=24, priority_only=False):
+                            k_str = k if isinstance(k, str) else str(k)
+                            is_p = isinstance(k, str) and (k.lower() in _PRIORITY_ERR_RANK)
+                            (nxt_prio if is_p else nxt_other).append((cur[k], k_str))
+                    else:
+                        tgt = nxt_prio if from_prio else nxt_other
+                        for item in itertools.islice(cur, 8):
+                            tgt.append((item, key))
+                    continue
+                used += 1
+                k_low = key.lower()
+                if isinstance(cur, str):
+                    s = cur.strip()
+                    if not s:
+                        continue
+                    if k_low in _HTTP_CODE_KEYS and _ASCII_HTTP_3DIGIT_RE.fullmatch(s):
+                        n = int(s)
+                        if n in (401, 402, 403, 429) or 500 <= n <= 599:
+                            out.append(f"HTTP {n}")
+                            continue
+                    out.append(s)
+                elif isinstance(cur, (int, float)):
+                    if isinstance(cur, int) and k_low in _HTTP_CODE_KEYS and (cur in (401, 402, 403, 429) or 500 <= cur <= 599):
+                        out.append(f"HTTP {cur}")
+                    else:
+                        out.append(str(cur))
+        cur_prio, cur_other = nxt_prio, nxt_other
+    return out
+
+
+def _extract_top_obj_err_texts(obj):
+    if not isinstance(obj, dict):
+        return []
+    out = []
+    for k in _ordered_dict_keys(obj, limit=24, priority_only=True):
+        out.extend(_extract_err_texts(obj[k], _init_key=k, _level_cap=512, _max_depth=5, _pre_visited=(obj,)))
+    return out
+
+
 def parse_output(stdout, stderr, returncode, *, session=None, model=""):
     parsed = None
     if raw := (stdout or "").strip():
@@ -205,9 +309,15 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
                 kind="permission_denied", session=actual_s, model=model, usage=usage, code=returncode,
             )
         return ok_result(EMPTY_REPLY_TEXT, session=actual_s, model=model, usage=usage)
-    combined = "\n".join(p for p in (stderr or "", stdout or "") if p)
-    diag = "\n".join((stderr or "", str((parsed or {}).get("error") or ""))) if parsed is not None else combined
-    kind, reason = classify_error(diag or combined, returncode)
+    frame_errs = [
+        txt
+        for f in frames
+        if isinstance(f, dict) and (f.get("event") in ("error", "result") or f.get("type") == "error")
+        for txt in _extract_top_obj_err_texts(f)
+    ]
+    parsed_errs = _extract_top_obj_err_texts(parsed) if isinstance(parsed, dict) else []
+    err_only = "\n".join(p for p in ((stderr or "").strip(), *parsed_errs, *frame_errs) if p)
+    kind, reason = classify_error(err_only, returncode)
     return fail_result(reason, kind=kind, session=actual_s, model=model, usage=usage, code=returncode)
 
 
@@ -298,6 +408,10 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         lead_state_readonly=bool(lead and not task_session),
         agy_brain_session=valid_brain_sess,
         extra_write_deny=extra_write_deny,
+    )
+    want_cfg_sb = bool(
+        get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg)
+        or get_setting("agy.sandbox", False, config=cfg)
     )
     if task_session:
         r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
@@ -442,12 +556,35 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         payload["toolPermission"] = "proceed-in-sandbox"
         payload["permissions"]["allow"] = list(dict.fromkeys(allow_rules))
     else:
-        raw_dirs = [*([cwd] if cwd else ()), *add_dirs, knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states]
-        dirs = [d for d in raw_dirs if d and not is_under(resolved(d), r_den)]
-    want_cfg_sb = bool(
-        get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg)
-        or get_setting("agy.sandbox", False, config=cfg)
-    )
+        safe_role_reads = []
+        for rd in (read_dirs or ()):
+            if not isinstance(rd, (str, Path)):
+                continue
+            raw_s = str(rd)
+            if "\0" in raw_s or has_forbidden_char(raw_s) or any(ch in _RULE_META_CHARS for ch in raw_s):
+                continue
+            rd_s = raw_s.strip()
+            if not rd_s:
+                continue
+            try:
+                rp = resolved(rd_s)
+                if not rp.is_dir():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            rp_s = str(rp)
+            if has_forbidden_char(rp_s) or any(ch in _RULE_META_CHARS for ch in rp_s):
+                continue
+            if is_under(rd_s, r_den) or is_under(rp, r_den) or is_ancestor(rd_s, r_den) or is_ancestor(rp, r_den):
+                continue
+            safe_role_reads.append(rp_s)
+        raw_dirs = [*([cwd] if cwd else ()), *add_dirs, *(() if want_cfg_sb else safe_role_reads), knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states]
+        dirs = [d for d in raw_dirs if d and not is_under(d, r_den) and not is_under(resolved(d), r_den)]
+        if want_cfg_sb and safe_role_reads:
+            payload["permissions"]["allow"] = list(dict.fromkeys([
+                *(payload["permissions"].get("allow") or ()),
+                *(f"read_file({p})" for p in absolute(safe_role_reads)),
+            ]))
     eff_cwd = cwd
     if want_cfg_sb and not task_session and extra_write_deny:
         # 显式启用 agy.sandbox_lead 时保留内层 --sandbox（不放开子命令读 OAuth token），并剔除被拒文件的祖先目录防止终端写权限穿透。

@@ -846,7 +846,10 @@ class Runner:
             if allow_transient_retry and er == "上游流连接中断" and not trans_retried:
                 trans_retried = True
                 if on_transient_retry_fn is not None:
-                    on_transient_retry_fn(cur_b, rid)
+                    try:
+                        on_transient_retry_fn(cur_b, rid)
+                    except (OSError, ValueError) as exc:
+                        logging.warning("记录瞬时重试事件失败（%s）：%s", rid, exc)
                 continue
             tried.append(cur_b)
             nxt = next((b for b in get_candidates_fn() if b not in tried and b != cur_b), None)
@@ -924,7 +927,7 @@ class Runner:
             if is_social:
                 fg = str(policy.get("fun_guide") or "").strip()
                 allow_reads = [str(rfolder), *(str(p).strip() for p in (policy.get("read_paths") or ()) if str(p).strip()), *([fg] if fg else ())]
-                add_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), bool(policy.get("read_only", True)), allow_reads, None
+                add_dirs_arg, read_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), (), bool(policy.get("read_only", True)), allow_reads, None
             elif is_ro_role:
                 sdirs = self.skills.dirs_for_role(r.get("skills")) if self.skills else []
                 pdirs = [p["card_dir"] for p in rel_projs if p.get("card_dir")]
@@ -935,7 +938,7 @@ class Runner:
                     fg = str(dm_cfg.get("fun_guide") or "").strip()
                     if fg:
                         extra_reads.append(str(Path(fg).expanduser()))
-                add_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), True, [str(rfolder), *pdirs, *sdirs, *extra_reads], None
+                add_dirs_arg, read_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), (), True, [str(rfolder), *pdirs, *sdirs, *extra_reads], None
             else:
                 sdirs = self.skills.dirs_for_role(r.get("skills")) if self.skills else []
                 pdirs = [p["card_dir"] for p in rel_projs if p.get("card_dir")]
@@ -945,7 +948,7 @@ class Runner:
                 ]
                 has_local_media = any(isinstance(a, dict) and a.get("local_path") for a in all_atts)
                 mdir = (media_dir(self.base),) if has_local_media else ()
-                add_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (rfolder, *pdirs, *sdirs, *mdir), False, None, (f"{r['name']}-bg" if is_bg_lead else r["name"])
+                add_dirs_arg, read_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (rfolder, *pdirs, *mdir), tuple(sdirs), False, None, (f"{r['name']}-bg" if is_bg_lead else r["name"])
             bg_write_deny = (str(memory_md), str(handoff_md), str(rfolder / "events")) if is_bg_lead else ()
             pmeta = {"role": r["name"], "lead": bool(r.get("lead")), "lane": eff_lane, "run_id": rid, "letter_id": lt["id"],
                      **({"is_social": True, "social_policy": policy} if is_social else {}),
@@ -959,6 +962,7 @@ class Runner:
                               "lane": eff_lane, "generation": state["gen"], **({"is_social": True} if is_social else {}),
                               **({"role_read_only": True} if is_ro_role else {})},
                     process_meta=pmeta, dsh_sub=dsh_sub_arg, lead=bool(r.get("lead")), add_dirs=add_dirs_arg,
+                    read_dirs=read_dirs_arg,
                     cancel_event=cancel_event, read_only=ro_arg, read_allow_roots=rar_arg,
                     extra_write_deny=bg_write_deny,
                 )
@@ -1073,7 +1077,7 @@ class Runner:
                 on_switch_fn=_on_switch, on_exhausted_fn=_on_exhausted, on_success_fn=_on_success,
                 on_cancelled_fn=lambda: {"ok": False, "kind": "letter", "cancelled": True, "role": state["role"]["name"], "lead": bool(state["role"].get("lead")), "lane": eff_lane, "letter": state["letter"]},
                 on_aborted_fn=lambda: {"ok": False, "kind": "letter", "aborted": True, "role": state["role"]["name"], "lead": bool(state["role"].get("lead")), "lane": eff_lane, "letter": state["letter"]},
-                cancel_event=cancel_event, allow_transient_retry=is_ro_role,
+                cancel_event=cancel_event, allow_transient_retry=(not is_social),
                 on_transient_retry_fn=lambda b, rid: (
                     self._set_live(live_key, "retrying", backend=b),
                     record_health_event(self.base, role=state["role"]["name"], project=state["letter"].get("project"), kind="transient_retry", level="warning",
@@ -1225,4 +1229,11 @@ class Runner:
             on_aborted_fn=lambda: {"ok": False, "kind": "task", "aborted": True, "task": state["task"]},
             cancel_event=cancel_event, is_task=True, on_budget_exceeded_fn=_on_budget_exceeded,
             takeover_budget_fn=lambda: (lambda ms, st: {"max_tool_steps": ms or None, "soft_timeout": st or None})(*resolve_task_budget(state["task"], cfg)),
+            allow_transient_retry=True,
+            on_transient_retry_fn=lambda b, rid: record_health_event(
+                self.base, role=state["task"]["owner_role"], project=state["task"].get("project"),
+                kind="transient_retry", level="warning",
+                message=f"任务会话 {state['task']['id']}（{b}）上游流连接中断，同底座重试一次",
+                run_id=rid, letter_id=state["task"]["id"], timestamp=float(self.wall_clock()),
+            ),
         )

@@ -1351,6 +1351,573 @@ class TestStructuralRedesign1225(unittest.TestCase):
         finally:
             k.stop()
 
+    def test_codex_sandbox_no_symlink_writes_and_skill_read_dirs_isolation(self):
+        """回归 12-26：技能目录只走 read_dirs 不进 Codex 可写根；codex_sandbox_settings 所有 write 路径无符号链接且拦越权软链。"""
+        import re
+        import shutil
+        from dudu_core.backends import agy as agy_backend, dsh as dsh_backend
+        from dudu_core.permissions import _path_has_symlink_component
+
+        # 构造：普通外部目录软链 + 指向模拟 ~/.codex/team-skills 的软链技能目录
+        real_ext = self.tmp / "real_skill_ext"
+        real_ext.mkdir(parents=True, exist_ok=True)
+        (real_ext / "SKILL.md").write_text("# ext\n", encoding="utf-8")
+        sym_ext = self.tmp / "sym_skill_ext"
+        sym_ext.symlink_to(real_ext)
+
+        fake_home = self.tmp / "fake_home"
+        codex_skill_real = fake_home / ".codex" / "team-skills" / "fixing"
+        codex_skill_real.mkdir(parents=True, exist_ok=True)
+        (codex_skill_real / "SKILL.md").write_text("# fixing\n", encoding="utf-8")
+        sym_codex_skill = fake_home / ".agents" / "skills" / "fixing"
+        sym_codex_skill.parent.mkdir(parents=True, exist_ok=True)
+        sym_codex_skill.symlink_to(codex_skill_real)
+
+        # 带 /tmp 软链前缀的临时路径（macOS 上 /tmp -> /private/tmp），使用 TemporaryDirectory 确保异常不泄漏
+        with tempfile.TemporaryDirectory(prefix="dudu-sym-test-", dir="/tmp") as tmp_link_raw:
+            tmp_link_dir = Path(tmp_link_raw)
+            sym_sock = tmp_link_dir / "role.sock"
+            self.state.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(self.state, 0o700)
+            media_d = self.state / "media"
+            media_d.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(media_d, 0o700)
+            (media_d / "ok.png").write_bytes(b"PNG")
+            (media_d / "link_proj").symlink_to(self.proj)
+            (self.state / "board_token").write_text("SECRET_TOK", encoding="utf-8")
+            (media_d / "link_secret").symlink_to(self.state / "board_token")
+            # 额外构造各类受保护子路径探针：kb/配置信息/sub、custom_cfg/sub、extra_creds/sub、events/sub、repo/.git/hooks
+            kb_sec_sub = self.kb / "配置信息" / "sub"
+            kb_sec_sub.mkdir(parents=True, exist_ok=True)
+            custom_cfg_dir = self.tmp / "custom_cfg"
+            custom_cfg_dir.mkdir(parents=True, exist_ok=True)
+            custom_cfg_p = custom_cfg_dir / "config.json"
+            custom_cfg_p.write_text("{}", encoding="utf-8")
+            custom_cfg_sub = custom_cfg_dir / "sub"
+            custom_cfg_sub.mkdir(parents=True, exist_ok=True)
+            extra_cred_dir = self.tmp / "creds"
+            extra_cred_sub = extra_cred_dir / "sub"
+            extra_cred_sub.mkdir(parents=True, exist_ok=True)
+            ev_sub = self.tmp / "events" / "sub"
+            ev_sub.mkdir(parents=True, exist_ok=True)
+            repo_d = self.tmp / "demo_repo"
+            repo_hooks = repo_d / ".git" / "hooks"
+            repo_hooks.mkdir(parents=True, exist_ok=True)
+            def _parse_fs(settings_list):
+                pl = next(item for item in settings_list if item.startswith("permissions.dudu.filesystem="))
+                return {
+                    json.loads(kr): json.loads(vr)
+                    for kr, vr in re.findall(r'("(?:\\.|[^"\\])*")=("(?:\\.|[^"\\])*")', pl.split("=", 1)[1])
+                }
+
+            with mock.patch("pathlib.Path.home", return_value=fake_home), mock.patch.dict(os.environ, {"TMPDIR": str(tmp_link_dir)}):
+                cs = codex_sandbox_settings(
+                    "workspace-write",
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}, "gitlab": {"pat_file": str(extra_cred_dir)}},
+                    state_base=self.state, config_override=custom_cfg_p,
+                    cwd=self.tmp, repo=repo_d,
+                    writable_roots=[sym_ext, sym_codex_skill, media_d, kb_sec_sub, custom_cfg_sub, extra_cred_sub, ev_sub, repo_hooks, self.tmp],
+                    extra_write_deny=(self.tmp / "events",),
+                    lead=True, role_socket=sym_sock,
+                )
+            fs_map = _parse_fs(cs)
+            write_keys = [k for k, v in fs_map.items() if v == "write"]
+            self.assertTrue(write_keys, "至少应存在合法可写目录")
+            for wk in write_keys:
+                self.assertFalse(_path_has_symlink_component(Path(wk)), f"write 路径不得含符号链接组件：{wk}")
+            # 软链指向模拟 ~/.codex 的目录及全部受保护子路径绝不可提权为 write
+            self.assertNotIn(str(sym_codex_skill), write_keys)
+            self.assertNotIn(str(codex_skill_real.resolve()), write_keys)
+            self.assertEqual(fs_map.get(str((fake_home / ".codex").resolve())), "read")
+            for bad_sub in (kb_sec_sub, custom_cfg_sub, extra_cred_sub, ev_sub, repo_hooks):
+                self.assertNotIn(str(bad_sub.resolve()), write_keys, f"受保护子路径不得标为 write：{bad_sub}")
+            # state_dir/media 仅获受控只读放行；media 内软链仅封禁软链路径本身，不连带封禁 self.proj
+            self.assertNotIn(str(media_d.resolve()), write_keys)
+            self.assertEqual(fs_map.get(str(media_d.resolve())), "read")
+            self.assertEqual(fs_map.get(str(media_d.resolve() / "link_proj")), "deny")
+            self.assertEqual(fs_map.get(str(self.proj.resolve())), "write")
+            # config_override 位于 ~/.config/dudu-core 且 kb 在其子目录时，backups 绝不提权 write（无 cdir_anc 豁免）
+            prot_cfg_dir = fake_home / ".config" / "dudu-core"
+            prot_cfg_dir.mkdir(parents=True, exist_ok=True)
+            prot_cfg_p = prot_cfg_dir / "config.json"
+            prot_cfg_p.write_text("{}", encoding="utf-8")
+            prot_backups = prot_cfg_dir / "backups"
+            prot_backups.mkdir(parents=True, exist_ok=True)
+            prot_kb = prot_cfg_dir / "kb"
+            prot_kb.mkdir(parents=True, exist_ok=True)
+            with mock.patch("pathlib.Path.home", return_value=fake_home):
+                cs_pc = codex_sandbox_settings(
+                    "workspace-write",
+                    cfg={"paths": {"knowledge": str(prot_kb), "projects": str(self.proj)}},
+                    state_base=self.state, config_override=prot_cfg_p,
+                    cwd=self.tmp, writable_roots=[prot_backups, self.tmp],
+                )
+            self.assertNotIn(str(prot_backups.resolve()), [k for k, v in _parse_fs(cs_pc).items() if v == "write"])
+            # state_dir 组可写（0o775）时拒绝放行 media
+            os.chmod(self.state, 0o775)
+            try:
+                cs_gw = codex_sandbox_settings(
+                    "workspace-write",
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}},
+                    state_base=self.state, config_override=self.cfg_path,
+                    cwd=self.tmp, writable_roots=[media_d, self.tmp], lead=True,
+                )
+                self.assertNotEqual(_parse_fs(cs_gw).get(str(media_d.resolve())), "read")
+            finally:
+                os.chmod(self.state, 0o700)
+            # 非软链 role_socket 落在 ~/.codex 内、DUDU_SOCKET 指向受保护目录、以及多层嵌套 socket_dir 均不得放行
+            evil_sock = fake_home / ".codex" / "evil.sock"
+            ssh_sock = fake_home / ".ssh" / "agent.sock"
+            from dudu_core.paths import socket_dir
+            nested_sock = socket_dir() / "a" / "b" / "nested.sock"
+            top_sock = fake_home / "top.sock"
+            for bad_sock, env_sock in (
+                (evil_sock, ""), (evil_sock, str(evil_sock)), (ssh_sock, str(ssh_sock)),
+                (nested_sock, ""), (socket_dir(), ""), (socket_dir(), "   "), (top_sock, str(top_sock)),
+            ):
+                with mock.patch("pathlib.Path.home", return_value=fake_home), mock.patch.dict(os.environ, {"DUDU_SOCKET": env_sock}, clear=False):
+                    cs_es = codex_sandbox_settings(
+                        "read-only",
+                        cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}},
+                        state_base=self.state, config_override=self.cfg_path,
+                        network=False, role_socket=bad_sock,
+                    )
+                self.assertNotIn(str(bad_sock.resolve()), [k for k, v in _parse_fs(cs_es).items() if v == "write"], msg=f"bad_sock={bad_sock}, env={env_sock}")
+                self.assertFalse(any("unix_sockets=" in item and bad_sock.name in item for item in cs_es), msg=f"unix_sockets leaked {bad_sock}")
+            # 普通外部软链被规范化为真实路径
+            self.assertNotIn(str(sym_ext), write_keys)
+            self.assertIn(str(real_ext.resolve()), write_keys)
+            # role_socket 被规范化到真实 /private/tmp/... 路径
+            self.assertNotIn(str(sym_sock), write_keys)
+            self.assertIn(str(sym_sock.resolve()), write_keys)
+
+            # 验证 Runner.run_letter：技能目录仅通过 read_dirs 传出，不进 add_dirs
+            k = self._make_kernel(dual_lane=False)
+            try:
+                lead = k.roles.get_lead()
+                k.skills.add_skill("fixing-ext", str(sym_ext / "SKILL.md"))
+                k.roles.set_role(lead["name"], backend="codex", skills=["fixing-ext"])
+                lt = k.mailbox.enqueue(lead["name"], "测试技能只读隔离", sender="user")
+                with mock.patch.object(k.runner, "_invoke_backend", return_value={"ok": True, "text": "ok", "session": "s1", "usage": {}}) as minv:
+                    res = k.runner.run_letter(lead["name"], lt)
+                self.assertTrue(res["ok"])
+                kw = minv.call_args.kwargs
+                self.assertNotIn(str(sym_ext), [str(p) for p in kw["add_dirs"]])
+                self.assertNotIn(str(real_ext.resolve()), [str(p) for p in kw["add_dirs"]])
+                self.assertIn(str(real_ext.resolve()), [str(Path(p).resolve()) for p in kw["read_dirs"]])
+            finally:
+                k.stop()
+
+            # 验证 agy 与 dsh 非任务会话仍通过 --add-dir 拿到 read_dirs；并用独立目录验证禁控制符/元字符（避免 dict.fromkeys 去重假绿）
+            ext_nl = self.tmp / "ext_nl"
+            ext_nl.mkdir(parents=True, exist_ok=True)
+            ext_meta = self.tmp / "ext(meta)"
+            ext_meta.mkdir(parents=True, exist_ok=True)
+            ext_tab_tgt = self.tmp / "ext\ttab"
+            ext_tab_tgt.mkdir(parents=True, exist_ok=True)
+            sym_tab = self.tmp / "sym_tab"
+            sym_tab.symlink_to(ext_tab_tgt)
+
+            fake_agy = self.tmp / "fake_agy.py"
+            fake_agy.write_text("#!/usr/bin/python3\nimport json, sys\nprint(json.dumps({'argv': sys.argv[1:]}))\n", encoding="utf-8")
+            fake_agy.chmod(0o700)
+            captured_agy = {}
+
+            def _fake_exec_agy(argv, **kwargs):
+                captured_agy["argv"] = list(argv)
+                return {"ok": True, "text": "ok", "session": "g1", "model": "gemini-4-neon-medium", "usage": {}}
+
+            with mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec_agy), mock.patch.object(agy_backend, "resolve_binary", return_value=str(fake_agy)):
+                agy_backend.run(
+                    "hi", backend="gemini", cwd=str(self.tmp),
+                    read_dirs=("/tmp/" + "a" * 300, str(ext_nl) + "\n", str(ext_meta), str(real_ext), str(Path.home() / ".ssh")),
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}},
+                    state_base=self.state, config_override=self.cfg_path,
+                )
+            agy_dirs = [captured_agy["argv"][i + 1] for i, a in enumerate(captured_agy["argv"]) if a == "--add-dir" and i + 1 < len(captured_agy["argv"])]
+            self.assertIn(str(real_ext.resolve()), agy_dirs)
+            self.assertNotIn(str(ext_nl.resolve()), agy_dirs)
+            self.assertNotIn(str(ext_meta.resolve()), agy_dirs)
+            self.assertNotIn(str((Path.home() / ".ssh").resolve()), agy_dirs)
+
+            captured_agy_sb = {}
+
+            def _fake_exec_agy_sb(argv, **kwargs):
+                captured_agy_sb["argv"] = list(argv)
+                sp = argv[argv.index("--settings") + 1]
+                captured_agy_sb["settings"] = json.loads(Path(sp).read_text(encoding="utf-8"))
+                return {"ok": True, "text": "ok", "session": "g2", "model": "gemini-4-neon-medium", "usage": {}}
+
+            with mock.patch.object(agy_backend, "exec_backend", side_effect=_fake_exec_agy_sb), mock.patch.object(agy_backend, "resolve_binary", return_value=str(fake_agy)):
+                agy_backend.run(
+                    "hi", backend="gemini", cwd=str(self.tmp), lead=True,
+                    read_dirs=(str(ext_nl) + "\n", str(ext_meta), str(real_ext), str(Path.home() / ".ssh")),
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}, "agy": {"sandbox_lead": True}},
+                    state_base=self.state, config_override=self.cfg_path,
+                )
+            agy_sb_dirs = [captured_agy_sb["argv"][i + 1] for i, a in enumerate(captured_agy_sb["argv"]) if a == "--add-dir" and i + 1 < len(captured_agy_sb["argv"])]
+            agy_sb_allows = captured_agy_sb["settings"]["permissions"]["allow"]
+            self.assertNotIn(str(real_ext.resolve()), agy_sb_dirs)
+            self.assertIn(f"read_file({real_ext.resolve()})", agy_sb_allows)
+            self.assertNotIn(f"read_file({ext_nl.resolve()})", agy_sb_allows)
+            self.assertNotIn(f"read_file({ext_meta.resolve()})", agy_sb_allows)
+            self.assertNotIn(f"read_file({(Path.home() / '.ssh').resolve()})", agy_sb_allows)
+
+            captured_dsh = {}
+
+            def _fake_exec_dsh(argv, **kwargs):
+                captured_dsh["argv"] = list(argv)
+                return {"ok": True, "text": "ok", "session": "d1", "model": "deepseek-v4.1-flash-1214", "usage": {}}
+
+            with mock.patch.object(dsh_backend, "exec_backend", side_effect=_fake_exec_dsh), mock.patch.object(dsh_backend, "resolve_binary", return_value=str(fake_agy)):
+                dsh_backend.run(
+                    "hi", backend="deepseek", cwd=str(self.tmp),
+                    read_dirs=("/tmp/" + "a" * 300, str(ext_nl) + "\n", str(sym_tab), str(real_ext), str(Path.home() / ".ssh")),
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}},
+                    state_base=self.state, config_override=self.cfg_path,
+                )
+            dsh_dirs = [captured_dsh["argv"][i + 1] for i, a in enumerate(captured_dsh["argv"]) if a == "--add-dir" and i + 1 < len(captured_dsh["argv"])]
+            self.assertIn(str(real_ext.resolve()), dsh_dirs)
+            self.assertNotIn(str(ext_nl.resolve()), dsh_dirs)
+            self.assertNotIn(str(sym_tab), dsh_dirs)
+            self.assertNotIn(str(ext_tab_tgt.resolve()), dsh_dirs)
+            self.assertNotIn(str((Path.home() / ".ssh").resolve()), dsh_dirs)
+
+            # 真实 codex CLI 沙箱启动与读写边界校验（含 link_secret_r 读拒与 self.proj 可写）
+            codex_bin = shutil.which("codex")
+            if codex_bin:
+                real_cs = codex_sandbox_settings(
+                    "workspace-write",
+                    cfg={"paths": {"knowledge": str(self.kb), "projects": str(self.proj)}},
+                    state_base=self.state, config_override=self.cfg_path,
+                    cwd=self.tmp, writable_roots=[self.tmp, sym_ext, media_d], lead=True, role_socket=sym_sock,
+                )
+                c_args = [a for item in real_cs for a in ("-c", item)]
+                probe_py = (
+                    "import json\n"
+                    "out = {}\n"
+                    f"for k, p in [('media_r', {str(media_d / 'ok.png')!r}), ('link_secret_r', {str(media_d / 'link_secret')!r}), ('tmp_w', {str(self.tmp / 'ok_w.txt')!r}), ('proj_w', {str(self.proj / 'proj_ok.txt')!r}), ('media_w', {str(media_d / 'pwn.txt')!r}), ('kb_sec_w', {str(kb_sec_sub / 'pwn.txt')!r})]:\n"
+                    "    try:\n"
+                    "        if k.endswith('_r'):\n"
+                    "            out[k] = open(p, 'rb').read(3) == b'PNG'\n"
+                    "        else:\n"
+                    "            open(p, 'w').write('x'); out[k] = 'WROTE'\n"
+                    "    except OSError:\n"
+                    "        out[k] = 'DENIED'\n"
+                    "print(json.dumps(out))\n"
+                )
+                proc = subprocess.run(
+                    [codex_bin, "sandbox", "-P", "dudu", *c_args, "-C", str(self.tmp), "--", sys.executable, "-c", probe_py],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                res_sb = json.loads(proc.stdout.strip())
+                self.assertEqual(res_sb, {"media_r": True, "link_secret_r": "DENIED", "tmp_w": "WROTE", "proj_w": "WROTE", "media_w": "DENIED", "kb_sec_w": "DENIED"})
+
+    def test_transient_tls_error_retries_once_preserving_session_before_fallback(self):
+        """回归 12-26：仅精确瞬时 TLS 记录层异常判上游流连接中断；永久证书错误与 stdout 污染日志不误重试；主理与任务会话先保会话重试 1 次。"""
+        noisy_stdout = json.dumps({"event": "step_update", "step_update": {"text": "讨论磁盘存储空间与上下文 " * 200}})
+        tls_stderr = (
+            "error: Unable to establish a secure connection due to a TLS certificate error. "
+            "Check your network proxy or system certificate settings.\n"
+            'AGY_ERROR: {"short_error":"Post \\"https://example.invalid\\": tls: received record with version 0 when expecting version 303","status":"UNKNOWN"}'
+        )
+        parsed = agy_backend.parse_output(noisy_stdout, tls_stderr, 3, session="sess-keep-1", model="gemini-4-neon-medium")
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["error_reason"], "上游流连接中断")
+
+        # 永久证书错误及复合 error 帧必须不被判为上游流连接中断
+        for perm_err in (
+            "error: Unable to establish a secure connection due to a TLS certificate error. x509: certificate has expired or is not yet valid",
+            "SSL_ERROR_BAD_CERT_DOMAIN: certificate is valid for evil.example, not api.example.com",
+            "ssl_error: unknown certificate authority",
+            "error: Unable to establish a secure connection: certificate signed by unknown authority",
+            "tls: received record with version 0; x509: certificate signed by unknown authority",
+            "connection reset: DEPTH_ZERO_SELF_SIGNED_CERT",
+            "stream closed: ERR_CERT_AUTHORITY_INVALID",
+            "connection reset: ERR_CERT_AUTHORITY_INVALID",
+            "connection reset: ERR_CERT_REVOKED",
+            "connection reset: CERT_HAS_EXPIRED",
+            "connection reset: ERR_CERT_DATE_INVALID",
+            "connection reset: ERR_CERT_COMMON_NAME_INVALID",
+            "connection reset: UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+            "connection reset: CERT_NOT_YET_VALID",
+            "connection reset: UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+            "connection reset: SSL_CERTIFICATE_VERIFY_FAILED",
+            "connection reset: ERR_CERT_INVALID",
+            "connection reset: ERR_TLS_CERT_ALTNAME_INVALID",
+            "connection reset: HOSTNAME_MISMATCH",
+            "connection reset: tls: certificate expired",
+            "connection reset: tlsv1 alert unknown ca",
+            "connection reset: tls: bad certificate",
+            "connection reset: failed to verify certificate",
+        ):
+            p_perm = agy_backend.parse_output("", perm_err, 3, session="sess-keep-1", model="gemini-4-neon-medium")
+            self.assertNotEqual(p_perm["error_reason"], "上游流连接中断", f"永久证书错误不应误重试：{perm_err}")
+        combo_frame = json.dumps({"event": "error", "error": "connection reset", "message": "x509: certificate has expired"})
+        p_combo = agy_backend.parse_output(combo_frame, "", 3, session="sess-keep-1", model="gemini-4-neon-medium")
+        self.assertNotEqual(p_combo["error_reason"], "上游流连接中断")
+        # dict 型 error 帧与 result.error（含 details / description / 裸状态码 code + message / 超深嵌套防 RecursionError）
+        d_frame = json.dumps({"event": "error", "error": {"message": "x509: certificate has expired"}})
+        self.assertNotEqual(agy_backend.parse_output(d_frame, "connection reset", 3, model="m")["error_reason"], "上游流连接中断")
+        d_det = json.dumps({"event": "error", "error": {"error": "connection reset", "details": [{"reason": "x509: certificate has expired"}]}})
+        self.assertNotEqual(agy_backend.parse_output(d_det, "", 3, model="m")["error_reason"], "上游流连接中断")
+        d_desc = json.dumps({"event": "error", "error": {"code": 500, "description": "x509: certificate has expired"}})
+        self.assertNotEqual(agy_backend.parse_output(d_desc, "connection reset", 3, model="m")["error_reason"], "上游流连接中断")
+        d_res = json.dumps({"event": "result", "result": {"status": "ERROR", "error": {"message": "x509: certificate has expired"}}})
+        self.assertNotEqual(agy_backend.parse_output(d_res, "connection reset", 3, model="m")["error_reason"], "上游流连接中断")
+        for obj401 in ({"code": 401, "message": "access denied"}, {"code": 401, "message": "connection reset"}):
+            self.assertEqual(agy_backend.parse_output(json.dumps({"event": "error", "error": obj401}), "", 1, model="m")["error_reason"], "认证失败")
+        for obj429 in ({"code": 429, "message": "slow down"}, {"code": 429, "message": "http2: client connection lost"}):
+            self.assertEqual(agy_backend.parse_output(json.dumps({"event": "error", "error": obj429}), "", 1, model="m")["error_reason"], "限流")
+        deep_d = {"leaf": "ok"}
+        for _ in range(1200):
+            deep_d = {"u": deep_d}
+        self.assertEqual(agy_backend._extract_err_texts(deep_d), [])
+        # Unicode 上标数字与非 ASCII/前导零数字不得崩溃或误归一化；顶层同级错误字段不漏判且不误采 response 正文；24 键自环快速收敛
+        self.assertEqual(
+            agy_backend.parse_output(json.dumps({"event": "error", "error": {"code": "²", "message": "oops"}}, ensure_ascii=False), "", 1, model="m")["error_reason"],
+            "进程异常退出",
+        )
+        for non_ascii_code in ("٤٠١", "00401", "9" * 5000):
+            self.assertNotIn("HTTP 401", agy_backend._extract_err_texts({"code": non_ascii_code}))
+        for flat_obj in (
+            {"event": "error", "error": "connection reset", "details": [{"reason": "x509: certificate has expired"}]},
+            {"event": "error", "error": "connection reset", "description": "x509: certificate has expired"},
+            {"event": "error", "error": "connection reset", "cause": "x509: certificate has expired"},
+            {"event": "result", "result": {"status": "ERROR", "error": "connection reset", "details": [{"reason": "x509: certificate has expired"}]}},
+        ):
+            self.assertNotEqual(agy_backend.parse_output(json.dumps(flat_obj), "", 3, model="m")["error_reason"], "上游流连接中断", msg=str(flat_obj))
+        for flat_401 in (
+            {"event": "error", "code": 401, "message": "connection reset"},
+            {"event": "result", "result": {"status": "ERROR", "code": 401, "error": "connection reset"}},
+            {"event": "result", "code": 401, "result": {"status": "ERROR", "error": "connection reset"}},
+        ):
+            self.assertEqual(agy_backend.parse_output(json.dumps(flat_401), "", 3, model="m")["error_reason"], "认证失败", msg=str(flat_401))
+        # response / conversation_id / usage 在错误返回时不得被误采信
+        resp_only = {
+            "event": "result",
+            "result": {
+                "status": "ERROR", "error": "connection reset",
+                "conversation_id": "x509-HTTP-401",
+                "usage": {"note": "x509: certificate has expired HTTP 401"},
+                "response": "user text: x509: certificate has expired HTTP 401",
+            },
+        }
+        self.assertEqual(agy_backend.parse_output(json.dumps(resp_only), "", 3, model="m")["error_reason"], "上游流连接中断")
+        cyc = {}
+        for i in range(24):
+            cyc[f"k{i}"] = cyc
+        t0 = time.monotonic()
+        self.assertEqual(agy_backend._extract_err_texts(cyc), [])
+        self.assertLess(time.monotonic() - t0, 0.2)
+        big_case = {f"p{i}": i for i in range(25)}
+        big_case["DETAILS"] = "x509: certificate has expired"
+        self.assertIn("x509: certificate has expired", agy_backend._extract_err_texts(big_case))
+        # 双队列优先 BFS 防饿死与概念去重防挤占回归用例（含 15 个非优先兄弟 dict 与纯大小写变体）
+        wide_errors = [{"f" + str(j): f"v{j}" for j in range(16)} for _ in range(8)]
+        wide_meta = {f"m{j}": [f"v{i}" for i in range(8)] for j in range(18)}
+        wide_d0 = {f"d{j}": [f"v{i}" for i in range(6)] for j in range(20)}
+        dup_msgs = {("M" if i % 2 else "m") + "essage" + ("" if i == 0 else " " * i): "noise" for i in range(40)}
+        dup_msgs["details"] = [{"reason": "x509: certificate has expired"}]
+        pure_case_msgs = {"".join(ch.upper() if (i >> b) & 1 else ch for b, ch in enumerate("message")): "noise" for i in range(40)}
+        pure_case_msgs["details"] = [{"reason": "x509: certificate has expired"}]
+        wide_siblings = {f"n{i}": {f"c{j}": "x" for j in range(24)} for i in range(15)}
+        for starve_obj in (
+            {"event": "error", "error": {"error": "connection reset", "errors": wide_errors, "details": [{"reason": "x509: certificate has expired"}]}},
+            {"event": "error", "error": {"error": "connection reset", "meta": wide_meta, "cause": "x509: certificate has expired"}},
+            {"event": "error", "error": {"error": "connection reset", "details": [wide_d0, {"reason": "x509: certificate has expired"}]}},
+            {"event": "error", "error": {"error": "connection reset", **dup_msgs}},
+            {"event": "error", "error": {"error": "connection reset", **pure_case_msgs}},
+            {"event": "error", "error": {"error": "connection reset", "details": [{"reason": "x509: certificate has expired"}], **wide_siblings}},
+        ):
+            self.assertIn("x509: certificate has expired", agy_backend._extract_top_obj_err_texts(starve_obj))
+            self.assertNotEqual(agy_backend.parse_output(json.dumps(starve_obj), "", 3, model="m")["error_reason"], "上游流连接中断")
+        # 24 键含 dup_prio（code + CODE）不得重复入队挤掉第 24 位 target
+        dup_slot = {"error": "connection reset", "code": "noise", "CODE": "noise2"}
+        for j in range(20):
+            dup_slot[f"x{j}"] = "n"
+        dup_slot["target"] = "x509: certificate has expired"
+        self.assertIn("x509: certificate has expired", agy_backend._extract_err_texts(dup_slot))
+        # 双向互不饿死：>300 个深层优先节点不得饿死同级未知非优先标量/列表及标准 error_description/errors
+        deep_prio_12 = {pk: "noise" for pk in agy_backend._PRIORITY_ERR_KEYS[:12]}
+        wide_prio_details = [{"code": "E", "detail": [dict(deep_prio_12) for _ in range(3)]} for _ in range(8)]
+        rev_hint = {"event": "error", "error": {"error": "connection reset", "details": wide_prio_details, "custom_hint": "x509: certificate has expired"}}
+        self.assertIn("x509: certificate has expired", agy_backend._extract_top_obj_err_texts(rev_hint))
+        self.assertNotEqual(agy_backend.parse_output(json.dumps(rev_hint), "", 3, model="m")["error_reason"], "上游流连接中断")
+        rev_list = {"event": "error", "error": {"error": "connection reset", "details": wide_prio_details, "custom_list": [{"code": 401, "reason": "x509: certificate has expired"}]}}
+        rev_list_txts = agy_backend._extract_top_obj_err_texts(rev_list)
+        self.assertIn("HTTP 401", rev_list_txts)
+        self.assertIn("x509: certificate has expired", rev_list_txts)
+        self.assertEqual(agy_backend.parse_output(json.dumps(rev_list), "", 3, model="m")["error_reason"], "认证失败")
+        rev_oauth = {"event": "error", "error": {"error": "connection reset", "details": wide_prio_details, "error_description": "x509: certificate has expired", "errors": [{"code": 401, "reason": "x509: certificate has expired"}]}}
+        rev_oauth_txts = agy_backend._extract_top_obj_err_texts(rev_oauth)
+        self.assertIn("HTTP 401", rev_oauth_txts)
+        self.assertIn("x509: certificate has expired", rev_oauth_txts)
+        self.assertEqual(agy_backend.parse_output(json.dumps(rev_oauth), "", 3, model="m")["error_reason"], "认证失败")
+        # 逐层分桶 BFS 混合负载回归（meta/d0/details/errors + custom_list + 非优先饱和 rev_oauth + 浅层 errors 与深度 4 details）
+        for mixed_obj, expect_x509 in (
+            ({"event": "error", "error": {"error": "connection reset", "meta": wide_meta, "custom_list": [{"code": 401, "reason": "x509: certificate has expired"}]}}, True),
+            ({"event": "error", "error": {"error": "connection reset", "details": [wide_d0, {"reason": "x509: certificate has expired"}], "custom_list": [{"code": 401}]}}, True),
+            ({"event": "error", "error": {"error": "connection reset", "details": [{f"x{j}": "noise" for j in range(20)} for _ in range(8)], "custom_list": [{"code": 401, "reason": "x509: certificate has expired"}]}}, True),
+            ({"event": "error", "error": {"error": "connection reset", "details": [{f"x{j}": "noise" for j in range(20)} for _ in range(8)], "errors": [{f"e{j}": "noise" for j in range(20)} for _ in range(8)], "custom_list": [{"code": 401, "reason": "x509: certificate has expired"}]}}, True),
+        ):
+            m_txts = agy_backend._extract_top_obj_err_texts(mixed_obj)
+            self.assertIn("HTTP 401", m_txts)
+            if expect_x509:
+                self.assertIn("x509: certificate has expired", m_txts)
+            self.assertEqual(agy_backend.parse_output(json.dumps(mixed_obj), "", 3, model="m")["error_reason"], "认证失败")
+        sat_leaf = dict(deep_prio_12, **{f"noise{j}": "n" for j in range(12)})
+        sat_details = [{"code": "E", "detail": [dict(sat_leaf) for _ in range(3)]} for _ in range(8)]
+        sat_siblings = {f"s{i}": {f"c{j}": "n" for j in range(24)} for i in range(22)}
+        rev_oauth_sat = {
+            "event": "error",
+            "error": {
+                "error": "connection reset",
+                "details": sat_details,
+                "error_description": "x509: certificate has expired",
+                "errors": [{"code": 401, "reason": "x509: certificate has expired"}],
+                **sat_siblings,
+            },
+        }
+        sat_txts = agy_backend._extract_top_obj_err_texts(rev_oauth_sat)
+        self.assertIn("HTTP 401", sat_txts)
+        self.assertIn("x509: certificate has expired", sat_txts)
+        self.assertEqual(agy_backend.parse_output(json.dumps(rev_oauth_sat), "", 3, model="m")["error_reason"], "认证失败")
+        shallow_err_vs_d4_details = {
+            "event": "error",
+            "error": {
+                "error": "connection reset",
+                "errors": [dict(deep_prio_12) for _ in range(8)],
+                "details": [{"code": "E", "detail": [{"reason": "x509: certificate has expired"}]}],
+            },
+        }
+        self.assertIn("x509: certificate has expired", agy_backend._extract_top_obj_err_texts(shallow_err_vs_d4_details))
+        # _ordered_dict_keys limit < len(head) 严格截断；菱形 DAG 精确去重返回 1 份
+        all_prio = {pk: i for i, pk in enumerate(agy_backend._PRIORITY_ERR_KEYS)}
+        self.assertEqual(len(agy_backend._ordered_dict_keys(all_prio, limit=5, priority_only=False)), 5)
+        leaf_d = {"reason": "x509: certificate has expired"}
+        for _ in range(4):
+            leaf_d = {"detail": leaf_d, "cause": leaf_d}
+        self.assertEqual(agy_backend._extract_err_texts(leaf_d), ["x509: certificate has expired"])
+        for extra_perm in (
+            "connection reset: tlsv1 alert bad certificate",
+            "connection reset: tlsv1 alert certificate_expired",
+            "connection reset: tlsv1 alert certificate unknown",
+            "connection reset: tlsv13 alert certificate required",
+            "connection reset: tls: unsupported certificate",
+            "connection reset: tls: certificate unknown",
+            "connection reset: tls: unknown_certificate",
+            "connection reset: tls: expired certificate",
+            "connection reset: sslv3 alert bad certificate",
+            "connection reset: tls: unknown certificate",
+            "connection reset: unable to verify the first certificate",
+            "connection reset: CERT_UNTRUSTED",
+            "connection reset: ERR_SSL_PINNED_KEY_NOT_IN_CERT_CHAIN",
+        ):
+            self.assertNotEqual(agy_backend.parse_output("", extra_perm, 3, model="m")["error_reason"], "上游流连接中断", msg=extra_perm)
+
+        # stdout 含用户粘贴的伪造 tls 日志时不得污染错误分类
+        spoof_stdout = "\n".join([
+            json.dumps({"event": "step_update", "step_update": {"text": "user pasted: tls: received record with version 0 when expecting version 303"}}),
+            json.dumps({"event": "result", "result": {"status": "ERROR", "conversation_id": "s1"}}),
+        ])
+        for se in ("", "exit status 1"):
+            p_sp = agy_backend.parse_output(spoof_stdout, se, 1, session="s1", model="gemini-4-neon-medium")
+            self.assertEqual(p_sp["error_reason"], "进程异常退出")
+
+        k = self._make_kernel(dual_lane=False)
+        try:
+            lead = k.roles.get_lead()
+            k.roles.set_role(lead["name"], backend="gemini", model="gemini-4-neon-medium", effort="medium", fallback=["gemini", "codex"])
+            k.roles.update_session(
+                lead["name"], expected_backend="gemini", expected_generation=k.roles.get_lead()["generation"],
+                session="sess-keep-1", session_rounds=2, context_ratio=0.1,
+            )
+            gen_before = k.roles.get_lead()["generation"]
+
+            # 1) 第一次 TLS 失败 -> 同底座保留 sess-keep-1 重试成功，不切 codex、generation 不变
+            lt1 = k.mailbox.enqueue(lead["name"], "第 1 次瞬时 TLS", sender="user")
+            calls1 = []
+
+            def _inv_retry_ok(backend, *a, **kw):
+                calls1.append((backend, kw.get("session")))
+                if len(calls1) == 1:
+                    return {"ok": False, "text": "", "session": "sess-keep-1", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断"}
+                return {"ok": True, "text": "恢复正常", "session": "sess-keep-1", "model": "gemini-4-neon-medium", "usage": {}}
+
+            with mock.patch.object(k.runner, "_invoke_backend", side_effect=_inv_retry_ok):
+                r1 = k.runner.run_letter(lead["name"], lt1)
+            self.assertTrue(r1["ok"])
+            self.assertEqual(calls1, [("gemini", "sess-keep-1"), ("gemini", "sess-keep-1")])
+            self.assertEqual(k.roles.get_lead()["backend"], "gemini")
+            self.assertEqual(k.roles.get_lead()["generation"], gen_before)
+
+            # 2) 连续 2 次 TLS 失败 -> 第 2 次后正常切到 codex
+            lt2 = k.mailbox.enqueue(lead["name"], "连续两次 TLS 失败", sender="user")
+            calls2 = []
+
+            def _inv_retry_then_fb(backend, *a, **kw):
+                calls2.append((backend, kw.get("session")))
+                if backend == "gemini":
+                    return {"ok": False, "text": "", "session": "sess-keep-1", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断"}
+                return {"ok": True, "text": "已切备用", "session": "cx-1", "model": "gpt-6.2-sol", "usage": {}}
+
+            with mock.patch.object(k.runner, "_invoke_backend", side_effect=_inv_retry_then_fb):
+                r2 = k.runner.run_letter(lead["name"], lt2)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(calls2, [("gemini", "sess-keep-1"), ("gemini", "sess-keep-1"), ("codex", None)])
+            self.assertEqual(k.roles.get_lead()["backend"], "codex")
+
+            # 3) run_task 同样先同底座重试 1 次并保持进入本轮时的 session 不变（避免脏 session 污染 CLI -r）
+            t1 = k.tasks.create(owner_role=lead["name"], backend="gemini", text="task tls retry")
+            t1["fallback"] = ["codex"]
+            tcalls = []
+
+            def _inv_task_retry_ok(backend, *a, **kw):
+                tcalls.append((backend, kw.get("session")))
+                if len(tcalls) == 1:
+                    return {"ok": False, "text": "", "session": "ts-1", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断"}
+                return {"ok": True, "text": "task ok", "session": "ts-1", "model": "gemini-4-neon-medium", "usage": {}}
+
+            with mock.patch.object(k.runner, "_invoke_backend", side_effect=_inv_task_retry_ok):
+                rt = k.runner.run_task(t1)
+            self.assertTrue(rt["ok"])
+            self.assertEqual(tcalls, [("gemini", None), ("gemini", None)])
+
+            t1b = k.tasks.create(owner_role=lead["name"], backend="gemini", text="task tls retry keep session")
+            t1b["session"] = "ts-keep"
+            t1b["fallback"] = ["codex"]
+            tcalls_b = []
+
+            def _inv_task_keep_ok(backend, *a, **kw):
+                tcalls_b.append((backend, kw.get("session")))
+                if len(tcalls_b) == 1:
+                    return {"ok": False, "text": "", "session": "-evil", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断"}
+                return {"ok": True, "text": "task ok", "session": "ts-keep", "model": "gemini-4-neon-medium", "usage": {}}
+
+            with mock.patch.object(k.runner, "_invoke_backend", side_effect=_inv_task_keep_ok):
+                rtb = k.runner.run_task(t1b)
+            self.assertTrue(rtb["ok"])
+            self.assertEqual(tcalls_b, [("gemini", "ts-keep"), ("gemini", "ts-keep")])
+
+            t2 = k.tasks.create(owner_role=lead["name"], backend="gemini", text="task tls fallback")
+            t2["fallback"] = ["codex"]
+            tcalls2 = []
+
+            def _inv_task_retry_then_fb(backend, *a, **kw):
+                tcalls2.append(backend)
+                if backend == "gemini":
+                    return {"ok": False, "text": "", "session": "ts-2", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断"}
+                return {"ok": True, "text": "task fb ok", "session": "cx-t2", "model": "gpt-6.2-sol", "usage": {}}
+
+            with mock.patch.object(k.runner, "_invoke_backend", side_effect=_inv_task_retry_then_fb):
+                rt2 = k.runner.run_task(t2)
+            self.assertTrue(rt2["ok"])
+            self.assertEqual(tcalls2, ["gemini", "gemini", "codex"])
+        finally:
+            k.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

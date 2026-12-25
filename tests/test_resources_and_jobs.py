@@ -114,7 +114,9 @@ class TestResourcesAndJobs(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dudu-rj-"))
         self.state_dir = self.tmp / "state"
-        self.cfg_path = self.tmp / "config.json"
+        cfg_dir = self.tmp / "cfg"
+        cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.cfg_path = cfg_dir / "config.json"
         self.cfg_path.write_text(json.dumps({
             "owner": {"open_id": "ou_owner"},
             "feishu": {"dm_chat_id": "oc_dm", "profile": "dudu"},

@@ -111,7 +111,7 @@ def protected_paths(cfg=None, *, state_base=None, config_override=None):
     eff_cfg = cfg if isinstance(cfg, dict) else load_config(config_override)
     h, kb, st = Path.home(), knowledge_dir(eff_cfg), state_dir(state_base)
     cdir, okey, sdir = config_path(config_override).parent, owner_key_path(config_override), socket_dir()
-    sparent = socket_path(state_base).parent if os.environ.get("DUDU_SOCKET") else sdir
+    sparent = socket_path(state_base).parent if (os.environ.get("DUDU_SOCKET") or "").strip() else sdir
     extra_creds = []
     for key in CREDENTIAL_CONFIG_KEYS:
         raw = get_setting(key, "", config=eff_cfg)
@@ -127,8 +127,12 @@ def code_meta(roots):
     return absolute([Path(r) / s for r in roots if r for s in (".git", ".claude")])
 
 
+def _raw_role_write_roots(cfg=None, *, cwd=None, extra=()):
+    return [knowledge_dir(cfg), projects_dir(cfg), temp_root(), Path("/private/tmp"), *cache_roots(), *([Path(cwd)] if cwd else ()), *(Path(x) for x in extra if x)]
+
+
 def role_write_roots(cfg=None, *, cwd=None, extra=()):
-    return absolute([knowledge_dir(cfg), projects_dir(cfg), temp_root(), Path("/private/tmp"), *cache_roots(), *([Path(cwd)] if cwd else ()), *(Path(x) for x in extra if x)])
+    return absolute(_raw_role_write_roots(cfg, cwd=cwd, extra=extra))
 
 
 _AGY_GEMINI_SENSITIVE = (
@@ -740,18 +744,46 @@ def safe_task_read_path(path, *, r_den, r_den_strict, blocked_exact, kb_roots=No
     return rp
 
 
+def _path_has_symlink_component(path_obj):
+    p = Path(path_obj)
+    cur = Path(p.anchor) if p.is_absolute() else Path(".")
+    for part in (p.parts[1:] if p.is_absolute() else p.parts):
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _codex_write_paths(paths, *, deny_into=(), deny_symlink_into=()):
+    out = []
+    for x in (paths or ()):
+        if not x:
+            continue
+        abs_p = Path(x).expanduser().absolute()
+        had_symlink = _path_has_symlink_component(abs_p)
+        try:
+            rp = abs_p.resolve()
+        except (OSError, RuntimeError):
+            rp = Path(os.path.realpath(str(abs_p)))
+        if _path_has_symlink_component(rp):
+            continue
+        if deny_into and is_under(rp, deny_into):
+            continue
+        if had_symlink and deny_symlink_into and is_under(rp, deny_symlink_into):
+            continue
+        out.append(str(rp))
+    return sorted(set(out))
+
+
 def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None, config_override=None,
                            cwd=None, writable_roots=None, repo=None, network=None, task_session=False,
                            lead=False, role_socket=None, shell_env=None, tool_read_dirs=(), tool_state_dirs=(),
                            extra_write_deny=()):
     write, read = protected_paths(cfg, state_base=state_base, config_override=config_override)
     safe_states = filter_safe_tool_paths(tool_state_dirs, write_protected=write, read_protected=read)
-    fs = {":root": "read"}
-    if mode == "workspace-write":
-        writes = (absolute([*(list(writable_roots or ()) or ([cwd] if cwd else [])), *safe_states, *cache_roots()])
-                  if task_session else role_write_roots(cfg, cwd=cwd, extra=[*(writable_roots or ()), *safe_states]))
-        for r in writes:
-            fs[r] = "write"
     ew_expanded = []
     ew_parents_ro = []
     cwd_norm = norm_path_cmp(cwd) if cwd else ""
@@ -772,6 +804,15 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
         code_meta([x for x in (repo, cwd if task_session else None, *(writable_roots or ())) if x])
         + (_discover_project_code_meta(cfg) if mode == "workspace-write" else [])
     )
+    strict_no_write = list(dict.fromkeys([*write, *read, *meta_ro, *absolute(ew_expanded)]))
+    fs = {":root": "read"}
+    if mode == "workspace-write":
+        raw_writes = (
+            [*(list(writable_roots or ()) or ([cwd] if cwd else [])), *safe_states, *cache_roots()]
+            if task_session else _raw_role_write_roots(cfg, cwd=cwd, extra=[*(writable_roots or ()), *safe_states])
+        )
+        for r in _codex_write_paths(raw_writes, deny_into=strict_no_write):
+            fs[r] = "write"
     for p in write + meta_ro + absolute(ew_expanded) + absolute(ew_parents_ro):
         fs[p] = "read"
     if ew_parents_ro:
@@ -784,10 +825,25 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
                 except OSError:
                     pass
                 if sc.is_dir() and not sc.is_symlink() and _is_safe_owned_dir(sc):
-                    for sp in absolute([sc]):
+                    for sp in _codex_write_paths([sc], deny_into=strict_no_write):
                         fs[sp] = "write"
     for p in read:
         fs[p] = "deny"
+    if not task_session and mode != "read-only":
+        st_m = state_dir(state_base)
+        mdir_cand = st_m / "media"
+        if (
+            st_m.is_dir() and not st_m.is_symlink() and _is_safe_owned_dir(st_m)
+            and mdir_cand.is_dir() and not mdir_cand.is_symlink() and _is_safe_owned_dir(mdir_cand)
+            and any(norm_path_cmp(resolved(w)) == norm_path_cmp(resolved(mdir_cand)) for w in (writable_roots or ()) if w and not Path(w).expanduser().is_symlink())
+        ):
+            mdir_res = resolved(mdir_cand)
+            for mp in absolute([mdir_cand]):
+                fs[mp] = "read"
+            for sym in _symlink_entries_under(mdir_cand):
+                rel_sym = sym.relative_to(mdir_cand)
+                for sp_sym in dict.fromkeys([str(Path(sym).absolute()), str(mdir_res / rel_sym)]):
+                    fs[sp_sym] = "deny"
     if lead and not task_session and mode != "read-only":
         st = state_dir(state_base)
         if not st.is_symlink() and _is_safe_owned_dir(st):
@@ -803,9 +859,42 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
             for udir in _active_unredacted_job_dirs(st):
                 for cp in absolute([udir]):
                     fs[cp] = "deny"
+    eff_cfg_sock = cfg if isinstance(cfg, dict) else load_config(config_override)
+    h_sock, kb_sock, st_sock = Path.home(), knowledge_dir(eff_cfg_sock), state_dir(state_base)
+    cdir_sock, okey_sock = config_path(config_override).parent, owner_key_path(config_override)
+    extra_creds_sock = [
+        cand if (cand := Path(raw.strip()).expanduser()).is_absolute() else cand.absolute()
+        for key in CREDENTIAL_CONFIG_KEYS
+        if isinstance(raw := get_setting(key, "", config=eff_cfg_sock), str) and raw.strip() and "\0" not in raw
+    ]
+    core_no_write = list(dict.fromkeys([
+        *absolute([
+            *(h_sock / x for x in (*WRITE_REL, *READ_REL)),
+            ROOT, st_sock, cdir_sock, okey_sock,
+            kb_sock / ".claude", kb_sock / ".git", kb_sock / "配置信息", kb_sock / ".agents", kb_sock / "智能体协作/.agents",
+            *extra_creds_sock,
+        ]),
+        *read, *meta_ro, *absolute(ew_expanded),
+    ]))
+    sdir_res = resolved(socket_dir())
+    env_sock_raw = (os.environ.get("DUDU_SOCKET") or "").strip()
+    sparent_res = resolved(socket_path(state_base).parent) if env_sock_raw else sdir_res
+    safe_sock_parent_norms = {
+        norm_path_cmp(p) for p in dict.fromkeys([sdir_res, sparent_res])
+        if not is_under(p, core_no_write) and not is_ancestor(p, core_no_write)
+    }
+    all_sock_dir_norms = {norm_path_cmp(sdir_res), norm_path_cmp(sparent_res)}
+    allowed_role_socks = []
     if role_socket:
-        for sock in absolute([role_socket]):
-            fs[sock] = "write"
+        for s in _codex_write_paths([role_socket], deny_into=core_no_write):
+            sp_obj = Path(s)
+            if norm_path_cmp(sp_obj) in all_sock_dir_norms:
+                continue
+            if is_under(sp_obj, [sdir_res, sparent_res]) and norm_path_cmp(sp_obj.parent) not in safe_sock_parent_norms:
+                continue
+            allowed_role_socks.append(s)
+    for sock in allowed_role_socks:
+        fs[sock] = "write"
     for prog in (b for b in BLOCKED_BINARIES if b not in ("dudu", "pa")):
         for folder in ("/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin", str(Path.home() / ".local/bin"), str(Path.home() / ".local/share/npm/bin")):
             p = Path(folder) / prog
@@ -815,8 +904,13 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
                 if not _GENERIC_RUNTIME_RE.fullmatch(tp.name):
                     fs[str(tp)] = "deny"
     net = bool(get_setting("codex.network", True, config=cfg)) if network is None else bool(network)
-    if not net and role_socket:
-        sock_table = "{" + ", ".join(f"{json.dumps(s, ensure_ascii=False)}=" + '"allow"' for s in absolute([role_socket])) + "}"
+    if not net and allowed_role_socks:
+        allowed_sock_norms = {norm_path_cmp(a) for a in allowed_role_socks}
+        sock_table = "{" + ", ".join(
+            f"{json.dumps(s, ensure_ascii=False)}=" + '"allow"'
+            for s in absolute([role_socket])
+            if norm_path_cmp(resolved(s)) in allowed_sock_norms
+        ) + "}"
         net_settings = [
             "permissions.dudu.network.enabled=true",
             "features.network_proxy=true",

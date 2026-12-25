@@ -108,6 +108,24 @@ def child_env(*, proxy="", extra=None, include_dudu_bin=True):
     return env
 
 
+_PERM_TLS_CERT_RE = re.compile(
+    r"x509:|certificate (?:has expired|expired|is not yet valid|is valid for|verify failed|has been revoked|revoked)|"
+    r"failed to verify certificate|unable to verify the first certificate|"
+    r"local issuer certificate|issuer[_ -]?cert(?:[_ -]?locally)?|"
+    r"cert(?:ificate)?[_ -]?verify[_ -]?failed|cert[_ -]?authority[_ -]?invalid|"
+    r"cert[_ -]?revoked|cert[_ -]?has[_ -]?expired|cert[_ -]?not[_ -]?yet[_ -]?valid|"
+    r"cert[_ -]?date[_ -]?invalid|cert[_ -]?common[_ -]?name[_ -]?invalid|"
+    r"cert[_ -]?altname[_ -]?invalid|err[_ -]?cert[_ -]?invalid|cert[_ -]?untrusted|"
+    r"weak[_ -]?signature[_ -]?algorithm|pinned[_ -]?key[_ -]?not[_ -]?in[_ -]?cert[_ -]?chain|"
+    r"hostname[_ -]?mismatch|unable[_ -]?to[_ -]?verify[_ -]?leaf[_ -]?signature|"
+    r"(?:tlsv1(?:3)?|sslv3) alert (?:unknown ca|(?:bad|expired|unsupported)[_ ]certificate|certificate[_ ](?:expired|unknown|required))|"
+    r"tls:\s*(?:(?:bad|expired|unsupported)[_ ]certificate|certificate[_ ](?:expired|unknown|required)|unknown[_ ]certificate)(?:$|[^A-Za-z0-9_])|"
+    r"unknown (?:certificate )?authority|self[-_ ]signed|"
+    r"(?:^|[^A-Za-z0-9])revoked(?:$|[^A-Za-z0-9])|bad[_ -]?cert[_ -]?domain",
+    re.I,
+)
+
+
 def classify_error(message, code=1):
     msg = str(message or "")
     if code == 124:
@@ -122,10 +140,19 @@ def classify_error(message, code=1):
         ("额度不足", r"\binsufficient[ _-]quota\b|\bquota[ _-](?:exceeded|exhausted|depleted)\b|exceeded your (?:current )?quota|\bquota limit reached\b|\bresource_exhausted\b|usage[ _-]limit[ _-](?:reached|exceeded)|hit your usage limit|out of credits|billing[ _-]hard[ _-]limit|(?:额度|配额)(?:不足|已?[用耗]尽|已达上限)|用量已达上限"),
         ("限流", r"^(?:429|rate[ _-]limit)$|\b(?:HTTP(?:/[\d.]+)?|API Error)\s+429\b|\b429\s+rate[ _-]limit\b|rate[ _-]limit(?:ed|[ _-](?:exceeded|reached|error))\b|too many requests|限流|请求过于频繁"),
         ("服务过载", r"overloaded|\b529\b"),
-        ("上游流连接中断", r"unexpected eof|read sse stream|connection reset|econnreset|broken pipe|tls handshake timeout|stream (?:closed|ended|aborted|disconnected)"),
+        (
+            "上游流连接中断",
+            r"unexpected eof|read sse stream|connection reset|econnreset|broken pipe|"
+            r"tls handshake timeout|"
+            r"\btls:\s*(?:received record with version|first record does not look like a tls handshake|bad record mac|oversized record received)|"
+            r"http2:\s*(?:client connection (?:force closed|lost)|server sent goaway)|"
+            r"stream (?:closed|ended|aborted|disconnected)",
+        ),
         ("上游错误", r"upstream|server error|\b5\d\d\b"),
     ):
         if re.search(pat, msg, re.I):
+            if reason == "上游流连接中断" and _PERM_TLS_CERT_RE.search(msg):
+                continue
             return "unavailable", reason
     return "unavailable", "进程异常退出"
 
