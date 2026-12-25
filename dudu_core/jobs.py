@@ -13,6 +13,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -20,7 +21,7 @@ from pathlib import Path
 
 from .backends import active_role_for_pid
 from .config import get_setting
-from .paths import BEIJING, atomic_bytes, atomic_json, file_lock, fmt_bj, has_forbidden_char, job_runs_root, jobs_root, read_json, state_dir
+from .paths import BEIJING, atomic_bytes, atomic_json, file_lock, fmt_bj, has_forbidden_char, job_runs_root, job_runs_unredacted_root, jobs_root, read_json, state_dir
 from .resources import validate_gate, validate_mutex_groups, validate_mutex_mode
 from .tools_reg import _expand_env_map
 
@@ -40,10 +41,11 @@ _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 _PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|mb_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|ghs_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{12,})\b")
 _BEARER_RE = re.compile(r"(?i)(\b(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{4,})")
-_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s:/@]*:)([^\s/]+)(@[^\s/@]+)")
-_KV_SECRET_RE = re.compile(
-    r"(?i)((?:[A-Za-z0-9_-]*(?:token|secret(?:[_-]?key)?|access[_-]?key|password|passwd|api[_-]?key|authorization|bearer|cookies?|private[_-]?key|credentials?))|(?:(?:^|(?<=[\s{,\"';&?-]))(?:--?|db[_-]|user[_-]|auth[_-])?pass))([\"']?\s*[:=]\s*)([\"']?)([^\s\"',;\}]+)\3"
+_URL_CRED_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,31}://[^\s:/@]*:)([^\s/]+)(@[^\s/@]+)")
+_KV_SECRET_KEY_RE = re.compile(
+    r"(?ai)(?:(?<![A-Za-z0-9_-])|(?<=\\(?-i:[nrt])))((?:[A-Za-z0-9_-]*(?:token|secret(?:[_-]?key)?|access[_-]?key|password|passwd|api[_-]?key|authorization|bearer|cookies?|private[_-]?key|credentials?))|(?:(?:--?|db[_-]|user[_-]|auth[_-])?pass))((?:\\*[\"'])?[ \t\r\n]*[:=][ \t\r\n]*)"
 )
+_MACOS_SYSTEM_SYMLINK_DIRS = frozenset({"/tmp", "/var", "/etc"})
 _ARGV_SECRET_FLAG_RE = re.compile(
     r"(?i)^--?[A-Za-z0-9_-]*(?:token|secret(?:[_-]?key)?|access[_-]?key|password|passwd|pass|api[_-]?key|authorization|bearer|cookies?|private[_-]?key|credentials?)$"
 )
@@ -59,16 +61,513 @@ class JobError(ValueError):
     """后台托管作业参数、权限或状态错误。"""
 
 
-def redact_receipt_value(val, _depth=0):
+def _strip_incomplete_json_tail(raw_body):
+    n_b = len(raw_body)
+    p = n_b
+    while p > 0 and (n_b - p) < 3 and raw_body[p - 1] in "0123456789abcdefABCDEF":
+        p -= 1
+    if p >= 2 and raw_body[p - 1] == "u" and raw_body[p - 2] == "\\":
+        q = p - 2
+        while q > 0 and raw_body[q - 1] == "\\":
+            q -= 1
+        if ((p - 1 - q) & 1) == 1:
+            return raw_body[: p - 2]
+    q = n_b
+    while q > 0 and raw_body[q - 1] == "\\":
+        q -= 1
+    if ((n_b - q) & 1) == 1:
+        return raw_body[: n_b - 1]
+    return raw_body
+
+
+def _reject_json_const(val):
+    raise ValueError(f"Non-RFC8259 constant: {val}")
+
+
+def _ends_with_secret_key_sep(text, end_pos=None):
+    hi = len(text) if end_pos is None else end_pos
+    p = hi
+    while p > 0 and text[p - 1] in " \t\r\n":
+        p -= 1
+    if p <= 0 or text[p - 1] not in "=:":
+        return False
+    p -= 1
+    while p > 0 and text[p - 1] in " \t\r\n":
+        p -= 1
+    if p > 0 and text[p - 1] in ('"', "'"):
+        p -= 1
+        while p > 0 and text[p - 1] == "\\":
+            p -= 1
+    k_start = p
+    while k_start > 0 and (
+        ("a" <= text[k_start - 1] <= "z")
+        or ("A" <= text[k_start - 1] <= "Z")
+        or ("0" <= text[k_start - 1] <= "9")
+        or text[k_start - 1] in "_-"
+    ):
+        k_start -= 1
+    if k_start == p:
+        return False
+    m = _KV_SECRET_KEY_RE.match(text, k_start, hi)
+    if m is not None and m.end() == hi:
+        return True
+    if k_start >= 1 and text[k_start - 1] == "\\":
+        m2 = _KV_SECRET_KEY_RE.match(text, k_start + 1, hi)
+        return m2 is not None and m2.end() == hi
+    return False
+
+
+def _ends_with_kv_dangling_backslash(inner):
+    if not inner.endswith("\\"):
+        return False
+    p = len(inner)
+    while p > 0 and inner[p - 1] == "\\":
+        p -= 1
+    return _ends_with_secret_key_sep(inner, p)
+
+
+def _make_json_line_validator(s):
+    """单调线性校验包裹 q0..end_idx 的文本是否为合法 RFC 8259 JSON（整串或单行 JSON / 日志前缀 JSON）。"""
+    n = len(s)
+    whole_cache = [None]
+    line_state = [-1, -1, False, 0]
+    decoder = json.JSONDecoder(parse_constant=_reject_json_const)
+
+    def is_valid_enclosing_json(q0, end_idx):
+        if whole_cache[0] is None:
+            st_s = s.strip()
+            if st_s and st_s[0] in "{[\"":
+                try:
+                    json.loads(st_s, parse_constant=_reject_json_const)
+                    whole_cache[0] = True
+                except (ValueError, RecursionError):
+                    whole_cache[0] = False
+            else:
+                whole_cache[0] = False
+        if whole_cache[0]:
+            return True
+        if not (line_state[0] <= q0 <= line_state[1]):
+            prev_hi = line_state[1] if (0 <= line_state[1] <= q0) else 0
+            ls = s.rfind("\n", prev_hi, q0)
+            ls = 0 if ls == -1 else (ls + 1)
+            le_raw = s.find("\n", q0)
+            if le_raw == -1:
+                le_raw = n
+            le = le_raw - 1 if (le_raw > ls and s[le_raw - 1] == "\r") else le_raw
+            line = s[ls:le]
+            ok = False
+            c_abs = 0
+            st_l = line.lstrip()
+            if st_l and st_l[0] in "{[\"":
+                try:
+                    json.loads(st_l, parse_constant=_reject_json_const)
+                    ok = True
+                except (ValueError, RecursionError):
+                    ok = False
+            if not ok:
+                scan_pos = 0
+                for _ in range(8):
+                    b1 = line.find("{", scan_pos)
+                    b2 = line.find("[", scan_pos)
+                    if b1 == -1 and b2 == -1:
+                        break
+                    b0 = b1 if (b2 == -1 or (b1 != -1 and b1 < b2)) else b2
+                    try:
+                        _, rel_end = decoder.raw_decode(line, b0)
+                        if line[rel_end:].strip() == "":
+                            ok = True
+                            c_abs = ls + b0
+                            break
+                    except RecursionError:
+                        break
+                    except ValueError:
+                        pass
+                    scan_pos = b0 + 1
+            line_state[0], line_state[1], line_state[2], line_state[3] = ls, le_raw, ok, c_abs
+        return line_state[2] and end_idx <= line_state[1] and q0 >= line_state[3]
+
+    return is_valid_enclosing_json
+
+
+def _redact_json_strings(s, _depth, _json_depth, is_valid_json=None):
+    """单趟 O(N) 扫描闭合与截断 JSON 双引号字符串（绝不回退重扫，消除连续未闭合 \\" 二次回溯）。"""
+    n = len(s)
+    if _json_depth >= 3 or n < 2 or "\\" not in s or '"' not in s:
+        return s
+    if is_valid_json is None:
+        is_valid_json = _make_json_line_validator(s)
+    out = []
+    pos = 0
+    i = 0
+    while i < n:
+        q0 = s.find('"', i)
+        if q0 == -1:
+            break
+        b = q0 - 1
+        while b >= 0 and s[b] == "\\":
+            b -= 1
+        bs_pre = q0 - 1 - b
+        if (bs_pre & 1) == 1:
+            i = q0 + 1
+            continue
+        if bs_pre > 0 and _ends_with_secret_key_sep(s, b + 1):
+            i = q0 + 1
+            continue
+        k = q0 + 1
+        has_esc = False
+        closed = False
+        while k < n:
+            c = s[k]
+            if c == "\\":
+                has_esc = True
+                if k + 1 < n and s[k + 1] not in "\r\n":
+                    k += 2
+                else:
+                    break
+                continue
+            if c == '"':
+                closed = True
+                break
+            if c in "\r\n":
+                break
+            k += 1
+        end_idx = (k + 1) if closed else k
+        if closed and end_idx < n and k >= q0 + 2 and s[k - 1] == "\\":
+            nxt_ch = s[end_idx]
+            if nxt_ch == ":":
+                if not is_valid_json(q0, end_idx):
+                    i = q0 + 1
+                    continue
+            elif nxt_ch not in " \t\r\n,}]":
+                i = q0 + 1
+                continue
+        if has_esc and k > q0 + 1:
+            if closed:
+                tok = s[q0:end_idx]
+                try:
+                    inner = json.loads(tok)
+                except ValueError:
+                    inner = None
+                if isinstance(inner, str) and inner != tok:
+                    if _ends_with_kv_dangling_backslash(inner) and not is_valid_json(q0, end_idx):
+                        i = q0 + 1
+                        continue
+                    red = redact_receipt_value(inner, _depth, _json_depth + 1)
+                    if red != inner:
+                        out.append(s[pos:q0])
+                        out.append(json.dumps(red, ensure_ascii=False))
+                        pos = end_idx
+            else:
+                clean_body = _strip_incomplete_json_tail(s[q0 + 1 : k])
+                try:
+                    inner = json.loads('"' + clean_body + '"')
+                except ValueError:
+                    inner = None
+                if isinstance(inner, str):
+                    red = redact_receipt_value(inner, _depth, _json_depth + 1)
+                    if red != inner:
+                        out.append(s[pos:q0])
+                        out.append(json.dumps(red, ensure_ascii=False)[:-1])
+                        pos = end_idx
+        i = end_idx if end_idx > q0 else (q0 + 1)
+    if not out:
+        return s
+    if pos < n:
+        out.append(s[pos:])
+    return "".join(out)
+
+
+def _redact_kv_secrets(s, *, is_valid_json=None):
+    """单趟均摊线性扫描 KV 凭据值：支持任意反斜杠层数引号、JSON 转义 KV、反斜杠续行守卫、任意长度多行引号与链式空值键。"""
+    n = len(s)
+    if n == 0:
+        return s
+    m = _KV_SECRET_KEY_RE.search(s)
+    if m is None:
+        return s
+    if is_valid_json is None:
+        is_valid_json = _make_json_line_validator(s)
+    out = []
+    pos = 0
+    q_scan_end = {'"': 0, "'": 0}
+    q_next_pos = {'"': -1, "'": -1}
+    q_key_cur = {'"': m, "'": m}
+    q_open_memo = {}
+    eof_key_cur = [m]
+
+    def _next_unescaped_q(q, start):
+        if q_next_pos[q] >= start and q_next_pos[q] != n:
+            return q_next_pos[q]
+        if q_scan_end[q] >= start and q_next_pos[q] == n:
+            return n
+        k = max(start, q_scan_end[q])
+        while k < n:
+            c = s[k]
+            if c == "\\":
+                b_end = k
+                while b_end < n and s[b_end] == "\\":
+                    b_end += 1
+                bs = b_end - k
+                if (bs & 1) == 1 and b_end < n and s[b_end] not in "\r\n\t":
+                    k = b_end + 1
+                else:
+                    k = b_end
+                continue
+            if c == q:
+                q_scan_end[q] = k + 1
+                q_next_pos[q] = k
+                return k
+            k += 1
+        q_scan_end[q] = n
+        q_next_pos[q] = n
+        return n
+
+    def _is_secret_opening_quote(q, nq, open_idx):
+        memo_k = (q, nq)
+        if memo_k not in q_open_memo:
+            cur = q_key_cur[q]
+            while cur is not None and cur.end() < nq:
+                cur = _KV_SECRET_KEY_RE.search(s, cur.end())
+            q_key_cur[q] = cur
+            if cur is not None and (cur.start() - 1 <= nq <= cur.end()):
+                q_open_memo[memo_k] = cur.start()
+            else:
+                q_open_memo[memo_k] = -1
+        return q_open_memo[memo_k] > open_idx
+
+    def _has_key_from(start):
+        cur = eof_key_cur[0]
+        while cur is not None and cur.start() < start:
+            cur = _KV_SECRET_KEY_RE.search(s, max(start, cur.end()))
+        eof_key_cur[0] = cur
+        return cur is not None
+
+    while m is not None:
+        out.append(s[pos:m.end()])
+        i = m.end()
+        sep_tail = m.group(2)
+        while i < n and (m_chain := _KV_SECRET_KEY_RE.match(s, i)) is not None:
+            if sep_tail and sep_tail[-1] in " \t\r\n":
+                out.append(s[i:m_chain.end()])
+            else:
+                out.append("[REDACTED]" + m_chain.group(2))
+            sep_tail = m_chain.group(2)
+            i = m_chain.end()
+        if i >= n:
+            pos = i
+            break
+        ch = s[i]
+        open_bs = 0
+        if ch == "\\":
+            b_cur = i
+            while b_cur < n and s[b_cur] == "\\":
+                b_cur += 1
+            if b_cur < n and s[b_cur] in ('"', "'"):
+                open_bs = b_cur - i
+        # 1) 空值后紧跟带引号的下一个秘密键：{"token":\n  "password": "SEC"}
+        if ch in ('"', "'"):
+            m_qk = _KV_SECRET_KEY_RE.match(s, i + 1)
+            if m_qk is not None and ch in m_qk.group(2):
+                pos = i
+                m = m_qk
+                continue
+        if open_bs > 0:
+            eq = s[i + open_bs]
+            bs_q_prefix = ("\\" * open_bs) + eq
+            m_eqk = _KV_SECRET_KEY_RE.match(s, i + open_bs + 1)
+            if m_eqk is not None and eq in m_eqk.group(2):
+                pos = i
+                m = m_eqk
+                continue
+            # 2) 反斜杠转义引号值：\+"..." 或 \+'...'
+            j = i + open_bs + 1
+            closed = False
+            saw_esc_nl = False
+            esc_nl_pos = -1
+            esc_searched = False
+            m_esc_cur = None
+
+            def _is_esc_next_key(quote_start_idx, quote_after_idx):
+                nonlocal esc_searched, m_esc_cur
+                if not saw_esc_nl:
+                    return False
+                if not esc_searched:
+                    esc_searched = True
+                    m_esc_cur = _KV_SECRET_KEY_RE.search(s, esc_nl_pos)
+                while m_esc_cur is not None and m_esc_cur.end() < quote_start_idx:
+                    m_esc_cur = _KV_SECRET_KEY_RE.search(s, m_esc_cur.end())
+                if m_esc_cur is not None and (m_esc_cur.start() - (quote_after_idx - quote_start_idx) <= quote_start_idx <= m_esc_cur.end()):
+                    return True
+                return False
+
+            while j < n:
+                c = s[j]
+                if c == "\\":
+                    k = j
+                    while k < n and s[k] == "\\":
+                        k += 1
+                    bs = k - j
+                    if k < n and s[k] == eq:
+                        if eq == '"' and (open_bs % 2 == 1) and (bs % 2 == 0):
+                            if _is_esc_next_key(j, k + 1):
+                                out.append(f"{bs_q_prefix}[REDACTED]")
+                                pos = esc_nl_pos
+                            else:
+                                out.append(f"{bs_q_prefix}[REDACTED]")
+                                pos = k
+                            closed = True
+                            break
+                        is_nk = _is_esc_next_key(j, k + 1)
+                        if is_nk:
+                            out.append(f"{bs_q_prefix}[REDACTED]")
+                            pos = esc_nl_pos
+                            closed = True
+                            break
+                        if bs == open_bs:
+                            out.append(f"{bs_q_prefix}[REDACTED]{bs_q_prefix}")
+                            pos = k + 1
+                            closed = True
+                            break
+                        j = k + 1
+                        continue
+                    if k < n and s[k] in ("n", "r", "t"):
+                        if not saw_esc_nl:
+                            saw_esc_nl = True
+                            esc_nl_pos = j
+                        j = k + 1
+                        continue
+                    if k < n and s[k] in "\r\n\t":
+                        if not saw_esc_nl:
+                            saw_esc_nl = True
+                            esc_nl_pos = k
+                        j = k + 1
+                        continue
+                    j = k
+                    continue
+                if c in ('"', "'"):
+                    if _is_esc_next_key(j, j + 1):
+                        out.append(f"{bs_q_prefix}[REDACTED]")
+                        pos = esc_nl_pos
+                        closed = True
+                        break
+                    if c == '"' and eq == '"' and open_bs == 1 and is_valid_json(i, j + 1):
+                        out.append(f"{bs_q_prefix}[REDACTED]")
+                        pos = j
+                        closed = True
+                        break
+                if c in "\r\n\t":
+                    if not saw_esc_nl:
+                        saw_esc_nl = True
+                        esc_nl_pos = j
+                j += 1
+            if not closed:
+                if saw_esc_nl and _has_key_from(esc_nl_pos):
+                    out.append(f"{bs_q_prefix}[REDACTED]")
+                    pos = esc_nl_pos
+                else:
+                    out.append(f"{bs_q_prefix}[REDACTED]")
+                    pos = n
+                    break
+            m = _KV_SECRET_KEY_RE.search(s, pos)
+            continue
+        # 3) 常规引号值："..." 或 '...'
+        if ch in ('"', "'"):
+            q = ch
+            j = i + 1
+            closed = False
+            while j < n:
+                c = s[j]
+                if c == "\\":
+                    k = j
+                    while k < n and s[k] == "\\":
+                        k += 1
+                    bs = k - j
+                    if k < n and s[k] in ("n", "r", "t"):
+                        nl_end = k + 1
+                        nq = _next_unescaped_q(q, nl_end)
+                        if nq < n:
+                            if _is_secret_opening_quote(q, nq, i):
+                                out.append(f"{q}[REDACTED]")
+                                pos = j
+                                closed = True
+                                break
+                        elif _has_key_from(nl_end):
+                            out.append(f"{q}[REDACTED]")
+                            pos = j
+                            closed = True
+                            break
+                        j = nl_end
+                        continue
+                    if (bs & 1) == 1 and k < n and s[k] not in "\r\n\t":
+                        j = k + 1
+                    else:
+                        j = k
+                    continue
+                if c == q:
+                    out.append(f"{q}[REDACTED]{q}")
+                    pos = j + 1
+                    closed = True
+                    break
+                if c in "\r\n\t":
+                    nl_end = j + 2 if (c == "\r" and j + 1 < n and s[j + 1] == "\n") else j + 1
+                    nq = _next_unescaped_q(q, nl_end)
+                    if nq < n:
+                        if _is_secret_opening_quote(q, nq, i):
+                            out.append(f"{q}[REDACTED]")
+                            pos = j
+                            closed = True
+                            break
+                        out.append(f"{q}[REDACTED]{q}")
+                        pos = nq + 1
+                        closed = True
+                        break
+                    if _has_key_from(nl_end):
+                        out.append(f"{q}[REDACTED]")
+                        pos = j
+                        closed = True
+                        break
+                    out.append(f"{q}[REDACTED]")
+                    pos = n
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                out.append(f"{q}[REDACTED]")
+                pos = n
+                break
+        else:
+            j = i
+            while j < n and (not s[j].isspace()) and s[j] not in "\"',;}&|":
+                if s[j] == "\\":
+                    k = j
+                    while k < n and s[k] == "\\":
+                        k += 1
+                    if k < n and s[k] in ('"', "'", "n", "r", "t"):
+                        break
+                    j = k
+                    continue
+                j += 1
+            if j > i:
+                out.append("[REDACTED]")
+            pos = j
+        m = _KV_SECRET_KEY_RE.search(s, pos)
+    if pos < n:
+        out.append(s[pos:])
+    return "".join(out)
+
+
+def redact_receipt_value(val, _depth=0, _json_depth=0):
     """递归脱敏 11 位大陆手机号、URL 凭据与常见 token / 密钥字符串。"""
     if _depth > 8:
         return "…"
     if isinstance(val, str):
-        s = _PHONE_RE.sub("1**********", val)
+        v = _make_json_line_validator(val)
+        s = _redact_json_strings(val, _depth, _json_depth, is_valid_json=v)
+        s = _PHONE_RE.sub("1**********", s)
         s = _URL_CRED_RE.sub(r"\1[REDACTED]\3", s)
         s = _TOKEN_PREFIX_RE.sub("[REDACTED]", s)
         s = _BEARER_RE.sub(r"\1[REDACTED]", s)
-        s = _KV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED]{m.group(3)}", s)
+        s = _redact_kv_secrets(s, is_valid_json=(v if s == val else None))
         return s
     if isinstance(val, dict):
         out = {}
@@ -227,12 +726,15 @@ def is_same_process_alive(pid, expected_lstart, *, expected_uid=None):
     return True
 
 
-def _open_regular_nofollow(path_obj):
+def _open_regular_nofollow(path_obj, *, require_single_link=False):
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(path_obj), flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, None
+        if require_single_link and st.st_nlink != 1:
             os.close(fd)
             return None, None
         return fd, st
@@ -241,22 +743,102 @@ def _open_regular_nofollow(path_obj):
         raise
 
 
-def _tail_text(path_obj, *, max_bytes=16000, max_chars=2500):
+def _read_exact(fd, nbytes):
+    chunks, left = [], int(nbytes)
+    while left > 0:
+        buf = os.read(fd, min(65536, left))
+        if not buf:
+            break
+        chunks.append(buf)
+        left -= len(buf)
+    return b"".join(chunks)
+
+
+_MAX_FULL_SCRUB_BYTES = 8 * 1024 * 1024
+
+
+def _run_dir_io_sig(rdir):
+    sig = []
+    for nm in ("receipt.json", "stdout.log", "stderr.log"):
+        try:
+            st = os.lstat(rdir / nm)
+            sig.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _ensure_dir_0700(path):
+    p = Path(path)
+    for anc in (p, *p.parents):
+        anc_s = str(anc)
+        if anc_s in ("", "/", *_MACOS_SYSTEM_SYMLINK_DIRS):
+            continue
+        if anc.is_symlink():
+            raise PermissionError(f"运行目录或其祖先目录禁止为软链接：{anc}")
+    p.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parent_s = str(p.parent)
+    pfd = None
     try:
-        fd, st = _open_regular_nofollow(path_obj)
+        if parent_s not in ("", "/", *_MACOS_SYSTEM_SYMLINK_DIRS):
+            try:
+                pfd = os.open(parent_s, flags)
+            except OSError as exc:
+                raise PermissionError(f"安全打开运行父目录失败：{p.parent} ({exc})") from exc
+            pst = os.fstat(pfd)
+            if not stat.S_ISDIR(pst.st_mode):
+                raise PermissionError(f"运行父目录非真实目录：{p.parent}")
+            dfd = os.open(p.name, flags, dir_fd=pfd)
+        else:
+            dfd = os.open(str(p), flags)
+        try:
+            st = os.fstat(dfd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                raise PermissionError(f"运行目录非当前用户拥有的真实目录：{p}")
+            if hasattr(os, "fchmod"):
+                os.fchmod(dfd, 0o700)
+            else:
+                os.chmod(p, 0o700)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        if isinstance(exc, PermissionError):
+            raise
+        raise PermissionError(f"安全打开运行目录失败：{p} ({exc})") from exc
+    finally:
+        if pfd is not None:
+            os.close(pfd)
+    return p
+
+
+def _read_and_redact_log_bytes(lp):
+    """安全读取并整段脱敏日志文件；>8MB 时不发布原始日志片段（消除一切截断边界泄漏）。"""
+    fd_l, st_l = _open_regular_nofollow(lp, require_single_link=True)
+    if fd_l is None:
+        return None
+    try:
+        sz = int(st_l.st_size)
+        if sz <= _MAX_FULL_SCRUB_BYTES:
+            raw_b = _read_exact(fd_l, sz)
+            return str(redact_receipt_value(raw_b.decode("utf-8", errors="replace")))
+        return f"[LOG OMITTED FOR REDACTION SAFETY: size={sz} bytes exceeds {_MAX_FULL_SCRUB_BYTES}B full-redaction limit; see redacted receipt.json]\n"
+    finally:
+        os.close(fd_l)
+
+
+def _tail_text(path_obj, *, max_bytes=16000, max_chars=2500):
+    del max_bytes  # 改为整段脱敏后再取尾部，消除按尾部字节切片导致的跨边界凭据泄漏。
+    try:
+        fd, st = _open_regular_nofollow(path_obj, require_single_link=True)
         if fd is None:
             return ""
         try:
-            if st.st_size > max_bytes:
-                os.lseek(fd, -max_bytes, os.SEEK_END)
-            chunks, left = [], max_bytes
-            while left > 0:
-                buf = os.read(fd, min(8192, left))
-                if not buf:
-                    break
-                chunks.append(buf)
-                left -= len(buf)
-            return b"".join(chunks).decode("utf-8", errors="replace")[-max_chars:]
+            sz = int(st.st_size)
+            if sz > _MAX_FULL_SCRUB_BYTES:
+                return f"[LOG OMITTED FOR REDACTION SAFETY: size={sz} bytes exceeds {_MAX_FULL_SCRUB_BYTES}B limit]"
+            raw = _read_exact(fd, sz)
+            return str(redact_receipt_value(raw.decode("utf-8", errors="replace")))[-max_chars:]
         finally:
             os.close(fd)
     except OSError:
@@ -265,7 +847,7 @@ def _tail_text(path_obj, *, max_bytes=16000, max_chars=2500):
 
 def _read_business_receipt(path_obj):
     try:
-        fd, st = _open_regular_nofollow(path_obj)
+        fd, st = _open_regular_nofollow(path_obj, require_single_link=True)
         if fd is None:
             return {}
         try:
@@ -312,6 +894,7 @@ class JobManager:
         self.resources, self.mailbox, self.roles, self.tools = resources, mailbox, roles, tools
         self.config_override, self.wall_clock, self.on_wake = config_override, wall_clock, on_wake
         self.root, self.runs_dir = jobs_root(self.base), job_runs_root(self.base)
+        self.unredacted_runs_dir = job_runs_unredacted_root(self.base)
         self.lock_path = self.base / "jobs.lock"
         self._mem_lock = threading.Lock()
         self._procs = {}                  # job_id -> Popen
@@ -337,6 +920,14 @@ class JobManager:
 
     def _job_run_dir(self, job_id):
         return self.runs_dir / job_id
+
+    def _live_job_run_dir(self, job):
+        raw = job.get("live_run_dir")
+        if isinstance(raw, str) and raw.strip():
+            return Path(raw)
+        if not job.get("strip_secrets", True):
+            return self.unredacted_runs_dir / job["id"]
+        return self.runs_dir / job["id"]
 
     def _iter_active_unlocked(self):
         if not self.root.is_dir():
@@ -379,8 +970,23 @@ class JobManager:
         return dst
 
     def _write_control_files(self, job, *, state, stop_new_dispatch, reason=""):
-        rdir = self._job_run_dir(job["id"])
-        rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rdir = self._live_job_run_dir(job)
+        _ensure_dir_0700(rdir.parent)
+        _ensure_dir_0700(rdir)
+        if not job.get("strip_secrets", True):
+            marker = rdir / ".unredacted"
+            if not marker.is_symlink() and not marker.exists():
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                try:
+                    fd = os.open(str(marker), flags, 0o600)
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        os.write(fd, b"1\n")
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
         now_ts = float(self.wall_clock())
         ctrl = {
             "job_id": job["id"],
@@ -393,6 +999,95 @@ class JobManager:
         atomic_json(rdir / "control.json", ctrl)
         if stop_new_dispatch:
             atomic_bytes(rdir / "DRAIN", f"{reason or 'draining'}\n".encode("utf-8"), mode=0o600)
+
+    def _publish_redacted_run_dir(self, live_rdir, pub_rdir, receipt):
+        """将隔离目录 job-runs-unredacted 中的未脱敏运行产物整段脱敏发布到公开目录 job-runs，并清理原目录。"""
+        _ensure_dir_0700(pub_rdir.parent)
+        _ensure_dir_0700(pub_rdir)
+        try:
+            atomic_json(pub_rdir / "receipt.json", redact_receipt_value(receipt or {}))
+            if live_rdir.is_dir() and not live_rdir.is_symlink():
+                for log_nm in ("stdout.log", "stderr.log"):
+                    lp = live_rdir / log_nm
+                    if not (lp.exists() or lp.is_symlink()):
+                        continue
+                    try:
+                        scrubbed = _read_and_redact_log_bytes(lp)
+                    except OSError:
+                        scrubbed = None
+                    if scrubbed is not None:
+                        atomic_bytes(pub_rdir / log_nm, scrubbed.encode("utf-8"), mode=0o600)
+        finally:
+            if live_rdir != pub_rdir and (live_rdir.exists() or live_rdir.is_symlink()):
+                if live_rdir.is_symlink():
+                    live_rdir.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(live_rdir, ignore_errors=True)
+
+    def _scrub_job_run_dir(self, rdir):
+        """对单个作业运行目录执行整段/安全边界脱敏：全部安全清理完毕、无未知文件且无硬链才移除 .unredacted。"""
+        allowed_names = {"control.json", "DRAIN", "stdout.log", "stderr.log", "receipt.json", ".unredacted"}
+        all_ok = True
+        try:
+            entries = list(rdir.iterdir())
+        except OSError:
+            return False
+        for entry in entries:
+            if entry.is_symlink() or entry.name not in allowed_names:
+                all_ok = False
+        for log_nm in ("stdout.log", "stderr.log"):
+            lp = rdir / log_nm
+            if not (lp.exists() or lp.is_symlink()):
+                continue
+            try:
+                scrubbed = _read_and_redact_log_bytes(lp)
+            except OSError:
+                all_ok = False
+                continue
+            if scrubbed is None:
+                all_ok = False
+                continue
+            atomic_bytes(lp, scrubbed.encode("utf-8"), mode=0o600)
+        rp = rdir / "receipt.json"
+        if rp.exists() or rp.is_symlink():
+            try:
+                fd_r, st_r = _open_regular_nofollow(rp, require_single_link=True)
+            except OSError:
+                fd_r = None
+            if fd_r is None:
+                all_ok = False
+            else:
+                try:
+                    sz_r = int(st_r.st_size)
+                    if sz_r <= MAX_RECEIPT_BYTES:
+                        raw_r = _read_exact(fd_r, sz_r)
+                        txt_r = raw_r.decode("utf-8", errors="replace")
+                        try:
+                            parsed_r = json.loads(txt_r) if txt_r.strip() else None
+                        except ValueError:
+                            parsed_r = None
+                        if isinstance(parsed_r, dict):
+                            atomic_json(rp, redact_receipt_value(parsed_r))
+                        elif txt_r:
+                            atomic_bytes(rp, str(redact_receipt_value(txt_r)).encode("utf-8"), mode=0o600)
+                    else:
+                        atomic_bytes(
+                            rp,
+                            f"[RECEIPT OMITTED FOR REDACTION SAFETY: size={sz_r} bytes exceeds {MAX_RECEIPT_BYTES}B limit]\n".encode("utf-8"),
+                            mode=0o600,
+                        )
+                except OSError:
+                    all_ok = False
+                finally:
+                    os.close(fd_r)
+        if all_ok:
+            marker = rdir / ".unredacted"
+            try:
+                if not marker.is_symlink():
+                    marker.unlink(missing_ok=True)
+            except OSError:
+                return False
+        return all_ok
 
     def _signal_job(self, job, sig):
         """安全发送信号：expected_lstart 必填防 PID 复用；adopted 进程绝不 killpg 防误杀同组。"""
@@ -434,6 +1129,7 @@ class JobManager:
             if self._kq_thread is not None and self._kq_thread.is_alive():
                 return True
             if self._stop_watch.is_set():
+                # 停机瞬间退出的作业不抢写终态（防与新实例 kqueue 接管竞态）；重启后 recover_on_startup 按 exited/unknown fail-closed 对账。
                 return False
             kq = r_fd = w_fd = None
             try:
@@ -569,6 +1265,7 @@ class JobManager:
         jid = f"j-{dt.datetime.fromtimestamp(now_ts, BEIJING).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}"
         full_cmd = [*command, *clean_args]
         rdir = self._job_run_dir(jid)
+        live_rdir = rdir if strip_secrets else (self.unredacted_runs_dir / jid)
         rec = {
             "id": jid,
             "owner_role": str(owner_role or "user"),
@@ -606,9 +1303,10 @@ class JobManager:
             "call_id": call_id,
             "outward": bool(outward or approval_id),
             "run_dir": str(rdir),
-            "control_file": str(rdir / "control.json"),
-            "drain_flag": str(rdir / "DRAIN"),
-            "receipt_file": str(rdir / "receipt.json"),
+            **({"live_run_dir": str(live_rdir)} if live_rdir != rdir else {}),
+            "control_file": str(live_rdir / "control.json"),
+            "drain_flag": str(live_rdir / "DRAIN"),
+            "receipt_file": str(live_rdir / "receipt.json"),
             "receipt": None,
             "callback_sent": False,
             **({"mutex_groups": mg, "mutex_mode": mm} if mg else {}),
@@ -681,6 +1379,7 @@ class JobManager:
         seq, short = next(_JOB_SEQ), uuid.uuid4().hex[:8]
         jid = f"j-{dt.datetime.fromtimestamp(now_ts, BEIJING).strftime('%Y%m%d-%H%M%S')}-{seq:04d}-{short}"
         rdir = self._job_run_dir(jid)
+        live_rdir = self.unredacted_runs_dir / jid
         rec = {
             "id": jid,
             "owner_role": str(owner_role or "user"),
@@ -717,9 +1416,10 @@ class JobManager:
             "approval_id": None,
             "call_id": None,
             "run_dir": str(rdir),
-            "control_file": str(rdir / "control.json"),
-            "drain_flag": str(rdir / "DRAIN"),
-            "receipt_file": str(rdir / "receipt.json"),
+            "live_run_dir": str(live_rdir),
+            "control_file": str(live_rdir / "control.json"),
+            "drain_flag": str(live_rdir / "DRAIN"),
+            "receipt_file": str(live_rdir / "receipt.json"),
             "receipt": None,
             "callback_sent": False,
             **({"mutex_groups": mg, "mutex_mode": mm} if mg else {}),
@@ -758,8 +1458,9 @@ class JobManager:
         return max(1, val)
 
     def _spawn_detached(self, job):
-        rdir = self._job_run_dir(job["id"])
-        rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rdir = self._live_job_run_dir(job)
+        _ensure_dir_0700(rdir.parent)
+        _ensure_dir_0700(rdir)
         out_p, err_p = rdir / "stdout.log", rdir / "stderr.log"
         self._write_control_files(job, state="running", stop_new_dispatch=False)
         sd_iso = fmt_bj(job["soft_deadline_at"], "%Y-%m-%dT%H:%M:%S+08:00") if job.get("soft_deadline_at") else ""
@@ -798,6 +1499,9 @@ class JobManager:
             with self._mem_lock:
                 self._procs.pop(job_id, None)
                 self._waiters.pop(job_id, None)
+            if self._stop_watch.is_set():
+                # 停机瞬间退出的作业不抢写终态（防与新实例 kqueue 接管竞态）；重启后 recover_on_startup 按 exited/unknown fail-closed 对账。
+                return
             try:
                 self._finalize_job_exit(job_id, returncode=rc)
             except Exception:
@@ -852,10 +1556,17 @@ class JobManager:
                     if lease_held and self.resources is not None:
                         self.resources.release(f"job:{jid}")
                     err_txt = f"启动后台作业失败：{exc}"
+                    rec_fail = self._build_receipt(job, status="failed", exit_status="spawn_failed", rc=127, now_ts=now_ts, extra_error=err_txt)
+                    live_fail = self._live_job_run_dir(job)
+                    if live_fail != self._job_run_dir(jid) and (live_fail.exists() or live_fail.is_symlink()):
+                        if live_fail.is_symlink():
+                            live_fail.unlink(missing_ok=True)
+                        else:
+                            shutil.rmtree(live_fail, ignore_errors=True)
                     upd = dict(
                         job, status="failed", exit_status="spawn_failed", returncode=127,
                         finished_at=now_ts, queue_reason="", callback_sent=False,
-                        receipt=self._build_receipt(job, status="failed", exit_status="spawn_failed", rc=127, now_ts=now_ts, extra_error=err_txt),
+                        receipt=rec_fail,
                     )
                     self._archive_unlocked(p, upd)
                     spawn_failed.append(upd)
@@ -911,11 +1622,14 @@ class JobManager:
         except OSError:
             pass
 
-    def _build_receipt(self, job, *, status, exit_status, rc, now_ts, extra_error=""):
-        rdir = self._job_run_dir(job["id"])
-        biz = _read_business_receipt(rdir / "receipt.json")
-        out_tail = redact_receipt_value(_tail_text(rdir / "stdout.log"))
-        err_tail = redact_receipt_value(_tail_text(rdir / "stderr.log"))
+    def _build_receipt(self, job, *, status, exit_status, rc, now_ts, extra_error="", pre_io=None):
+        rdir = self._live_job_run_dir(job)
+        if pre_io is not None and pre_io[0] == rdir:
+            _, _sig, biz, out_tail, err_tail = pre_io
+        else:
+            biz = _read_business_receipt(rdir / "receipt.json")
+            out_tail = _tail_text(rdir / "stdout.log")
+            err_tail = _tail_text(rdir / "stderr.log")
         started = job.get("started_at") or job.get("created") or now_ts
         dur = max(0.0, round(float(now_ts) - float(started), 2))
         rec = {
@@ -945,6 +1659,30 @@ class JobManager:
                 rec[k] = redact_receipt_value(biz[k])
         if extra_error:
             rec["error"] = redact_receipt_value(extra_error)
+        from .envelope import make_safe_envelope
+        if status == "done" and rc == 0 and not biz.get("error"):
+            env_status = "ok"
+        elif status == "timeout" or rc == 124:
+            env_status = "timeout"
+        elif status == "cancelled":
+            env_status = "blocked"
+        else:
+            env_status = "failed"
+        needs_owner = biz["needs_owner"] if type(biz.get("needs_owner")) is bool else bool(job.get("report_to") == "user")
+        needs_lead = (
+            biz["needs_lead"]
+            if type(biz.get("needs_lead")) is bool
+            else bool(env_status != "ok" or job.get("soft_deadline_triggered") or biz.get("stopped") or job.get("needs_lead"))
+        )
+        raw_sum = str(biz.get("summary") or extra_error or f"作业 {job['id']}（{job.get('tool_name') or 'cmd'}）结束：{exit_status}")
+        rec["envelope"] = make_safe_envelope(
+            status=env_status,
+            needs_lead=needs_lead,
+            needs_owner=needs_owner,
+            summary=redact_receipt_value(raw_sum)[:280] or f"作业 {job['id']} 结束",
+            refs=[str(job["id"]), f"{job.get('run_dir', '')}/receipt.json"],
+            fallback_summary=f"作业 {job['id']} 结束（{exit_status}）",
+        )
         return rec
 
     def _format_callback_letter(self, job, receipt):
@@ -981,6 +1719,26 @@ class JobManager:
             else:
                 return False
         receipt = job.get("receipt") or {}
+        env = receipt.get("envelope") if isinstance(receipt.get("envelope"), dict) else None
+        tgt_obj = self.roles.get_role(tgt) if self.roles is not None else None
+        if tgt_obj is not None and tgt_obj.get("lead"):
+            from .envelope import append_daily_event, classify_envelope_route
+            route = classify_envelope_route(env)
+            if route == "digest_only":
+                lead_dir = self.roles.role_files(tgt_obj)[0].parent
+                append_daily_event(
+                    self.base, lead_dir,
+                    source=f"job:{job.get('tool_name') or job['id']}",
+                    status=env["status"], summary=env["summary"], todo="无", refs=env.get("refs") or (),
+                    ts=float(self.wall_clock()),
+                )
+                logging.info("后台作业静默记账（未唤醒主理）：job=%s，status=%s", job["id"], env["status"])
+                return True
+            eff_lane = "fg" if route == "fg" else "bg"
+            eff_prio = "high" if route == "fg" else (job.get("priority") or None)
+        else:
+            eff_lane = None
+            eff_prio = job.get("priority") or None
         anchor = job.get("reply_anchor") if isinstance(job.get("reply_anchor"), dict) else {}
         ek = f"job-exit:{job['id']}"
         res = self.mailbox.enqueue(
@@ -990,9 +1748,11 @@ class JobManager:
             project=job.get("project"),
             title=job.get("title") or f"作业结束：{job['id']}",
             kind="job_result",
-            priority="high",
+            priority=eff_prio,
             report_to=job.get("report_to"),
             event_key=ek,
+            lane=eff_lane,
+            envelope=env,
             reply_chat_id=anchor.get("reply_chat_id") or "",
             reply_to=anchor.get("reply_to") or "",
             reply_in_thread=bool(anchor.get("reply_in_thread", True)),
@@ -1009,22 +1769,43 @@ class JobManager:
     def _finalize_job_exit(self, job_id, *, returncode=None, cancelled_reason="", force_status=None, hard_timeout=False):
         finalized_job = None
         try:
-            with self._mem_lock:
-                ov = self._pending_exit_override.pop(job_id, None)
-            if ov is not None:
-                ov_status, ov_reason, ov_hard = ov
-                force_status = force_status or ov_status
-                cancelled_reason = cancelled_reason or ov_reason
-                hard_timeout = hard_timeout or ov_hard
+            pre_io = None
+            job_hint = read_json(self._job_path(job_id))
+            if isinstance(job_hint, dict) and job_hint.get("status") not in TERMINAL_STATUSES:
+                hint_rdir = self._live_job_run_dir(job_hint)
+                hint_sig = _run_dir_io_sig(hint_rdir)
+                pre_io = (
+                    hint_rdir,
+                    hint_sig,
+                    _read_business_receipt(hint_rdir / "receipt.json"),
+                    _tail_text(hint_rdir / "stdout.log"),
+                    _tail_text(hint_rdir / "stderr.log"),
+                )
             with file_lock(self.lock_path, exclusive=True):
                 p = self._job_path(job_id)
                 job = read_json(p)
                 if not isinstance(job, dict) or job.get("status") in TERMINAL_STATUSES:
+                    with self._mem_lock:
+                        self._pending_exit_override.pop(job_id, None)
                     return None
+                with self._mem_lock:
+                    ov = self._pending_exit_override.pop(job_id, None)
+                if ov is not None:
+                    ov_status, ov_reason, ov_hard = ov
+                    force_status = force_status or ov_status
+                    cancelled_reason = cancelled_reason or ov_reason
+                    hard_timeout = hard_timeout or ov_hard
                 now_ts = float(self.wall_clock())
                 rc = returncode
+                live_rdir_cur = self._live_job_run_dir(job)
+                cur_sig = _run_dir_io_sig(live_rdir_cur)
+                fresh_pre_io = (
+                    (pre_io[0], None, pre_io[2], pre_io[3], pre_io[4])
+                    if (pre_io is not None and pre_io[0] == live_rdir_cur and pre_io[1] == cur_sig)
+                    else None
+                )
                 if rc is None and not cancelled_reason and not force_status:
-                    biz = _read_business_receipt(self._job_run_dir(job_id) / "receipt.json")
+                    biz = fresh_pre_io[2] if fresh_pre_io is not None else _read_business_receipt(live_rdir_cur / "receipt.json")
                     if type(biz.get("rc")) is int:
                         rc = biz["rc"]
                     elif type(biz.get("returncode")) is int:
@@ -1044,7 +1825,7 @@ class JobManager:
                     status, exit_status = "failed", f"exit_{rc}"
                 if hard_timeout:
                     job["hard_timeout_triggered"] = True
-                receipt = self._build_receipt(job, status=status, exit_status=exit_status, rc=rc, now_ts=now_ts, extra_error=cancelled_reason)
+                receipt = self._build_receipt(job, status=status, exit_status=exit_status, rc=rc, now_ts=now_ts, extra_error=cancelled_reason, pre_io=fresh_pre_io)
                 upd = dict(
                     job,
                     status=status,
@@ -1070,6 +1851,20 @@ class JobManager:
                 )
             except Exception:
                 logging.exception("联动标记关联审批单 unknown 失败（job=%s, apr=%s）", finalized_job["id"], finalized_job["approval_id"])
+        # 在释放 jobs.lock 之后整段脱敏并从隔离目录发布到 job-runs，避免长日志阻塞排他锁。
+        if not finalized_job.get("strip_secrets", True):
+            live_rdir = self._live_job_run_dir(finalized_job)
+            pub_rdir = self._job_run_dir(finalized_job["id"])
+            if live_rdir != pub_rdir:
+                try:
+                    self._publish_redacted_run_dir(live_rdir, pub_rdir, finalized_job.get("receipt"))
+                except Exception:
+                    logging.exception("发布脱敏作业运行产物失败（job=%s）", finalized_job["id"])
+            elif pub_rdir.is_dir() and not pub_rdir.is_symlink():
+                try:
+                    self._scrub_job_run_dir(pub_rdir)
+                except Exception:
+                    logging.exception("兼容脱敏作业运行产物失败（job=%s）", finalized_job["id"])
         if finalized_job.get("tool_name") and self.tools is not None:
             try:
                 rec = finalized_job["receipt"]
@@ -1237,7 +2032,18 @@ class JobManager:
                     time.sleep(0.05)
                 if is_same_process_alive(job.get("pid"), job.get("lstart") or ""):
                     self._signal_job(job, signal.SIGKILL)
-                self._finalize_job_exit(jid, returncode=None, cancelled_reason=hard_reason, force_status=hard_status, hard_timeout=True)
+                fin_res = self._finalize_job_exit(jid, returncode=None, cancelled_reason=hard_reason, force_status=hard_status, hard_timeout=True)
+                if fin_res is None and is_outward and job.get("approval_id") and self.tools is not None:
+                    cur_job = self.get(jid)
+                    if isinstance(cur_job, dict) and cur_job.get("status") == "unknown":
+                        try:
+                            self.tools.mark_approval_unknown(
+                                job["approval_id"],
+                                reason="对外后台托管作业脱离期间退出或硬超时中止，外部结果不明，请先对账再决定是否补发",
+                                job_id=jid,
+                            )
+                        except Exception:
+                            logging.exception("联动标记关联审批单 unknown 失败（job=%s, apr=%s）", jid, job["approval_id"])
                 continue
             with self._mem_lock:
                 has_inproc_waiter = jid in self._procs
@@ -1265,8 +2071,6 @@ class JobManager:
         return [copy.deepcopy(d) for d in (items[:limit] if limit else items)]
 
     def prune_runs(self, *, now=None):
-        if not self.runs_dir.is_dir():
-            return 0
         try:
             days = int(get_setting("jobs.retention_days", 7, path=self.config_override))
         except (TypeError, ValueError):
@@ -1275,16 +2079,19 @@ class JobManager:
         with file_lock(self.lock_path, exclusive=False):
             active_ids = {d["id"] for _, d in self._iter_active_unlocked() if d.get("status") in ACTIVE_STATUSES}
         removed = 0
-        for entry in list(self.runs_dir.iterdir()):
-            if entry.is_symlink() or not entry.is_dir() or entry.name in active_ids:
+        for root_dir in (self.runs_dir, self.unredacted_runs_dir):
+            if not root_dir.is_dir():
                 continue
-            try:
-                if entry.stat().st_mtime < cutoff:
-                    shutil.rmtree(entry, ignore_errors=True)
-                    if not entry.exists():
-                        removed += 1
-            except OSError:
-                continue
+            for entry in list(root_dir.iterdir()):
+                if entry.is_symlink() or not entry.is_dir() or entry.name in active_ids:
+                    continue
+                try:
+                    if entry.stat().st_mtime < cutoff:
+                        shutil.rmtree(entry, ignore_errors=True)
+                        if not entry.exists():
+                            removed += 1
+                except OSError:
+                    continue
         return removed
 
     def format_list(self, *, include_done=False, owner_role=None):

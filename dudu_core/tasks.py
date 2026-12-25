@@ -657,26 +657,88 @@ class TaskStore:
     def mark_stalled_requeue(self, task_id):
         return self._mutate(task_id, lambda t: t.update(status="queued", started_at=None, stall_count=int(t.get("stall_count") or 0) + 1, recovered=True))
 
+    def set_envelope(self, task_id, envelope, *, source="task_finish"):
+        from .envelope import validate_envelope
+        valid, err = validate_envelope(envelope)
+        if valid is None:
+            raise TaskError(f"任务回执信封无效：{err}")
+
+        def _apply(t):
+            if t.get("status") not in ACTIVE_STATUSES:
+                raise TaskError(f"任务 {task_id} 已处于终态（{t.get('status')}），拒绝覆写回执信封")
+            t["envelope"] = valid
+            t["envelope_source"] = str(source or "task_finish")
+
+        return self._mutate(task_id, _apply)
+
     def complete(self, task_id, result_text, *, session=None, git_info=None):
+        from .envelope import make_safe_envelope, validate_envelope
+
         def _apply(t):
             if t.get("status") == "cancelled":
                 return
             t.update(status="done", result=str(result_text or ""), error=None, session=session or t.get("session"), finished_at=float(self.clock()))
+            commit_refs = []
+            has_commits = False
             if isinstance(git_info, dict):
                 t.update(branch=git_info.get("branch") or t.get("branch"), commit=git_info.get("commit"),
                          commits=list(git_info.get("commits") or []), diff_stat=str(git_info.get("diff_stat") or ""))
+                has_commits = bool(git_info.get("commit") or git_info.get("commits"))
+                if has_commits:
+                    if git_info.get("branch"):
+                        commit_refs.append(str(git_info["branch"]))
+                    if git_info.get("commit"):
+                        commit_refs.append(str(git_info["commit"]))
+                    else:
+                        commit_refs.extend(str(c) for c in (git_info.get("commits") or ())[:5] if c)
+            existing_env, _err = validate_envelope(t.get("envelope"))
+            if existing_env is not None:
+                needs_lead_eff = bool(existing_env.get("needs_lead"))
+                if has_commits and not needs_lead_eff and not existing_env.get("needs_owner"):
+                    needs_lead_eff = True
+                t["envelope"] = make_safe_envelope(
+                    status=existing_env["status"],
+                    needs_lead=needs_lead_eff,
+                    needs_owner=existing_env["needs_owner"],
+                    summary=existing_env["summary"],
+                    refs=[*(existing_env.get("refs") or ()), *commit_refs],
+                )
+            else:
+                t["envelope"] = make_safe_envelope(
+                    status="ok",
+                    needs_lead=True,
+                    needs_owner=False,
+                    summary=f"任务 {t['id']} 未调用 dudu task finish，默认交主理复核",
+                    refs=[t["id"], *commit_refs],
+                )
+                t["envelope_source"] = "missing_finish_fallback"
         return self._mutate(task_id, _apply)
 
-    def fail(self, task_id, error_text, *, partial_result=None, git_info=None):
+    def fail(self, task_id, error_text, *, partial_result=None, git_info=None, envelope_status="failed"):
+        from .envelope import VALID_ENVELOPE_STATUSES, make_safe_envelope
+
         def _apply(t):
             if t.get("status") == "cancelled":
                 return
             t.update(status="failed", error=str(error_text or ""), finished_at=float(self.clock()))
             if partial_result is not None and str(partial_result).strip():
                 t["partial_result"] = str(partial_result).strip()
+            commit_refs = []
             if isinstance(git_info, dict):
                 t.update(branch=git_info.get("branch") or t.get("branch"), commit=git_info.get("commit"),
                          commits=list(git_info.get("commits") or []), diff_stat=str(git_info.get("diff_stat") or ""))
+                if git_info.get("commit"):
+                    commit_refs.append(str(git_info["commit"]))
+            eff_st = envelope_status if envelope_status in VALID_ENVELOPE_STATUSES else "failed"
+            t["envelope"] = make_safe_envelope(
+                status=eff_st,
+                needs_lead=True,
+                needs_owner=False,
+                summary=str(error_text or "任务执行失败")[:240],
+                refs=[t["id"], *commit_refs],
+                fallback_summary=f"任务 {t['id']} 执行失败",
+            )
+            t["envelope_source"] = "system_fail"
         return self._mutate(task_id, _apply)
 
     def cancel(self, task_id):

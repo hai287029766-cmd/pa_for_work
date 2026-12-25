@@ -182,10 +182,10 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
 
 def build_sbpl_profile(*, task_session, cwd, writable_roots=(), home, work, sock,
                        cfg=None, state_base=None, config_override=None, tool_state_dirs=(), allow_write_files=(),
-                       read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
+                       extra_write_deny=(), read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
     w_roots = () if read_only else ((list(writable_roots or ()) or ([cwd] if cwd else [])) if task_session else [p for p in (cwd, knowledge_dir(cfg), projects_dir(cfg)) if p])
     return sbpl(writable_roots=w_roots, extra_writable=[home, work], allow_read_exceptions=[home, work],
-                allow_write_files=allow_write_files, allow_unix_sockets=[sock], cfg=cfg, state_base=state_base,
+                allow_write_files=allow_write_files, extra_write_deny=extra_write_deny, allow_unix_sockets=[sock], cfg=cfg, state_base=state_base,
                 config_override=config_override, network=True, block_git=True, allow_dudu_bin=True,
                 tool_state_dirs=tool_state_dirs, read_only=read_only, read_allow_roots=read_allow_roots)
 
@@ -193,7 +193,7 @@ def build_sbpl_profile(*, task_session, cwd, writable_roots=(), home, work, sock
 def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, cwd=None, cfg=None,
         idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
-        state_base=None, config_override=None, dsh_home=None, clock=time.monotonic,
+        extra_write_deny=(), state_base=None, config_override=None, dsh_home=None, clock=time.monotonic,
         stop_event=None, cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
         read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
     rmodel, binary = resolve_model(model=model, cfg=cfg), resolve_binary(cfg)
@@ -257,7 +257,7 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
             argv = sandbox_wrap(_resolve_exec(argv), build_sbpl_profile(
                 task_session=task_session, cwd=cwd, writable_roots=writable_roots or (), home=home, work=work,
                 sock=sock, cfg=cfg, state_base=state_base, config_override=config_override, tool_state_dirs=tool_state_dirs,
-                allow_write_files=log_files, read_only=read_only, read_allow_roots=eff_read_allow,
+                allow_write_files=log_files, extra_write_deny=extra_write_deny, read_only=read_only, read_allow_roots=eff_read_allow,
             ))
         merged = {**(extra_env or {}), "DSH_HOME": str(home), "DUDU_SOCKET": str(sock),
                   "TMPDIR": str(tmp_dir), "TEMP": str(tmp_dir), "TMP": str(tmp_dir)}

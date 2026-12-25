@@ -236,7 +236,7 @@ class TestResourcesAndJobs(unittest.TestCase):
             {
                 "id": "cleanup-job",
                 "to": roles.get_lead()["name"],
-                "schedule": {"every_minutes": 10},
+                "schedule": {"every_minutes": 1},
                 "task": "重磁盘清理",
                 "wake": "always",
                 "mutex_groups": ["disk_heavy"],
@@ -248,7 +248,7 @@ class TestResourcesAndJobs(unittest.TestCase):
             {
                 "id": "skip-job",
                 "to": roles.get_lead()["name"],
-                "schedule": {"every_minutes": 10},
+                "schedule": {"every_minutes": 1},
                 "task": "忙时跳过",
                 "wake": "always",
                 "mutex_groups": ["disk_heavy"],
@@ -259,6 +259,9 @@ class TestResourcesAndJobs(unittest.TestCase):
         rm.set_enabled("all", True)
         rc.try_acquire("job:batch", ["disk_heavy"], mode="shared", label="sampling")
 
+        # 新例行首扫仅初始化时间基线（不误报错过 30 分钟补跑窗口），随后推进到下一周期再触发
+        rm.step(now=self.clock())
+        self.clock.advance(600)
         # 初次触发：两项都因互斥被拦，0 次 LLM 唤醒
         rm.step(now=self.clock())
         self.assertEqual(mb.list_letters(roles.get_lead()["name"], statuses=("queued",)), [])
@@ -385,12 +388,14 @@ class TestResourcesAndJobs(unittest.TestCase):
             self.assertNotIn("sk-abcdefghijklmnopqrstuvwx", done["receipt"]["summary"])
             self.assertIn("1**********", done["receipt"]["summary"])
 
-            # 退出后锁已释放且收到 1 封 Tier-1 job_result 回调信件
+            # 退出后锁已释放且收到 1 封默认 tier=3（60s 后提权 tier=1）的 job_result 回调信件
+            from dudu_core.mailbox import effective_letter_tier
             self.assertEqual(rc.snapshot(now=self.clock())["groups"], [])
             letters = mb.list_letters(lead_name, statuses=("queued",))
             self.assertEqual(len(letters), 1)
             self.assertEqual(letters[0]["kind"], "job_result")
-            self.assertEqual(_letter_tier(letters[0], lead_name=lead_name), 1)
+            self.assertEqual(_letter_tier(letters[0], lead_name=lead_name), 3)
+            self.assertEqual(effective_letter_tier(letters[0], lead_name=lead_name, now=letters[0]["created"] + 61, aging_promote_seconds=60), 1)
         finally:
             jm.stop_watchers()
 
@@ -450,8 +455,14 @@ class TestResourcesAndJobs(unittest.TestCase):
             _, st2 = k2.routines.list_routines()
             self.assertEqual(st2["disk-cleanup"]["phase"], "done")
             kinds = [lt["kind"] for lt in k2.mailbox.list_letters(lead_name, statuses=("queued",))]
-            self.assertIn("job_result", kinds)
             self.assertIn("routine", kinds)
+            # 脱离期间退出无明确退出码（status=exited, rc=None）按 fail-closed 记为 failed/needs_lead=true 并入主理信箱
+            done_j = k2.jobs.get(job["id"])
+            self.assertEqual(done_j["status"], "exited")
+            self.assertEqual(done_j["receipt"]["envelope"]["status"], "failed")
+            self.assertTrue(done_j["receipt"]["envelope"]["needs_lead"])
+            self.assertFalse(done_j["receipt"]["envelope"]["needs_owner"])
+            self.assertIn("job_result", kinds)
         finally:
             if is_same_process_alive(pid, lstart):
                 os.kill(pid, signal.SIGTERM)
@@ -697,7 +708,7 @@ class TestResourcesAndJobs(unittest.TestCase):
             k.routines.install_data([{
                 "id": "deferred-cmd",
                 "to": lead_name,
-                "schedule": {"every_minutes": 10},
+                "schedule": {"every_minutes": 1},
                 "task": "延迟测试",
                 "wake": "always",
                 "command": [sys.executable, "-c", "print('ran')"],

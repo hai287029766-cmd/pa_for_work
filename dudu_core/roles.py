@@ -213,6 +213,21 @@ class RoleStore:
             if (sess_val and isinstance(raw_fps, dict))
             else {}
         )
+        bg_ratio = row.get("bg_context_ratio")
+        bg_sess_val = row["bg_session"].strip() if isinstance(row.get("bg_session"), str) and row["bg_session"].strip() else None
+        raw_bg_ct = row.get("bg_session_cache_tokens")
+        bg_sess_ct = raw_bg_ct if (bg_sess_val and type(raw_bg_ct) is int and raw_bg_ct >= 0) else 0
+        raw_bg_fps = row.get("bg_session_doc_fingerprints")
+        bg_sess_fps = (
+            {
+                str(k): [int(v[0]), int(v[1])]
+                for k, v in raw_bg_fps.items()
+                if isinstance(k, str) and isinstance(v, (list, tuple)) and len(v) == 2
+                and type(v[0]) is int and type(v[1]) is int
+            }
+            if (bg_sess_val and isinstance(raw_bg_fps, dict))
+            else {}
+        )
         return {
             "name": name, "aliases": self._normalize_aliases(row.get("aliases"), role_name=name),
             "lead": bool(row.get("lead", False)), "backend": _validate_backend(row.get("backend") or "claude"),
@@ -227,6 +242,12 @@ class RoleStore:
             "context_ratio": ratio if (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1.5) else None,
             "session_cache_tokens": sess_ct,
             "session_doc_fingerprints": sess_fps,
+            "bg_session": bg_sess_val,
+            "bg_generation": row["bg_generation"] if type(row.get("bg_generation")) is int and row["bg_generation"] >= 0 else 0,
+            "bg_session_rounds": row["bg_session_rounds"] if type(row.get("bg_session_rounds")) is int and row["bg_session_rounds"] >= 0 else 0,
+            "bg_context_ratio": bg_ratio if (isinstance(bg_ratio, (int, float)) and not isinstance(bg_ratio, bool) and 0 <= bg_ratio <= 1.5) else None,
+            "bg_session_cache_tokens": bg_sess_ct,
+            "bg_session_doc_fingerprints": bg_sess_fps,
             "created_at": float(cat) if isinstance(cat, (int, float)) and not isinstance(cat, bool) else None,
             "read_only": bool(row.get("read_only", False)),
         }
@@ -375,7 +396,12 @@ class RoleStore:
             if b_changed:
                 if not explicit_model:
                     upd["model"] = ""
-                upd.update(session=None, session_rounds=0, context_ratio=None, generation=cur["generation"] + 1)
+                upd.update(
+                    session=None, session_rounds=0, context_ratio=None, generation=cur["generation"] + 1,
+                    session_cache_tokens=0, session_doc_fingerprints={},
+                    bg_session=None, bg_session_rounds=0, bg_context_ratio=None, bg_generation=cur["bg_generation"] + 1,
+                    bg_session_cache_tokens=0, bg_session_doc_fingerprints={},
+                )
             rows[idx] = norm = self._normalize_row(upd, cfg)
             self._check_alias_conflicts(rows, cand_name=norm["name"], cand_aliases=norm["aliases"], exclude_idx=idx)
             self._save_rows_unlocked(rows)
@@ -387,43 +413,60 @@ class RoleStore:
             raise RoleError("用法：/切换 <claude|gemini|codex>")
         return self.set_role(self.get_lead()["name"], backend=backend.strip().lower())
 
-    def switch_fallback(self, name, *, expected_backend, expected_generation, new_backend):
+    def switch_fallback(self, name, *, expected_backend, expected_generation, new_backend, lane="fg"):
         cfg, nb = self._cfg(), _validate_backend(new_backend)
+        gen_key = "bg_generation" if lane == "bg" else "generation"
         with file_lock(self.lock_path, exclusive=True):
             rows = self._load_rows_unlocked()
             if (idx := self._find_idx(rows, name)) is None:
                 return None, False
             cur = self._normalize_row(rows[idx], cfg)
-            if cur["backend"] != expected_backend or cur["generation"] != expected_generation:
+            if cur["backend"] != expected_backend or cur[gen_key] != expected_generation:
                 return copy.deepcopy(cur), False
-            rows[idx] = norm = self._normalize_row(dict(cur, backend=nb, model="", session=None, session_rounds=0, context_ratio=None, generation=cur["generation"] + 1), cfg)
+            rows[idx] = norm = self._normalize_row(dict(
+                cur, backend=nb, model="",
+                session=None, session_rounds=0, context_ratio=None, session_cache_tokens=0, session_doc_fingerprints={},
+                generation=cur["generation"] + 1,
+                bg_session=None, bg_session_rounds=0, bg_context_ratio=None, bg_session_cache_tokens=0, bg_session_doc_fingerprints={},
+                bg_generation=cur["bg_generation"] + 1,
+            ), cfg)
             self._save_rows_unlocked(rows)
             return copy.deepcopy(norm), True
 
-    def update_session(self, name, *, expected_backend, expected_generation, session, session_rounds=0, context_ratio=None, bump_generation=False, session_cache_tokens=None, session_doc_fingerprints=None):
+    def update_session(self, name, *, expected_backend, expected_generation, session, session_rounds=0, context_ratio=None, bump_generation=False, session_cache_tokens=None, session_doc_fingerprints=None, lane="fg"):
         cfg = self._cfg()
         if session is not None and (not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,179}", session)):
             session = None
+        is_bg = (lane == "bg")
+        p_sess = "bg_session" if is_bg else "session"
+        p_rounds = "bg_session_rounds" if is_bg else "session_rounds"
+        p_ratio = "bg_context_ratio" if is_bg else "context_ratio"
+        p_ct = "bg_session_cache_tokens" if is_bg else "session_cache_tokens"
+        p_fps = "bg_session_doc_fingerprints" if is_bg else "session_doc_fingerprints"
+        p_gen = "bg_generation" if is_bg else "generation"
         with file_lock(self.lock_path, exclusive=True):
             rows = self._load_rows_unlocked()
             if (idx := self._find_idx(rows, name)) is None:
                 return False
             cur = self._normalize_row(rows[idx], cfg)
-            if cur["backend"] != expected_backend or cur["generation"] != expected_generation:
+            if cur["backend"] != expected_backend or cur[p_gen] != expected_generation:
                 return False
             if session is None:
                 new_ct, new_fps = 0, {}
-            elif session != cur.get("session"):
+            elif session != cur.get(p_sess):
                 new_ct = int(session_cache_tokens) if (type(session_cache_tokens) is int and session_cache_tokens >= 0) else 0
                 new_fps = session_doc_fingerprints if isinstance(session_doc_fingerprints, dict) else {}
             else:
-                new_ct = int(session_cache_tokens) if (type(session_cache_tokens) is int and session_cache_tokens >= 0) else int(cur.get("session_cache_tokens") or 0)
-                new_fps = session_doc_fingerprints if isinstance(session_doc_fingerprints, dict) else dict(cur.get("session_doc_fingerprints") or {})
-            rows[idx] = self._normalize_row(dict(
-                cur, session=session, session_rounds=max(0, int(session_rounds)), context_ratio=context_ratio,
-                session_cache_tokens=new_ct, session_doc_fingerprints=new_fps,
-                generation=cur["generation"] + (1 if bump_generation else 0),
-            ), cfg)
+                new_ct = int(session_cache_tokens) if (type(session_cache_tokens) is int and session_cache_tokens >= 0) else int(cur.get(p_ct) or 0)
+                new_fps = session_doc_fingerprints if isinstance(session_doc_fingerprints, dict) else dict(cur.get(p_fps) or {})
+            upd = dict(cur)
+            upd[p_sess] = session
+            upd[p_rounds] = max(0, int(session_rounds))
+            upd[p_ratio] = context_ratio
+            upd[p_ct] = new_ct
+            upd[p_fps] = new_fps
+            upd[p_gen] = cur[p_gen] + (1 if bump_generation else 0)
+            rows[idx] = self._normalize_row(upd, cfg)
             self._save_rows_unlocked(rows)
             return True
 

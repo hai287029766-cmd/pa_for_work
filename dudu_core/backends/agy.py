@@ -1,5 +1,6 @@
 """Antigravity (agy) 底座适配（主理与部门默认 --dangerously-skip-permissions + permissions.deny 护栏；一次性任务会话强制 --sandbox）。"""
 import json
+import logging
 import os
 import re
 import stat
@@ -10,11 +11,33 @@ from pathlib import Path
 
 from ..config import get_setting, knowledge_dir, projects_dir
 from ..paths import BIN_DIR, ROOT, has_forbidden_char, socket_path
-from ..permissions import _is_safe_owned_dir, absolute, agy_settings_payload, filter_safe_tool_paths, is_ancestor, is_under, protected_paths, resolved, safe_task_read_path, task_read_boundary
-from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
+from ..permissions import (
+    SANDBOX_EXEC, _SESSION_UUID_RE, _dir_has_symlink, _is_safe_owned_dir, absolute,
+    agy_extra_write_guard_sbpl, agy_settings_payload, filter_safe_tool_paths, is_ancestor,
+    is_under, protected_paths, resolved, safe_task_read_path, sandbox_wrap, task_read_boundary,
+)
+from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
-_DUDU_TOOL_ARG_RE = r"(?:'[^'\x00-\x1f\x7f]*'|[A-Za-z0-9_./:@%+,-][A-Za-z0-9_./:@%+=,-]*)"
+_DUDU_UNSAFE_QUOTED_CHARS = "\u0080-\u009f\u2028\u2029"
+_DUDU_SAFE_NON_ASCII = (
+    "\u00a1-\u00ac"
+    "\u00ae-\u167f"
+    "\u1681-\u180d"
+    "\u180f-\u1fff"
+    "\u2010-\u2027"
+    "\u2030-\u205e"
+    "\u2070-\u2fff"
+    "\u3001-\ud7ff"
+    "\ue000-\ufefe"
+    "\uff00-\uffef"
+    "\U00010000-\U0010fffd"
+)
+_DUDU_TOOL_ARG_RE = (
+    f"(?:'[^'\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}]*'"
+    f'|"[^"$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}]*"'
+    f"|[A-Za-z0-9_./:@%+,{_DUDU_SAFE_NON_ASCII}-][A-Za-z0-9_./:@%+=,{_DUDU_SAFE_NON_ASCII}-]*)"
+)
 
 NO_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
@@ -112,14 +135,40 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
             parsed = agy_result(json.loads(raw))
         except ValueError:
             pass
+    frames = list(stream_objects(stdout or ""))
     if parsed is None:
-        for f in stream_objects(stdout or ""):
+        for f in frames:
             if cand := agy_result(f):
                 parsed = cand
     actual_s = (parsed.get("conversation_id") if isinstance(parsed, dict) else None) or next(
-        (f["conversation_id"].strip() for f in stream_objects(stdout or "") if isinstance(f.get("conversation_id"), str) and f["conversation_id"].strip()), session,
+        (f["conversation_id"].strip() for f in frames if isinstance(f.get("conversation_id"), str) and f["conversation_id"].strip()), session,
     )
     usage = extract_usage(parsed.get("usage") if isinstance(parsed, dict) else None)
+    last_step_usage = None
+    perm_notes = []
+    for f in frames:
+        if f.get("event") == "step_update" and isinstance(su := f.get("step_update"), dict):
+            if isinstance(su.get("usage"), dict):
+                su_ext = extract_usage(su["usage"])
+                if type(su_ext.get("cache_tokens")) is int and su_ext["cache_tokens"] >= 0:
+                    if last_step_usage is None or su.get("step_type") != "tool" or su_ext["cache_tokens"] > 0:
+                        last_step_usage = su_ext
+            if su.get("step_type") == "tool" and su.get("state") == "ERROR":
+                err_blob = "\n".join(str(x) for x in (su.get("error"), su.get("output"), su.get("result"), su.get("message")) if x)
+                if err_blob and _PERMISSION_DENIED_RE.search(err_blob):
+                    tn = str(su.get("tool_name") or "tool")
+                    ti = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    tparams = ti.get("parameters") if isinstance(ti.get("parameters"), dict) else {}
+                    target = str(tparams.get("Path") or "")[:180]
+                    perm_notes.append(f"{tn}:{target}" if target else tn)
+    if last_step_usage is not None:
+        usage["step_cache_tokens"] = last_step_usage["cache_tokens"]
+        usage["step_window_tokens"] = (last_step_usage.get("input_tokens") or 0) + last_step_usage["cache_tokens"]
+    if isinstance(parsed, dict) and isinstance(parsed.get("denied_actions"), list) and parsed["denied_actions"]:
+        for item in parsed["denied_actions"][:5]:
+            perm_notes.append(str(item.get("action") or item.get("display_name") or item)[:120] if isinstance(item, dict) else str(item)[:120])
+    if perm_notes:
+        logging.info("沙箱或权限拦截（agy）：model=%s，session=%s，数量=%d，详情=%s", model, actual_s or "-", len(perm_notes), " | ".join(perm_notes[:5]))
     if returncode in (STEP_BUDGET_EXIT_CODE, SOFT_TIMEOUT_EXIT_CODE):
         partial = ""
         if isinstance(parsed, dict) and isinstance(parsed.get("response"), str) and parsed["response"].strip():
@@ -227,7 +276,7 @@ def _task_skill_read_roots(home=None):
 def run(prompt, *, backend="claude", model=None, effort="high", session=None, cwd=None, cfg=None,
         idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
-        state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
+        extra_write_deny=(), state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
         max_tool_steps=None, soft_timeout=None):
     eff_in = str(effort or "").strip().lower() or "high"
@@ -239,7 +288,17 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
     s_reads = filter_safe_tool_paths(tool_read_dirs, write_protected=w_den, read_protected=r_den)
     s_states = filter_safe_tool_paths(tool_state_dirs, write_protected=w_den, read_protected=r_den)
 
-    payload = agy_settings_payload(cfg, state_base=state_base, config_override=config_override)
+    valid_brain_sess = (
+        session.strip()
+        if (task_session and isinstance(session, str) and _SESSION_UUID_RE.fullmatch(session.strip()))
+        else None
+    )
+    payload = agy_settings_payload(
+        cfg, state_base=state_base, config_override=config_override,
+        lead_state_readonly=bool(lead and not task_session),
+        agy_brain_session=valid_brain_sess,
+        extra_write_deny=extra_write_deny,
+    )
     if task_session:
         r_den, r_den_strict, blocked_exact, kb_roots, runtime_blocked = task_read_boundary(
             cfg, r_den=r_den, state_base=state_base, config_override=config_override,
@@ -356,11 +415,25 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         ro_safe = [str(p) for p in ro_pruned]
 
         dudu_pats = [
-            f"^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {_DUDU_TOOL_ARG_RE})*)$"
+            f"^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {_DUDU_TOOL_ARG_RE})*$"
             for p in absolute([BIN_DIR / "dudu"])
         ]
+        brain_ro_allows = []
+        if valid_brain_sess:
+            home_gem = Path.home() / ".gemini"
+            home_cli = home_gem / "antigravity-cli"
+            home_brain = home_cli / "brain"
+            sess_brain = home_brain / valid_brain_sess
+            if (
+                not home_gem.is_symlink() and _is_safe_owned_dir(home_gem)
+                and not home_cli.is_symlink() and _is_safe_owned_dir(home_cli)
+                and not home_brain.is_symlink() and _is_safe_owned_dir(home_brain)
+                and sess_brain.is_dir() and not sess_brain.is_symlink() and _is_safe_owned_dir(sess_brain)
+                and not _dir_has_symlink(sess_brain)
+            ):
+                brain_ro_allows = absolute([sess_brain])
         allow_rules = [
-            *(f"read_file({p})" for p in absolute(ro_safe)),
+            *(f"read_file({p})" for p in absolute([*ro_safe, *brain_ro_allows])),
             *(f"{op}({p})" for p in absolute(safe_w) for op in ("write_file", "edit_file")),
             *(f"{op}(regex:{pat})" for pat in dudu_pats for op in ("command", "unsandboxed")),
         ]
@@ -371,7 +444,40 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
     else:
         raw_dirs = [*([cwd] if cwd else ()), *add_dirs, knowledge_dir(cfg), projects_dir(cfg), *s_reads, *s_states]
         dirs = [d for d in raw_dirs if d and not is_under(resolved(d), r_den)]
-    use_sb = True if task_session else bool(get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg) or get_setting("agy.sandbox", False, config=cfg))
+    want_cfg_sb = bool(
+        get_setting("agy.sandbox_lead" if lead else "agy.sandbox_departments", False, config=cfg)
+        or get_setting("agy.sandbox", False, config=cfg)
+    )
+    eff_cwd = cwd
+    if want_cfg_sb and not task_session and extra_write_deny:
+        # 显式启用 agy.sandbox_lead 时保留内层 --sandbox（不放开子命令读 OAuth token），并剔除被拒文件的祖先目录防止终端写权限穿透。
+        use_outer_bg_sb = False
+        use_sb = True
+        payload["enableTerminalSandbox"] = True
+        ew_abs = absolute([x for x in extra_write_deny if x])
+        safe_bg_dirs = [d for d in dirs if not is_ancestor(resolved(d), ew_abs)]
+        if cwd:
+            sc = Path(cwd) / "scratch"
+            if not sc.is_symlink():
+                try:
+                    sc.mkdir(mode=0o700, exist_ok=True)
+                except OSError:
+                    pass
+                if sc.is_dir() and not sc.is_symlink() and _is_safe_owned_dir(sc):
+                    eff_cwd = sc
+                    safe_bg_dirs.append(str(resolved(sc)))
+        dirs = list(dict.fromkeys(safe_bg_dirs))
+        payload["permissions"]["allow"] = list(dict.fromkeys([
+            *(payload["permissions"].get("allow") or ()),
+            *(f"read_file({p})" for p in absolute([d for d in (knowledge_dir(cfg), cwd) if d])),
+        ]))
+    else:
+        use_outer_bg_sb = bool(not task_session and extra_write_deny and Path(SANDBOX_EXEC).is_file())
+        if use_outer_bg_sb:
+            use_sb = False
+            payload["enableTerminalSandbox"] = False
+        else:
+            use_sb = True if task_session else want_cfg_sb
     merged = {"DUDU_SOCKET": str(socket_path(state_base)), **(extra_env or {}), **({"DUDU_NO_LOCAL_TOOLS": "1"} if task_session else {})}
     env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
     with tempfile.TemporaryDirectory(prefix="dudu-agy-cfg-") as cdir:
@@ -379,7 +485,22 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         sp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         os.chmod(sp, 0o600)
         argv = build_argv(binary, prompt, model=rmodel, effort=eff, session=session, add_dirs=dirs, settings_path=sp, use_sandbox=use_sb)
-        return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
+        if use_outer_bg_sb:
+            log_files = [Path(stdout_log), Path(stdout_log).parent / "stderr.log"] if stdout_log else ()
+            guard_prof = agy_extra_write_guard_sbpl(
+                cfg,
+                state_base=state_base,
+                config_override=config_override,
+                extra_write_deny=extra_write_deny,
+                lead_state_readonly=bool(lead and not task_session),
+                full_workspace_sandbox=False,
+                writable_roots=(),
+                allow_write_files=log_files,
+                allow_unix_sockets=(socket_path(state_base),),
+                agy_binary=binary,
+            )
+            argv = sandbox_wrap(_resolve_exec(argv), guard_prof)
+        return exec_backend(argv, env=env, cwd=eff_cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, clock=clock, stop_event=stop_event,
                             cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
                             max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

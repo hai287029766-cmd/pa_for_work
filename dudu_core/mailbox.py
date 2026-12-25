@@ -3,6 +3,7 @@ import copy
 import datetime as dt
 import itertools
 import json
+import logging
 import math
 import re
 import time
@@ -18,22 +19,38 @@ _VALID_PRIORITIES = frozenset({"", "high", "normal", "low"})
 _PURE_INTERNAL_RECEIPT_KINDS = frozenset({"task_summary", "result", "job_result", "tool_result"})
 
 
+def eff_lead_lane(letter):
+    """主理双道归属（纯结构化字段）：显式 lane > user/needs_owner=fg > 其余=bg。"""
+    ln = letter.get("lane")
+    if ln in ("fg", "bg"):
+        return ln
+    if letter.get("from") == "user":
+        return "fg"
+    env = letter.get("envelope")
+    if isinstance(env, dict) and env.get("needs_owner") is True:
+        return "fg"
+    return "bg"
+
+
 def _letter_tier(letter, lead_name="主理"):
-    """4 级队列优先级：0=user直发 > 1=主理/高优/审批回执/面向user交付 > 2=常规部门协作 > 3=system汇总/routine/notice/low。"""
+    """4 级队列优先级：0=user直发 > 1=主理/高优/审批回执/面向user交付/needs_owner > 2=常规部门协作 > 3=system汇总/job_result/routine/notice/low。"""
     if letter.get("from") == "user":
         return 0
     prio = str(letter.get("priority") or "").strip().lower()
     kind = str(letter.get("kind") or "task")
     src = str(letter.get("from") or "")
+    env = letter.get("envelope")
+    env_owner = isinstance(env, dict) and env.get("needs_owner") is True
     if (
         prio == "high"
+        or env_owner
         or bool(letter.get("from_lead"))
         or (lead_name and src == lead_name)
-        or kind in ("tool_result", "job_result")
-        or (kind in ("result", "task_summary") and letter.get("report_to") == "user")
+        or kind == "tool_result"
+        or (kind in ("result", "task_summary", "job_result") and letter.get("report_to") == "user")
     ):
         return 1
-    if prio != "low" and src not in ("system", "routine") and kind not in ("routine", "task_summary", "notice"):
+    if prio != "low" and src not in ("system", "routine") and kind not in ("routine", "task_summary", "job_result", "notice"):
         return 2
     return 3
 
@@ -88,6 +105,12 @@ def _eff_reply_target(letter, lead_name="主理"):
         return None
     return lead_name if rt in ("system", "routine") else str(rt)
 EVENTS_RETENTION_SECONDS = 7 * 86400.0
+
+
+def _running_lane(d):
+    if d.get("status") == "running" and d.get("claimed_lane") in ("fg", "bg"):
+        return d.get("claimed_lane")
+    return eff_lead_lane(d)
 
 
 class Mailbox:
@@ -179,7 +202,7 @@ class Mailbox:
                 reply_chat_id=None, reply_to=None, reply_in_thread=False, is_team=False,
                 is_social=False, hide_signature=False, social_policy=None,
                 channel_tag=None, origin_query=None, origin_created=None,
-                priority=None, supersede_key=None, from_lead=False):
+                priority=None, supersede_key=None, from_lead=False, lane=None, envelope=None):
         trole, now, seq, short = normalize_role_name(to_role), float(self.clock()), next(_SEQ), uuid.uuid4().hex[:8]
         prio = str(priority or "").strip().lower()
         if prio not in _VALID_PRIORITIES:
@@ -218,6 +241,8 @@ class Mailbox:
             **({"origin_created": orig_ts} if orig_ts is not None else {}),
             **({"source_message_id": str(source_message_id)} if source_message_id else {}),
             **({"event_key": str(event_key)} if event_key else {}),
+            **({"lane": lane} if lane in ("fg", "bg") else {}),
+            **({"envelope": copy.deepcopy(envelope)} if isinstance(envelope, dict) else {}),
         }
         with file_lock(self.lock_path, exclusive=True):
             if event_key:
@@ -247,6 +272,7 @@ class Mailbox:
                         and not (old_l.get("attachments") or ())
                         and not (letter.get("attachments") or ())
                         and _anchor_key(old_l) == new_anchor
+                        and eff_lead_lane(old_l) == eff_lead_lane(letter)
                         and new_rank >= _prank.get(str(old_l.get("priority") or "normal"), 1)
                     ):
                         upd_old = dict(
@@ -299,9 +325,12 @@ class Mailbox:
             _, data = self._find_unlocked(role_name, letter_id, include_done=True)
             return copy.deepcopy(data) if data else None
 
-    def role_snapshot(self, role_name, *, lead_name="主理", aging_promote_seconds=60):
+    def role_snapshot(self, role_name, *, lead_name="主理", aging_promote_seconds=60, lane=None):
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name)
+        eff_lane = lane if lane in ("fg", "bg") else None
+        if eff_lane is not None:
+            items = [(p, d) for p, d in items if _running_lane(d) == eff_lane]
         now_ts = float(self.clock())
         running = next((copy.deepcopy(d) for _, d in items if d.get("status") == "running" and not d.get("bundled_into")), None)
         queued = sorted(
@@ -311,7 +340,7 @@ class Mailbox:
         return running, [copy.deepcopy(d) for _, d in queued]
 
     def peek_batch_wait(self, role_name, *, lead_name="主理", now=None, aging_promote_seconds=60,
-                        coalesce_seconds=15, max_letters=6):
+                        coalesce_seconds=15, max_letters=6, lane=None):
         """判断角色队首是否为未满短窗的低优先级内部信；返回仍需等待的秒数（None 表示可立即领取）。"""
         coal_s = float(coalesce_seconds or 0.0)
         if coal_s <= 0.0:
@@ -323,11 +352,12 @@ class Mailbox:
         aging_s = int(aging_promote_seconds or 0)
         with file_lock(self.lock_path, exclusive=False):
             items = self._iter_active_unlocked(role_name)
-        running = [d for _, d in items if d.get("status") == "running"]
+        eff_lane = lane if lane in ("fg", "bg") else None
+        running = [d for _, d in items if d.get("status") == "running" and (eff_lane is None or _running_lane(d) == eff_lane)]
         if running:
             return None
         queued = sorted(
-            ((p, d) for p, d in items if d.get("status") == "queued"),
+            ((p, d) for p, d in items if d.get("status") == "queued" and (eff_lane is None or eff_lead_lane(d) == eff_lane)),
             key=lambda x: self._priority_key(x, lead_name=lead_name, now=now_ts, aging_promote_seconds=aging_s),
         )
         if not queued:
@@ -363,17 +393,20 @@ class Mailbox:
 
     def claim_next_batch(self, role_name, run_id=None, *, max_letters=6, max_chars=15000,
                          lead_name="主理", is_lead=False, allow_parallel_social=False,
-                         aging_promote_seconds=60, relaxed_internal=False):
+                         aging_promote_seconds=60, relaxed_internal=False, lane=None,
+                         claimed_lane=None):
         lim_n = max(1, int(max_letters or 1))
         lim_c = max(0, int(max_chars or 0))
+        eff_lane = lane if lane in ("fg", "bg") else None
+        eff_claimed = claimed_lane if claimed_lane in ("fg", "bg") else None
         with file_lock(self.lock_path, exclusive=True):
             now = float(self.clock())
             items = self._iter_active_unlocked(role_name)
-            running = [d for _, d in items if d.get("status") == "running"]
+            running = [d for _, d in items if d.get("status") == "running" and (eff_lane is None or _running_lane(d) == eff_lane)]
             if running and not (allow_parallel_social and all(d.get("is_social") for d in running)):
                 return None
             queued = sorted(
-                ((p, d) for p, d in items if d.get("status") == "queued" and (not running or d.get("is_social"))),
+                ((p, d) for p, d in items if d.get("status") == "queued" and (not running or d.get("is_social")) and (eff_lane is None or eff_lead_lane(d) == eff_lane)),
                 key=lambda x: self._priority_key(x, lead_name=lead_name, now=now, aging_promote_seconds=aging_promote_seconds),
             )
             if not queued:
@@ -456,7 +489,8 @@ class Mailbox:
                 runs = list(l1.get("runs") or [])
                 if run_id and run_id not in runs:
                     runs.append(run_id)
-                updated = dict(l1, status="running", started_at=now, runs=runs)
+                extra_fields = {**({"lane": eff_lane} if eff_lane else {}), **({"claimed_lane": eff_claimed} if eff_claimed else {})}
+                updated = dict(l1, status="running", started_at=now, runs=runs, **extra_fields)
                 atomic_json(p1, updated)
                 return copy.deepcopy(updated)
             batched_ids = [lc["id"] for _, lc in selected[1:]]
@@ -481,16 +515,20 @@ class Mailbox:
                     "created": float(lc.get("created") or 0.0),
                     "text": str(lc.get("text") or ""),
                     "superseded_count": int(lc.get("superseded_count") or 0),
+                    **({"lane": eff_lane} if eff_lane else {}),
+                    **({"claimed_lane": eff_claimed} if eff_claimed else {}),
+                    **({"envelope": copy.deepcopy(lc["envelope"])} if isinstance(lc.get("envelope"), dict) else {}),
                 }
                 for _, lc in selected
             ]
             if not is_lead and not resolved_rt:
                 resolved_rt = next((m["reply_target"] for m in bundled_meta if m.get("reply_target")), None)
+            extra_fields = {**({"lane": eff_lane} if eff_lane else {}), **({"claimed_lane": eff_claimed} if eff_claimed else {})}
             for pc, lc in selected[1:]:
                 cruns = list(lc.get("runs") or [])
                 if run_id and run_id not in cruns:
                     cruns.append(run_id)
-                atomic_json(pc, dict(lc, status="running", started_at=now, runs=cruns, bundled_into=l1["id"]))
+                atomic_json(pc, dict(lc, status="running", started_at=now, runs=cruns, bundled_into=l1["id"], **extra_fields))
             runs = list(l1.get("runs") or [])
             if run_id and run_id not in runs:
                 runs.append(run_id)
@@ -500,9 +538,15 @@ class Mailbox:
                 batched_letter_ids=batched_ids,
                 batched_letters=bundled_meta,
                 batch_reply_target=resolved_rt,
+                **extra_fields,
                 **({"user_dm_batch": True} if is_user_dm_batch else {}),
             )
             atomic_json(p1, updated)
+            logging.info(
+                "信箱批量合并领取：角色=%s，通道=%s，主信=%s，合并数=%d，子信=%s，类型=%s",
+                role_name, eff_lane or "single", l1["id"], len(selected), ",".join(batched_ids),
+                "user_dm" if is_user_dm_batch else "internal",
+            )
             return copy.deepcopy(updated)
 
     def _mutate(self, role_name, letter_id, mutator, *, archive_if_terminal=False, sync_companions=None):
@@ -529,17 +573,22 @@ class Mailbox:
     def update_stall_count(self, role_name, letter_id, stall_count):
         return self._mutate(role_name, letter_id, lambda l: l.update(stall_count=int(stall_count)))
 
-    def complete(self, role_name, letter_id, result_text, *, card_updated=None):
+    def complete(self, role_name, letter_id, result_text, *, card_updated=None, executed_lane=None):
         now = float(self.clock())
+        extra = {}
+        if card_updated is not None:
+            extra["card_updated"] = bool(card_updated)
+        if executed_lane in ("fg", "bg"):
+            extra["executed_lane"] = executed_lane
         def _apply(l):
             if l.get("status") != "cancelled":
-                l.update(status="done", result=str(result_text or ""), finished_at=now,
-                         **({"card_updated": bool(card_updated)} if card_updated is not None else {}))
+                l.update(status="done", result=str(result_text or ""), finished_at=now, **extra)
         return self._mutate(role_name, letter_id, _apply, archive_if_terminal=True, sync_companions=_apply)
 
-    def fail(self, role_name, letter_id, error_text):
+    def fail(self, role_name, letter_id, error_text, *, executed_lane=None):
         now = float(self.clock())
-        _apply = lambda l: l.get("status") != "cancelled" and l.update(status="failed", result=str(error_text or ""), finished_at=now)
+        extra = {"executed_lane": executed_lane} if executed_lane in ("fg", "bg") else {}
+        _apply = lambda l: l.get("status") != "cancelled" and l.update(status="failed", result=str(error_text or ""), finished_at=now, **extra)
         return self._mutate(role_name, letter_id, _apply, archive_if_terminal=True, sync_companions=_apply)
 
     def _role_folders(self):

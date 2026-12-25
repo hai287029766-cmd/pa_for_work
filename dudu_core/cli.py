@@ -158,7 +158,7 @@ def build_parser():
 
     ts = _ap(sub, "tools").add_subparsers(dest="subcmd", required=True)
     _ap(ts, "list")
-    _add_args(_ap(ts, "add"), (("name", {}), ("--cmd", {"required": True, "nargs": "+"}), ("--cwd", {"default": ""}), ("--desc", {"default": ""}), ("--sandbox-ok", {"action": "store_true", "dest": "sandbox_ok"}), ("--host-internal", {"action": "store_true", "dest": "host_internal"}), ("--host-readonly", {"action": "store_true", "dest": "host_readonly"}), ("--needs-credentials", {"action": "store_true", "dest": "needs_credentials"}), ("--outward", {"action": "store_true"}), ("--irreversible", {"action": "store_true"}), ("--strip-proxy", {"action": "store_true", "dest": "strip_proxy"}), ("--write-tool", {"action": "store_true", "dest": "write_tool"}), ("--authz-managed", {"action": "store_true", "dest": "authz_managed"}), ("--param-name", {"action": "append", "default": [], "dest": "params"}), ("--path-param", {"action": "append", "default": [], "dest": "path_params"}), ("--bool-param", {"action": "append", "default": [], "dest": "bool_params"}), ("--free-param", {"action": "append", "default": [], "dest": "free_params"}), ("--readonly-action", {"action": "append", "default": [], "dest": "readonly_actions"}), ("--subcmd", {"action": "append", "default": [], "dest": "allowed_subcommands"}), ("--int-range", {"action": "append", "default": [], "dest": "int_ranges"}), ("--allowed-path-root", {"action": "append", "default": [], "dest": "allowed_path_roots"}), ("--tool-dir", {"action": "append", "default": [], "dest": "tool_dirs"}), ("--state-dir", {"action": "append", "default": [], "dest": "state_dirs"}), ("--timeout", {"type": int, "default": None, "dest": "timeout_seconds"})))
+    _add_args(_ap(ts, "add"), (("name", {}), ("--cmd", {"required": True, "nargs": "+"}), ("--cwd", {"default": ""}), ("--desc", {"default": ""}), ("--sandbox-ok", {"action": "store_true", "dest": "sandbox_ok"}), ("--host-internal", {"action": "store_true", "dest": "host_internal"}), ("--host-readonly", {"action": "store_true", "dest": "host_readonly"}), ("--needs-credentials", {"action": "store_true", "dest": "needs_credentials"}), ("--outward", {"action": "store_true"}), ("--irreversible", {"action": "store_true"}), ("--strip-proxy", {"action": "store_true", "dest": "strip_proxy"}), ("--write-tool", {"action": "store_true", "dest": "write_tool"}), ("--authz-managed", {"action": "store_true", "dest": "authz_managed"}), ("--param-name", {"action": "append", "default": [], "dest": "params"}), ("--path-param", {"action": "append", "default": [], "dest": "path_params"}), ("--bool-param", {"action": "append", "default": [], "dest": "bool_params"}), ("--free-param", {"action": "append", "default": [], "dest": "free_params"}), ("--readonly-action", {"action": "append", "default": [], "dest": "readonly_actions"}), ("--readonly-param", {"action": "append", "default": [], "dest": "readonly_params"}), ("--subcmd", {"action": "append", "default": [], "dest": "allowed_subcommands"}), ("--int-range", {"action": "append", "default": [], "dest": "int_ranges"}), ("--allowed-path-root", {"action": "append", "default": [], "dest": "allowed_path_roots"}), ("--tool-dir", {"action": "append", "default": [], "dest": "tool_dirs"}), ("--state-dir", {"action": "append", "default": [], "dest": "state_dirs"}), ("--timeout", {"type": int, "default": None, "dest": "timeout_seconds"})))
     _ap(ts, "remove").add_argument("name")
     _add_args(_ap(sub, "tool"), (("name", {}), ("tool_args", {"nargs": argparse.REMAINDER})))
 
@@ -196,6 +196,39 @@ def build_parser():
     _add_args(_ap(cs, "set"), (("key", {}), ("value", {})))
     _ap(cs, "rollback").add_argument("version", nargs="?", default=None)
     _ap(sub, "pair").add_argument("--force", action="store_true")
+
+    tks = _ap(sub, "task").add_subparsers(dest="subcmd", required=True)
+    _add_args(_ap(tks, "finish"), (
+        ("--status", {"required": True, "choices": ["ok", "failed", "timeout", "blocked"]}),
+        ("--needs-lead", {"required": True, "dest": "needs_lead"}),
+        ("--needs-owner", {"required": True, "dest": "needs_owner"}),
+        ("--summary", {"required": True}),
+        ("--ref", {"action": "append", "default": [], "dest": "refs"}),
+    ))
+
+    _add_args(_ap(sub, "metrics"), (
+        ("--date", {"default": None}),
+        ("--since", {"default": None}),
+        ("--until", {"default": None}),
+        ("--compare-prev", {"action": "store_true", "dest": "compare_prev"}),
+        ("--check-queue-sla", {"action": "store_true", "dest": "check_queue_sla"}),
+        ("--json", {"action": "store_true", "dest": "as_json"}),
+    ))
+
+    lds = _ap(sub, "lead").add_subparsers(dest="subcmd", required=True)
+    _add_args(_ap(lds, "log"), (
+        ("--summary", {"required": True}),
+        ("--todo", {"default": "无"}),
+        ("--source", {"default": ""}),
+        ("--ref", {"action": "append", "default": [], "dest": "refs"}),
+    ))
+    _add_args(_ap(lds, "escalate"), (
+        ("--summary", {"required": True}),
+        ("--project", {"default": None}),
+        ("--title", {"default": ""}),
+        ("--ref", {"action": "append", "default": [], "dest": "refs"}),
+        ("message", {}),
+    ))
     return parser
 
 
@@ -320,7 +353,7 @@ def _dispatch_table():
         ("skills", "add"): lambda a, s, au, o: print(req("skills_add", s, au, name=a.name, path=a.path), file=o),
         ("skills", "remove"): lambda a, s, au, o: print(req("skills_remove", s, au, name=a.name), file=o),
         ("tools", "list"): lambda a, s, au, o: print(req("tools_list", s, au), file=o),
-        ("tools", "add"): lambda a, s, au, o: print(req("tools_add", s, au, name=a.name, command=list(a.cmd), cwd=a.cwd, description=a.desc, sandbox_ok=a.sandbox_ok, host_internal=a.host_internal, host_readonly=a.host_readonly, needs_credentials=a.needs_credentials, outward=a.outward, irreversible=a.irreversible, strip_proxy=bool(a.strip_proxy), write_tool=bool(a.write_tool), authz_managed=bool(a.authz_managed), params=_split_multi(a.params), path_params=_split_multi(a.path_params), bool_params=_split_multi(a.bool_params), free_params=_split_multi(a.free_params), readonly_actions=_split_multi(a.readonly_actions), allowed_subcommands=_split_multi(a.allowed_subcommands), int_ranges=_parse_int_ranges(a.int_ranges), allowed_path_roots=_split_multi(a.allowed_path_roots), tool_dirs=_split_multi(a.tool_dirs), state_dirs=_split_multi(a.state_dirs), **({"timeout_seconds": a.timeout_seconds} if a.timeout_seconds is not None else {})), file=o),
+        ("tools", "add"): lambda a, s, au, o: print(req("tools_add", s, au, name=a.name, command=list(a.cmd), cwd=a.cwd, description=a.desc, sandbox_ok=a.sandbox_ok, host_internal=a.host_internal, host_readonly=a.host_readonly, needs_credentials=a.needs_credentials, outward=a.outward, irreversible=a.irreversible, strip_proxy=bool(a.strip_proxy), write_tool=bool(a.write_tool), authz_managed=bool(a.authz_managed), params=_split_multi(a.params), path_params=_split_multi(a.path_params), bool_params=_split_multi(a.bool_params), free_params=_split_multi(a.free_params), readonly_actions=_split_multi(a.readonly_actions), readonly_params=_split_multi(a.readonly_params), allowed_subcommands=_split_multi(a.allowed_subcommands), int_ranges=_parse_int_ranges(a.int_ranges), allowed_path_roots=_split_multi(a.allowed_path_roots), tool_dirs=_split_multi(a.tool_dirs), state_dirs=_split_multi(a.state_dirs), **({"timeout_seconds": a.timeout_seconds} if a.timeout_seconds is not None else {})), file=o),
         ("tools", "remove"): lambda a, s, au, o: print(req("tools_remove", s, au, name=a.name), file=o),
         ("routines", "list"): lambda a, s, au, o: print(req("routines_list", s, au), file=o),
         ("routines", "install"): lambda a, s, au, o: print(req("routines_install", s, au, file=str(Path(a.file).expanduser().absolute())), file=o),
@@ -347,7 +380,56 @@ def _dispatch_table():
         ("config", "set"): lambda a, s, au, o: print(req("config_set", s, au, key=a.key, value=parse_config_value(a.value)), file=o),
         ("config", "rollback"): lambda a, s, au, o: print(req("config_rollback", s, au, version=a.version), file=o),
         ("pair", None): _handle_pair,
+        ("task", "finish"): _handle_task_finish,
+        ("metrics", None): _handle_metrics,
+        ("lead", "log"): lambda a, s, au, o: print(req("lead_log", s, au, summary=a.summary, todo=a.todo, source=a.source, refs=list(a.refs or ())), file=o),
+        ("lead", "escalate"): lambda a, s, au, o: print(req("lead_escalate", s, au, summary=a.summary, project=a.project, title=a.title, refs=list(a.refs or ()), message=a.message), file=o),
     }
+
+
+def _handle_task_finish(args, state_base, auth, out):
+    from .envelope import make_envelope, parse_strict_bool
+    try:
+        env = make_envelope(
+            status=args.status,
+            needs_lead=parse_strict_bool(args.needs_lead, label="--needs-lead"),
+            needs_owner=parse_strict_bool(args.needs_owner, label="--needs-owner"),
+            summary=args.summary,
+            refs=list(args.refs or ()),
+        )
+    except ValueError as exc:
+        raise IPCError(str(exc)) from None
+    print(request("task_finish", state_base=state_base, envelope=env, **auth)["text"], file=out)
+
+
+def _handle_metrics(args, state_base, _auth, out):
+    import datetime as dt
+    from .metrics import compare_windows, compute_metrics, format_metrics_report, parse_time_bound
+    try:
+        cur = compute_metrics(state_base, date_str=args.date, since=args.since, until=args.until)
+        prev, comp = None, None
+        if args.compare_prev:
+            if args.date:
+                prev_d = (dt.date.fromisoformat(args.date) - dt.timedelta(days=1)).isoformat()
+                prev = compute_metrics(state_base, date_str=prev_d)
+                comp = compare_windows(cur, prev, check_queue_sla=bool(args.check_queue_sla))
+            elif args.since and args.until:
+                t_s = parse_time_bound(args.since, end_of_day=False)
+                t_e = parse_time_bound(args.until, end_of_day=True)
+                if t_s is None or t_e is None or t_e <= t_s:
+                    raise IPCError("--compare-prev 需要有效的 --since 与 --until（且 until > since）")
+                span = t_e - t_s
+                prev = compute_metrics(state_base, since=t_s - span, until=t_s)
+                comp = compare_windows(cur, prev, check_queue_sla=bool(args.check_queue_sla))
+            else:
+                raise IPCError("--compare-prev 需配合 --date 或同时指定 --since 与 --until")
+    except ValueError as exc:
+        raise IPCError(f"日期或时间参数无效：{exc}") from None
+    if args.as_json:
+        payload = {"current": cur, **({"baseline": prev, "comparison": comp} if comp is not None else {})}
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=out)
+    else:
+        print(format_metrics_report(cur, prev=prev, comparison=comp), file=out)
 
 
 def main(argv=None, *, state_base=None, stdout=None, stderr=None):
@@ -370,3 +452,7 @@ def main(argv=None, *, state_base=None, stdout=None, stderr=None):
         print(f"错误：{exc}", file=err)
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

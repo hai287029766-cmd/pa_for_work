@@ -239,6 +239,7 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
                 res["usage"]["cache_read_tokens"] = 1500
             if "交接" in p:
                 res["response"] = "交接完成"
+            print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "DONE", "usage": {{"input_tokens": 100, "output_tokens": 20, "cache_read_tokens": res["usage"]["cache_read_tokens"]}}}}}}, ensure_ascii=False))
             print(json.dumps({{"event": "result", "result": res}}, ensure_ascii=False))
             """,
         )
@@ -343,13 +344,13 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
         self.assertEqual(captured_settings["data"].get("agentMode"), "")
         self.assertIs(captured_settings["data"].get("enableTerminalSandbox"), True)
         self.assertEqual(captured_settings["data"].get("toolPermission"), "proceed-in-sandbox")
-        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$"
+        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$"
         exp_cmd_rules = {
-            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$)"
             for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
         }
         exp_usb_rules = {
-            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$)"
             for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
         }
         self.assertIn(f"command(regex:{dudu_res_pat})", allow_list)
@@ -562,13 +563,13 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
         self.assertEqual(captured["data"].get("agentMode"), "")
         self.assertIs(captured["data"].get("enableTerminalSandbox"), True)
         self.assertEqual(captured["data"].get("toolPermission"), "proceed-in-sandbox")
-        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$"
+        dudu_res_pat = f"^{re.escape(str(resolved(BIN_DIR / 'dudu')))} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$"
         exp_cmd_rules = {
-            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            f"command(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$)"
             for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
         }
         exp_usb_rules = {
-            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}(?: {agy_backend._DUDU_TOOL_ARG_RE})*)$)"
+            f"unsandboxed(regex:^{re.escape(p)} (?:tools list|tool [A-Za-z0-9_.:-]{{1,64}}|task finish)(?: {agy_backend._DUDU_TOOL_ARG_RE})*$)"
             for p in {str((BIN_DIR / 'dudu').absolute()), str(resolved(BIN_DIR / 'dudu'))}
         }
         self.assertIn(f"command(regex:{dudu_res_pat})", allow_list)
@@ -828,10 +829,16 @@ class TestP1PerfOptimizations1224(IsolatedDuduTestCase):
             self.assertNotIn("第一行\n第二行", tp_agy)
             self.assertNotIn("- local-calc", tp_agy)
 
-        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=local_only_tools, backend="gemini"))
+        # 无代理工具时仅允许独立 `dudu task finish` 设置 BypassSandbox=true，绝不放行 `dudu tool` / local-calc
+        tp_local = build_task_prompt(t_obj, registered_tools=local_only_tools, backend="gemini")
+        self.assertNotIn("- local-calc", tp_local)
+        self.assertNotIn(f"仅限 `{dudu_bin} tool`", tp_local)
+        self.assertIn(f"`{dudu_bin} task finish …` 须作为独立命令直接执行", tp_local)
         self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=proxied_tools, backend="codex"))
         self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=proxied_tools, backend="deepseek"))
-        self.assertNotIn("BypassSandbox=true", build_task_prompt(t_obj, registered_tools=(), backend="gemini"))
+        tp_empty = build_task_prompt(t_obj, registered_tools=(), backend="gemini")
+        self.assertNotIn(f"仅限 `{dudu_bin} tool`", tp_empty)
+        self.assertIn(f"`{dudu_bin} task finish …` 须作为独立命令直接执行", tp_empty)
 
     def test_3e_agy_task_no_local_tools_ipc_enforcement(self):
         """agy 沙箱任务（token / active_role_for_pid / 接管）拦截 sandbox_ok 工具且不写 started 审计，混标代理工具放行，child_env 剥离劫持变量。"""

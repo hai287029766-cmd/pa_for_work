@@ -6,6 +6,7 @@ import stat
 import sys
 import tempfile
 import unicodedata
+from collections import deque
 from pathlib import Path
 
 from .config import config_path, get_setting, knowledge_dir, load_config, owner_key_path, projects_dir
@@ -130,8 +131,441 @@ def role_write_roots(cfg=None, *, cwd=None, extra=()):
     return absolute([knowledge_dir(cfg), projects_dir(cfg), temp_root(), Path("/private/tmp"), *cache_roots(), *([Path(cwd)] if cwd else ()), *(Path(x) for x in extra if x)])
 
 
-def agy_settings_payload(cfg=None, *, state_base=None, config_override=None):
+_AGY_GEMINI_SENSITIVE = (
+    "antigravity", "config", "sandbox", "settings.json", "oauth_creds.json", "google_accounts.json",
+)
+_AGY_CLI_SENSITIVE = (
+    "antigravity-oauth-token", "conversations", "conversation_summaries.db", "daemon", "log", "cli.log",
+    "implicit", "presence", "media_cas", "plugin_data", "plugin_cli_shims",
+    "jetbox_summaries_proto.pb", "jetski_state.pbtxt", "settings.json",
+)
+_LEAD_STATE_RO_ALLOW = frozenset({"job-runs", "tasks"})
+_LEAD_STATE_SENSITIVE = (
+    "board_token", "board_info.json", "dsh-home", "pairing.json", "feishu_state.json",
+    "approvals.json", "authz_policies.json", "outward_pending.json", "mailbox", "runs",
+    "routine-runs", "jobs", "job-runs-unredacted", "social_users", "media", "backups", "plugins", "logs", "usage",
+    "dudu.db", "bin", ".tmp", "notified_events.json", "roles.json", "tools.json", "projects.json",
+    "routines.json", "routines_state.json", "skills.json", "resources.json", "health.jsonl",
+    "health.jsonl.lock", "tool_calls.jsonl", "tool_calls.jsonl.lock", "daily_events.lock",
+    "authz_policies.lock", "resources.lock", "roles.lock", "tools.lock", "projects.lock",
+    "routines.lock", "skills.lock", "mailbox.lock", "tasks.lock", "jobs.lock", "feishu_state.lock",
+    "outward_pending.lock", "approvals.lock", "pairing.lock", "social_users.lock",
+)
+_SESSION_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+_AGY_CLI_RUNTIME_WRITABLE = (
+    "antigravity-oauth-token", "conversations", "conversation_summaries.db", "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm", "brain", "daemon", "log", "cli.log",
+    "implicit", "presence", "media_cas", "jetbox_summaries_proto.pb", "jetski_state.pbtxt",
+    "annotations", "cache", "crashes", "installation_id", "last_check.timestamp", "persistent_terminals",
+)
+_AGY_GEMINI_WRITE_DENY = (
+    "antigravity", "config", "sandbox", "settings.json", "oauth_creds.json", "google_accounts.json",
+)
+_AGY_CLI_WRITE_DENY = ("settings.json", "plugin_data", "plugin_cli_shims", "bin", "builtin", "updater")
+_WALK_MAX_ENTRIES = 10000
+_GENERIC_RUNTIME_RE = re.compile(
+    r"^(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?|deno|bun|ruby(?:\d+(?:\.\d+)*)?|perl(?:\d+(?:\.\d+)*)?|java|sh|bash|zsh|dash|env|xcrun)(?:\.exe)?$",
+    re.I,
+)
+_SKIP_META_SCAN_DIRS = frozenset({".git", ".claude", "node_modules", ".venv", "venv", "__pycache__", "target", "dist", "build"})
+
+
+def _blocked_binary_sbpl_target(blocked_names):
+    rx = '(regex #"/(' + "|".join(re.escape(n) for n in blocked_names) + ')(\\.exe)?$")'
+    search_dirs = list(dict.fromkeys([
+        "/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin",
+        str(Path.home() / ".local/bin"), str(Path.home() / ".local/share/npm/bin"),
+        *(d for d in os.environ.get("PATH", "").split(os.pathsep) if d.startswith("/")),
+    ]))
+    lits = []
+    seen = set()
+    for prog in (b for b in blocked_names if b not in ("dudu", "pa")):
+        for folder in search_dirs:
+            p = Path(folder) / prog
+            try:
+                if not (p.is_symlink() or p.exists()):
+                    continue
+                tp = resolved(p)
+            except OSError:
+                continue
+            if _GENERIC_RUNTIME_RE.fullmatch(tp.name):
+                continue
+            for rp in absolute([tp]):
+                if rp not in seen:
+                    seen.add(rp)
+                    lits.append("(literal " + json.dumps(rp, ensure_ascii=False) + ")")
+    if not lits:
+        return rx
+    return f"(require-any {rx} {' '.join(lits)})"
+
+
+def _discover_project_code_meta(cfg=None):
+    pdir = Path(projects_dir(cfg))
+    kdir = Path(knowledge_dir(cfg))
+    roots = [pdir, kdir]
+    p_lvl1 = 0
+    for base, is_proj in ((pdir, True), (kdir, False)):
+        if not base.is_dir() or base.is_symlink():
+            continue
+        seen_dirs = 0
+        queue = deque([(base, 0)])
+        while queue and seen_dirs < 2048:
+            cur, depth = queue.popleft()
+            if depth >= 3:
+                continue
+            try:
+                entries = sorted(cur.iterdir(), key=lambda x: x.name)
+            except OSError:
+                continue
+            for child in entries:
+                if seen_dirs >= 2048:
+                    break
+                if child.name in _SKIP_META_SCAN_DIRS:
+                    continue
+                try:
+                    if child.is_symlink() or not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                seen_dirs += 1
+                if is_proj and depth == 0 and p_lvl1 < 512:
+                    roots.append(child)
+                    p_lvl1 += 1
+                else:
+                    try:
+                        if (child / ".git").exists() or (child / ".claude").exists():
+                            roots.append(child)
+                    except OSError:
+                        pass
+                if depth + 1 < 3:
+                    queue.append((child, depth + 1))
+    return code_meta(roots)
+
+
+def _dir_has_symlink(root_dir, *, max_entries=_WALK_MAX_ENTRIES):
+    seen = 0
+    try:
+        for cur, dirs, files in os.walk(root_dir, followlinks=False):
+            for nm in (*dirs, *files):
+                seen += 1
+                if seen > max_entries:
+                    return True
+                if (Path(cur) / nm).is_symlink():
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _symlink_entries_under(root_dir, *, max_entries=_WALK_MAX_ENTRIES):
+    out = []
+    seen = 0
+    try:
+        for cur, dirs, files in os.walk(root_dir, followlinks=False):
+            for nm in (*dirs, *files):
+                seen += 1
+                if seen > max_entries:
+                    return [Path(root_dir)]
+                p = Path(cur) / nm
+                if p.is_symlink():
+                    out.append(p)
+    except OSError:
+        return [Path(root_dir)]
+    return out
+
+
+def _active_unredacted_job_dirs(st_p):
+    out = []
+    jruns = st_p / "job-runs"
+    if jruns.exists() or jruns.is_symlink():
+        if jruns.is_symlink() or not _is_safe_owned_dir(jruns):
+            out.append(jruns)
+        else:
+            try:
+                for child in jruns.iterdir():
+                    try:
+                        if child.is_symlink() or not _is_safe_owned_dir(child):
+                            out.append(child)
+                            continue
+                        marker = child / ".unredacted"
+                        if marker.exists() or marker.is_symlink():
+                            out.append(child)
+                    except OSError:
+                        out.append(child)
+            except OSError:
+                out.append(jruns)
+    jdir = st_p / "jobs"
+    if jdir.is_dir() and not jdir.is_symlink():
+        try:
+            for jf in jdir.glob("*.json"):
+                if jf.name.startswith("."):
+                    continue
+                if jf.is_symlink():
+                    out.append(jruns)
+                    continue
+                try:
+                    data = json.loads(jf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    out.append(jruns / jf.stem)
+                    continue
+                if not isinstance(data, dict):
+                    out.append(jruns / jf.stem)
+                    continue
+                if not data.get("strip_secrets", True):
+                    jid = str(data.get("id") or jf.stem).strip()
+                    if jid and "/" not in jid and "\\" not in jid and ".." not in jid and not has_forbidden_char(jid):
+                        out.append(jruns / jid)
+                    else:
+                        out.append(jruns)
+        except OSError:
+            out.append(jruns)
+    return list(dict.fromkeys(out))
+
+
+def _agy_gemini_read_denies(home, *, allowed_session_dir=None):
+    if not isinstance(allowed_session_dir, str) or not _SESSION_UUID_RE.fullmatch(allowed_session_dir.strip()):
+        return [Path(home) / ".gemini"]
+    sess_name = allowed_session_dir.strip()
+    sess_fold = sess_name.casefold()
+    gem = Path(home) / ".gemini"
+    cli = gem / "antigravity-cli"
+    brain = cli / "brain"
+    sess_dir = brain / sess_name
+    if gem.is_symlink() or not _is_safe_owned_dir(gem):
+        return [gem]
+    if cli.is_symlink() or not _is_safe_owned_dir(cli):
+        return [gem]
+    if brain.is_symlink() or not _is_safe_owned_dir(brain):
+        return [gem]
+    if not sess_dir.is_dir() or sess_dir.is_symlink() or not _is_safe_owned_dir(sess_dir):
+        return [gem]
+    if _dir_has_symlink(sess_dir):
+        return [gem]
+    denies = [gem / name for name in _AGY_GEMINI_SENSITIVE]
+    try:
+        for entry in gem.iterdir():
+            if entry.name.casefold() != "antigravity-cli":
+                denies.append(entry)
+    except OSError:
+        return [gem]
+    denies.extend(cli / name for name in _AGY_CLI_SENSITIVE)
+    try:
+        for entry in cli.iterdir():
+            if entry.name.casefold() != "brain":
+                denies.append(entry)
+        for entry in brain.iterdir():
+            if entry.name.casefold() != sess_fold:
+                denies.append(entry)
+    except OSError:
+        return [gem]
+    return denies
+
+
+def _ensure_private_state_subdirs(st_p):
+    for nm in (".tmp", "job-runs-unredacted"):
+        sub = st_p / nm
+        if not sub.exists() and not sub.is_symlink():
+            try:
+                sub.mkdir(mode=0o700, exist_ok=True)
+            except OSError:
+                pass
+
+
+def _state_dir_denies_except_lead_ro(st):
+    st_p = Path(st)
+    if st_p.is_symlink() or not _is_safe_owned_dir(st_p):
+        return [st_p]
+    _ensure_private_state_subdirs(st_p)
+    denies = [st_p / name for name in _LEAD_STATE_SENSITIVE]
+    for name in _LEAD_STATE_RO_ALLOW:
+        cand = st_p / name
+        if cand.exists() or cand.is_symlink():
+            if cand.is_symlink() or not _is_safe_owned_dir(cand):
+                denies.append(cand)
+            else:
+                denies.extend(_symlink_entries_under(cand))
+    denies.extend(_active_unredacted_job_dirs(st_p))
+    try:
+        for entry in st_p.iterdir():
+            if entry.name not in _LEAD_STATE_RO_ALLOW:
+                denies.append(entry)
+    except OSError:
+        return [st_p]
+    return denies
+
+
+_SBPL_REGEX_META = frozenset(".^$*+?()[]{}|")
+
+
+def _sbpl_ci_escape(text):
+    out = []
+    for c in str(text):
+        if "a" <= c.lower() <= "z" and c.isascii():
+            out.append(f"[{c.lower()}{c.upper()}]")
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == '"':
+            # 含双引号路径由调用方跳过正则、依赖精确 Seatbelt subpath/literal 规则匹配。
+            out.append(".")
+        elif c in _SBPL_REGEX_META:
+            out.append("\\" + c)
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _sbpl_lit(paths):
+    return " ".join("(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in paths)
+
+
+def _ancestor_paths(paths):
+    ancs = set()
+    for p in absolute([x for x in (paths or ()) if x]):
+        cur = Path(p).parent
+        while str(cur) not in ("", "/"):
+            ancs.add(str(cur))
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return sorted(ancs)
+
+
+def _sbpl_ci_subpath_regex(paths):
+    # 对含双引号的路径不做正则 . 通配（依赖同级 Seatbelt subpath 精确匹配，避免误伤兄弟文件）。
+    parts = []
+    for p in absolute([x for x in (paths or ()) if x]):
+        if '"' in p:
+            continue
+        esc = _sbpl_ci_escape(p)
+        parts.append(f'(regex #"^{esc}(/|$)")')
+    return " ".join(parts)
+
+
+def _sbpl_ci_ancestor_regex(paths):
+    parts = []
+    for a in _ancestor_paths(paths):
+        if '"' in a:
+            continue
+        parts.append(f'(regex #"^{_sbpl_ci_escape(a)}$")')
+    return " ".join(parts)
+
+
+def _protected_with_defaults(cfg, *, state_base=None, config_override=None):
+    eff_cfg = cfg if isinstance(cfg, dict) else load_config(config_override)
+    write, read = protected_paths(eff_cfg, state_base=state_base, config_override=config_override)
+    h = Path.home()
+    defaults = [h / ".local/state/dudu-core", h / ".config/dudu-core"]
+    write = list(dict.fromkeys([*write, *absolute(defaults)]))
+    read = list(dict.fromkeys([*read, *absolute(defaults)]))
+    return eff_cfg, write, read
+
+
+def agy_extra_write_guard_sbpl(cfg=None, *, state_base=None, config_override=None, extra_write_deny=(),
+                               lead_state_readonly=False, full_workspace_sandbox=False,
+                               writable_roots=(), allow_write_files=(), allow_unix_sockets=(),
+                               agy_binary=None):
+    """为 agy 后台道构造外层 OS 级隔离 Seatbelt（精确 subpath/literal 护栏 + 完整 READ_REL 读保护 + full_workspace_sandbox 不降级）。"""
+    _eff_cfg, write, read = _protected_with_defaults(cfg, state_base=state_base, config_override=config_override)
+    gem_dir = Path.home() / ".gemini"
+    gem_cli = gem_dir / "antigravity-cli"
+    gem_norms = {norm_path_cmp(gem_dir), norm_path_cmp(resolved(gem_dir))}
+    st = state_dir(state_base)
+    st_norms = {norm_path_cmp(st), norm_path_cmp(resolved(st))}
+    filtered_write = [
+        p for p in write
+        if not any(norm_path_cmp(p) == g or norm_path_cmp(p).startswith(g + "/") for g in gem_norms)
+    ]
+    gem_write_deny = absolute([
+        *[gem_dir / name for name in _AGY_GEMINI_WRITE_DENY],
+        *[gem_cli / name for name in _AGY_CLI_WRITE_DENY],
+    ])
+    gem_ancs = _ancestor_paths([str(gem_cli / "settings.json")])
+    gem_read_deny = absolute([
+        *[gem_dir / name for name in _AGY_GEMINI_WRITE_DENY],
+        gem_cli / "plugin_data",
+        gem_cli / "plugin_cli_shims",
+    ])
+    read_base = [
+        p for p in read
+        if not any(norm_path_cmp(p) == g or norm_path_cmp(p).startswith(g + "/") for g in gem_norms)
+    ]
+    read_base.extend(gem_read_deny)
+    if lead_state_readonly:
+        read_base = [p for p in read_base if norm_path_cmp(p) not in st_norms]
+        read_base.extend(absolute(_state_dir_denies_except_lead_ro(st)))
+    read_base = sorted(set(read_base))
+    wfile_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_write_files)]
+    sock_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_unix_sockets)]
+    meta_allow = wfile_lits + sock_lits
+    lines = ["(version 1)", "(allow default)"]
+    if read_base:
+        lines.append(f"(deny file-read* {_sbpl_sub(read_base)})")
+    if meta_allow:
+        lines.append(f"(allow file-read-metadata {' '.join(meta_allow)})")
+    if full_workspace_sandbox:
+        # 放行 ~/.gemini/antigravity-cli 运行态目录（含 OAuth token 原子刷新临时文件与 cache/annotations 等），再由后续规则精确封禁敏感配置。
+        approved = (
+            [_sbpl_sub(absolute([*writable_roots, gem_cli]))]
+            + wfile_lits
+            + sock_lits
+            + ['(literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (literal "/dev/dtracehelper") (subpath "/dev/fd")']
+        )
+        lines.append(f"(deny file-write* (require-not (require-any {' '.join(approved)})))")
+    if cm := code_meta(writable_roots):
+        lines.append(f"(deny file-write* {_sbpl_sub(cm)})")
+    # 无论 full_workspace_sandbox 真假，始终拦截 BLOCKED_BINARIES 与钥匙串服务，仅放行精确 dudu/pa/agy 二进制。
+    # macOS Seatbelt 使用 POSIX ERE，不支持 (?:...) 非捕获组；统一使用普通分组 (...)，并附加 npm 软链真实目标字面量。
+    bin_re = _blocked_binary_sbpl_target(BLOCKED_BINARIES)
+    exc_lits = [
+        f"(require-not (literal {json.dumps(str(resolved(BIN_DIR / 'dudu')), ensure_ascii=False)}))",
+        f"(require-not (literal {json.dumps(str(resolved(BIN_DIR / 'pa')), ensure_ascii=False)}))",
+    ]
+    if agy_binary:
+        for ab in absolute([agy_binary]):
+            exc_lits.append(f"(require-not (literal {json.dumps(ab, ensure_ascii=False)}))")
+    bin_expr = f"(require-all {bin_re} {' '.join(exc_lits)})"
+    lines.append(f"(deny process-exec {bin_expr})")
+    lines.append(f"(deny file-read-data {bin_expr})")
+    lines.append('(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd"))')
+    if filtered_write:
+        lines.append(f"(deny file-write* {_sbpl_sub(filtered_write)})")
+    if gem_write_deny:
+        lines.append(f"(deny file-write* {_sbpl_sub(gem_write_deny)})")
+        if gw_ci := _sbpl_ci_subpath_regex(gem_write_deny):
+            lines.append(f"(deny file-write* (require-any {gw_ci}))")
+    if gem_ancs:
+        lines.append(f"(deny file-write-unlink {_sbpl_lit(gem_ancs)})")
+    if extra_write_deny:
+        ew_abs = absolute([x for x in extra_write_deny if x])
+        if ew_abs:
+            lines.append(f"(deny file-write* {_sbpl_sub(ew_abs)})")
+        if ci_expr := _sbpl_ci_subpath_regex(extra_write_deny):
+            lines.append(f"(deny file-write* (require-any {ci_expr}))")
+        if anc_abs := _ancestor_paths(extra_write_deny):
+            lines.append(f"(deny file-write-unlink {_sbpl_lit(anc_abs)})")
+        if anc_expr := _sbpl_ci_ancestor_regex(extra_write_deny):
+            lines.append(f"(deny file-write-unlink (require-any {anc_expr}))")
+    lines.append('(deny file-write* (regex #"/[.](git|claude)(/|$)"))')
+    return "\n".join(lines)
+
+
+def agy_settings_payload(cfg=None, *, state_base=None, config_override=None,
+                         lead_state_readonly=False, agy_brain_session=None, extra_write_deny=()):
     write, read = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    h, st = Path.home(), state_dir(state_base)
+    if agy_brain_session:
+        gem_den = _agy_gemini_read_denies(h, allowed_session_dir=agy_brain_session)
+        if len(gem_den) != 1 or norm_path_cmp(gem_den[0]) != norm_path_cmp(h / ".gemini"):
+            gem_set = {norm_path_cmp(h / ".gemini"), norm_path_cmp(resolved(h / ".gemini"))}
+            read = [p for p in read if norm_path_cmp(p) not in gem_set]
+            read.extend(absolute(gem_den))
+    if lead_state_readonly:
+        st_set = {norm_path_cmp(st), norm_path_cmp(resolved(st))}
+        read = [p for p in read if norm_path_cmp(p) not in st_set]
+        read.extend(absolute(_state_dir_denies_except_lead_ro(st)))
+    if extra_write_deny:
+        write = list(dict.fromkeys([*write, *absolute([x for x in extra_write_deny if x])]))
+    read = list(dict.fromkeys(read))
     if sys.platform == "darwin":
         read = list(dict.fromkeys([
             *read,
@@ -308,7 +742,8 @@ def safe_task_read_path(path, *, r_den, r_den_strict, blocked_exact, kb_roots=No
 
 def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None, config_override=None,
                            cwd=None, writable_roots=None, repo=None, network=None, task_session=False,
-                           role_socket=None, shell_env=None, tool_read_dirs=(), tool_state_dirs=()):
+                           lead=False, role_socket=None, shell_env=None, tool_read_dirs=(), tool_state_dirs=(),
+                           extra_write_deny=()):
     write, read = protected_paths(cfg, state_base=state_base, config_override=config_override)
     safe_states = filter_safe_tool_paths(tool_state_dirs, write_protected=write, read_protected=read)
     fs = {":root": "read"}
@@ -317,10 +752,57 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
                   if task_session else role_write_roots(cfg, cwd=cwd, extra=[*(writable_roots or ()), *safe_states]))
         for r in writes:
             fs[r] = "write"
-    for p in write + code_meta([x for x in (repo, cwd if task_session else None) if x]):
+    ew_expanded = []
+    ew_parents_ro = []
+    cwd_norm = norm_path_cmp(cwd) if cwd else ""
+    for x in (extra_write_deny or ()):
+        if x:
+            xp = Path(x)
+            nm = xp.name
+            ew_expanded.extend([
+                xp,
+                xp.with_name(nm.lower()),
+                xp.with_name(nm.upper()),
+                xp.with_name(nm.capitalize()),
+                xp.with_name(nm.title()),
+            ])
+            if cwd_norm and not task_session and mode == "workspace-write" and norm_path_cmp(xp.parent) == cwd_norm:
+                ew_parents_ro.append(xp.parent)
+    meta_ro = (
+        code_meta([x for x in (repo, cwd if task_session else None, *(writable_roots or ())) if x])
+        + (_discover_project_code_meta(cfg) if mode == "workspace-write" else [])
+    )
+    for p in write + meta_ro + absolute(ew_expanded) + absolute(ew_parents_ro):
         fs[p] = "read"
+    if ew_parents_ro:
+        # 后台道将角色目录本身收紧为只读（拦任意混合大小写新建/改名及祖先 rename），同时放行 scratch 子目录供临时草稿写入。
+        for rdir_p in dict.fromkeys(ew_parents_ro):
+            sc = rdir_p / "scratch"
+            if not sc.is_symlink():
+                try:
+                    sc.mkdir(mode=0o700, exist_ok=True)
+                except OSError:
+                    pass
+                if sc.is_dir() and not sc.is_symlink() and _is_safe_owned_dir(sc):
+                    for sp in absolute([sc]):
+                        fs[sp] = "write"
     for p in read:
         fs[p] = "deny"
+    if lead and not task_session and mode != "read-only":
+        st = state_dir(state_base)
+        if not st.is_symlink() and _is_safe_owned_dir(st):
+            _ensure_private_state_subdirs(st)
+            for name in sorted(_LEAD_STATE_RO_ALLOW):
+                cand = st / name
+                if (cand.exists() or cand.is_symlink()) and not cand.is_symlink() and _is_safe_owned_dir(cand):
+                    for cp in absolute([cand]):
+                        fs[cp] = "read"
+                    for sym in _symlink_entries_under(cand):
+                        for cp in absolute([sym]):
+                            fs[cp] = "deny"
+            for udir in _active_unredacted_job_dirs(st):
+                for cp in absolute([udir]):
+                    fs[cp] = "deny"
     if role_socket:
         for sock in absolute([role_socket]):
             fs[sock] = "write"
@@ -329,7 +811,9 @@ def codex_sandbox_settings(mode="workspace-write", *, cfg=None, state_base=None,
             p = Path(folder) / prog
             fs[str(p)] = "deny"
             if p.is_symlink():
-                fs[str(resolved(p))] = "deny"
+                tp = resolved(p)
+                if not _GENERIC_RUNTIME_RE.fullmatch(tp.name):
+                    fs[str(tp)] = "deny"
     net = bool(get_setting("codex.network", True, config=cfg)) if network is None else bool(network)
     if not net and role_socket:
         sock_table = "{" + ", ".join(f"{json.dumps(s, ensure_ascii=False)}=" + '"allow"' for s in absolute([role_socket])) + "}"
@@ -400,17 +884,19 @@ def _runtime_read_roots(home_dir, *, read_protected):
 
 def sbpl(*, writable_roots=(), cfg=None, state_base=None, config_override=None, network=True,
          extra_read_denied=(), allow_read_exceptions=(), extra_writable=(), allow_write_files=(),
-         allow_unix_sockets=(), block_git=True, allow_dudu_bin=False, tool_state_dirs=(),
+         extra_write_deny=(), allow_unix_sockets=(), block_git=True, allow_dudu_bin=False, tool_state_dirs=(),
          read_only=False, read_allow_roots=None):
     write, read = protected_paths(cfg, state_base=state_base, config_override=config_override)
     safe_states = () if read_only else filter_safe_tool_paths(tool_state_dirs, write_protected=write, read_protected=read)
     read = sorted(set(read) | set(absolute(extra_read_denied)))
     writable = absolute([*extra_writable]) if read_only else absolute([*writable_roots, *safe_states, *extra_writable])
-    write_all = sorted(set(write)) if read_only else sorted(set(write) | set(code_meta(writable_roots)))
+    ew_deny = set(absolute([x for x in extra_write_deny if x]))
+    write_all = sorted(set(write) | ew_deny) if read_only else sorted(set(write) | set(code_meta(writable_roots)) | ew_deny)
     wfile_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_write_files)]
     sock_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_unix_sockets)]
     blocked = [b for b in BLOCKED_BINARIES if (block_git or b != "git")]
-    bin_re = '(regex #"/(?:' + "|".join(re.escape(n) for n in blocked) + ')(?:\\.exe)?$")'
+    # macOS Seatbelt 使用 POSIX ERE，不支持 (?:...) 非捕获组；必须用普通分组 (...)，并附加 npm 软链真实目标字面量。
+    bin_re = _blocked_binary_sbpl_target(blocked)
     if allow_dudu_bin:
         bin_re = (
             f"(require-all {bin_re}"
@@ -440,6 +926,10 @@ def sbpl(*, writable_roots=(), cfg=None, state_base=None, config_override=None, 
                         if allow_expr else f"(deny file-read* (require-any {home_subs}))")
         home_wl_meta = f"(allow file-read-metadata {home_subs})"
     meta_allow = wfile_lits + sock_lits
+    ew_abs = absolute([x for x in extra_write_deny if x]) if extra_write_deny else []
+    ew_ci = _sbpl_ci_subpath_regex(extra_write_deny) if extra_write_deny else ""
+    ew_anc_lits = _sbpl_lit(_ancestor_paths(extra_write_deny)) if extra_write_deny else ""
+    ew_anc = _sbpl_ci_ancestor_regex(extra_write_deny) if extra_write_deny else ""
     return "\n".join(ln for ln in (
         "(version 1)", "(allow default)",
         home_wl_deny,
@@ -448,7 +938,11 @@ def sbpl(*, writable_roots=(), cfg=None, state_base=None, config_override=None, 
         f"(allow file-read-metadata {' '.join(meta_allow)})" if meta_allow else "",
         f"(deny file-write* (require-not (require-any {' '.join(approved)})))",
         deny_w(_sbpl_sub(write_all) if write_all else ""), deny_w(rfilt if read else ""),
-        '(deny file-write* (regex #"/[.]git(/|$)"))',
+        f"(deny file-write* {_sbpl_sub(ew_abs)})" if ew_abs else "",
+        f"(deny file-write* (require-any {ew_ci}))" if ew_ci else "",
+        f"(deny file-write-unlink {ew_anc_lits})" if ew_anc_lits else "",
+        f"(deny file-write-unlink (require-any {ew_anc}))" if ew_anc else "",
+        '(deny file-write* (regex #"/[.](git|claude)(/|$)"))',
         f"(deny process-exec {bin_re})", f"(deny file-read-data {bin_re})",
         '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd"))',
         "" if network else "(deny network*)",

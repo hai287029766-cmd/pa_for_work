@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import unicodedata
 from contextlib import contextmanager
@@ -37,6 +38,7 @@ def _sub(name):
 
 roles_path, mailbox_root, runs_root, tasks_root = _sub("roles.json"), _sub("mailbox"), _sub("runs"), _sub("tasks")
 jobs_root, job_runs_root = _sub("jobs"), _sub("job-runs")
+job_runs_unredacted_root = _sub("job-runs-unredacted")
 routines_path, routines_state_path, usage_root = _sub("routines.json"), _sub("routines_state.json"), _sub("usage")
 projects_state_path, skills_path, tools_path = _sub("projects.json"), _sub("skills.json"), _sub("tools.json")
 health_log_path, tool_calls_path = _sub("health.jsonl"), _sub("tool_calls.jsonl")
@@ -66,20 +68,62 @@ def read_json(path, default=None):
         return default
 
 
+_STATE_ROOT_FILES = frozenset({
+    "roles.json", "tools.json", "projects.json", "routines.json", "routines_state.json",
+    "skills.json", "resources.json", "approvals.json", "authz_policies.json",
+    "outward_pending.json", "feishu_state.json", "pairing.json", "board_info.json",
+    "notified_events.json",
+})
+
+
 def atomic_bytes(path, raw_bytes, *, mode=0o600):
     target = Path(path)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".dudu-", suffix=".tmp", dir=str(target.parent))
-    cand = Path(tmp_name)
+    sub_p = target.parent / ".tmp"
+    need_tmp_sub = (target.name in _STATE_ROOT_FILES) or sub_p.exists() or sub_p.is_symlink()
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
+        parent_fd = os.open(str(target.parent), dir_flags)
+    except OSError as exc:
+        raise PermissionError(f"打开目标父目录失败或存在软链接：{target.parent}（{exc}）") from exc
+    stage_fd = None
+    tmp_name = f".dudu-{os.getpid()}-{os.urandom(8).hex()}.tmp"
+    created = False
+    try:
+        if need_tmp_sub:
+            try:
+                os.mkdir(".tmp", 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            try:
+                stage_fd = os.open(".tmp", dir_flags, dir_fd=parent_fd)
+            except OSError as exc:
+                raise PermissionError(f"状态暂存目录 .tmp 不安全或为软链接：{sub_p}（{exc}）") from exc
+            st = os.fstat(stage_fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
+                raise PermissionError(f"状态暂存目录 .tmp 属主或权限不安全：{sub_p}")
+            dst_stage = stage_fd
+        else:
+            dst_stage = parent_fd
+        w_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_name, w_flags, mode, dir_fd=dst_stage)
+        created = True
         os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw_bytes)
             fh.flush()
             os.fsync(fh.fileno())
-        cand.replace(target)
+        os.replace(tmp_name, target.name, src_dir_fd=dst_stage, dst_dir_fd=parent_fd)
+        created = False
     finally:
-        cand.unlink(missing_ok=True)
+        if created:
+            try:
+                os.unlink(tmp_name, dir_fd=(stage_fd if stage_fd is not None else parent_fd))
+            except OSError:
+                pass
+        if stage_fd is not None:
+            os.close(stage_fd)
+        os.close(parent_fd)
 
 
 def atomic_json(path, data, *, mode=0o600):

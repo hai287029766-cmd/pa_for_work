@@ -564,7 +564,7 @@ class TestApprovalsR9(IsolatedDuduTestCase):
                 # 1) 注册工具（含纯只读拆分工具、混合免审工具、非感知保留代理工具）
                 for argv in (
                     ["tools", "add", "perception-factory-status", "--cmd", str(echo_env), "status", "--needs-credentials", "--strip-proxy", "--param-name", "pool", "--bool-param", "apply,dry_run"],
-                    ["tools", "add", "perception-factory-ops", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--readonly-action", "status", "--param-name", "pool,limit", "--bool-param", "apply,dry_run"],
+                    ["tools", "add", "perception-factory-ops", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--readonly-action", "status", "--readonly-param", "pool,apply,dry_run", "--param-name", "pool,limit", "--bool-param", "apply,dry_run"],
                     ["tools", "add", "perception-batch-run", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run"],
                     ["tools", "add", "perception-pages-publish", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run"],
                     ["tools", "add", "perception-ledger-record", "--cmd", str(echo_env), "--needs-credentials", "--outward", "--strip-proxy", "--bool-param", "apply,dry_run,write"],

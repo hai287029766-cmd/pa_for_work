@@ -199,6 +199,11 @@ def validate_row(row):
             err("expire_notify 须为布尔值")
         if row["expire_notify"]:
             extra_policy["expire_notify"] = True
+    if "needs_owner" in row and row["needs_owner"] is not None:
+        if type(row["needs_owner"]) is not bool:
+            err("needs_owner 须为布尔值")
+        if row["needs_owner"]:
+            extra_policy["needs_owner"] = True
     dispatch = row.get("dispatch", "letter")
     if dispatch is None:
         dispatch = "letter"
@@ -333,14 +338,17 @@ def format_command_echo(operation, rows, *, limit=ECHO_CHUNK_LIMIT):
     return parts
 
 
-def _command_env(row=None):
+def _command_env(row=None, *, envelope_path=None):
     drop_proxy = bool((row or {}).get("strip_proxy")) or str((row or {}).get("id") or "").startswith("perception-")
-    return {
+    env = {
         k: v for k, v in os.environ.items()
         if not any(s in k.upper() for s in ("KEY", "PASSWORD", "SECRET", "TOKEN"))
         and k not in ("DUDU_ROLE", "DUDU_TOKEN")
         and (not drop_proxy or k not in _PROXY_ENV_KEYS)
     }
+    if envelope_path is not None:
+        env["DUDU_ROUTINE_ENVELOPE"] = str(envelope_path)
+    return env
 
 
 def _capture_files(out_path, err_path):
@@ -701,10 +709,59 @@ class RoutineManager:
         self._send_breaker_alert(row, cnt_1h, cnt_24h, max_h, max_d, probe_gap, now_ts)
         return False, False, 0.0, f"触发唤醒熔断（1h={cnt_1h}/{max_h}，24h={cnt_24h}/{max_d}），已降频并告警主理"
 
-    def _enqueue_routine_letter(self, row, attempt, *, evidence=None):
-        if self.roles.get_role(row["to"]) is None:
+    def _enqueue_routine_letter(self, row, attempt, *, evidence=None, envelope=None, envelope_error=""):
+        from .envelope import append_daily_event, classify_envelope_route, make_safe_envelope, validate_envelope
+        role_obj = self.roles.get_role(row["to"])
+        if role_obj is None:
             logging.warning("例行任务 %s 跳过：角色 %s 不存在", row["id"], row["to"])
-            return False
+            return False, "，角色不存在", False
+        code = evidence.get("returncode") if isinstance(evidence, dict) else 0
+        st_raw = evidence.get("status_label") if isinstance(evidence, dict) else ""
+        failed_exec = isinstance(evidence, dict) and (code not in (None, 0) or st_raw == "命令超时")
+        forced_st = ("timeout" if (st_raw == "命令超时" or code == 124) else "failed") if failed_exec else "ok"
+        valid_env, _err = validate_envelope(envelope)
+        if valid_env is None:
+            sum_txt = (
+                f"例行 {row['id']} 退出码 {code}"
+                + (f"（信封非法：{_err or envelope_error}）" if (envelope is not None or envelope_error) else "")
+                if evidence is not None
+                else f"例行 {row['id']} 到点触发"
+            )
+            valid_env = make_safe_envelope(
+                status=forced_st,
+                needs_lead=True,
+                needs_owner=bool(row.get("needs_owner", False)),
+                summary=sum_txt,
+                refs=[f"routine:{row['id']}:{attempt}"],
+                fallback_summary=f"例行 {row['id']} 结束",
+            )
+        elif failed_exec:
+            valid_env = make_safe_envelope(
+                status=forced_st,
+                needs_lead=True,
+                needs_owner=bool(valid_env.get("needs_owner") or row.get("needs_owner", False)),
+                summary=f"例行 {row['id']} 失败（{st_raw or f'退出码 {code}'}）：{valid_env['summary']}",
+                refs=[*(valid_env.get("refs") or ()), f"routine:{row['id']}:{attempt}"],
+                fallback_summary=f"例行 {row['id']} 执行失败",
+            )
+        elif bool(row.get("needs_owner", False)) and not valid_env.get("needs_owner"):
+            valid_env = {**valid_env, "needs_owner": True}
+        eff_lane = None
+        eff_prio = None
+        if role_obj.get("lead"):
+            route = classify_envelope_route(valid_env)
+            if not failed_exec and not bool(row.get("needs_owner", False)) and route == "digest_only":
+                lead_dir = self.roles.role_files(role_obj)[0].parent
+                append_daily_event(
+                    self.base, lead_dir,
+                    source=f"routine:{row['id']}",
+                    status=valid_env["status"], summary=valid_env["summary"], todo="无", refs=valid_env.get("refs") or (),
+                    ts=float(self.wall_clock()),
+                )
+                logging.info("例行脚本按信封静默记账（未唤醒主理）：id=%s，attempt=%s", row["id"], attempt)
+                return False, "，已按信封静默记账（未唤醒主理）", True
+            eff_lane = "fg" if route == "fg" else "bg"
+            eff_prio = "high" if route == "fg" else None
         body = f"【例行任务：{row['id']}】\n{row['task']}"
         if evidence is not None:
             body += f"\n\n命令退出码：{evidence.get('returncode')}"
@@ -713,12 +770,13 @@ class RoutineManager:
         enq = self.mailbox.enqueue(
             row["to"], body, sender="routine", kind="routine",
             project=row.get("project"), title=row.get("title"),
+            priority=eff_prio, lane=eff_lane, envelope=valid_env,
             event_key=f"routine:{row['id']}:{attempt}", supersede_key=f"routine:{row['id']}",
         )
         if enq is not None:
             self._wake()
-            return True
-        return False
+            return True, "", False
+        return False, "，重复事件未入箱", False
 
     def _dispatch_routine_task(self, row, rt, attempt, *, evidence=None):
         if self.tasks is None:
@@ -739,10 +797,12 @@ class RoutineManager:
             if out := (evidence.get("output") or "").strip():
                 body += f"\n命令输出：\n{out}"
         body += (
-            "\n\n【静默闭环约束】若经核查无异常、无需拍板且无需打扰用户/主理，"
-            "请只输出 `[NO_REPLY]`（内核将自动静默归档并清理临时目录）；"
-            "仅在发现异常、需要决策或确需汇报时，才输出精简结构化结论（结论先行、关键依据与建议），"
-            f"内核会自动将结论回投「{row['to']}」。"
+            "\n\n【结构化收尾要求】任务结束前必须显式调用 `dudu task finish` 填写回执信封（系统只看信封字段路由，不从正文猜）：\n"
+            "- 无异常、无需主理处理且无需老板知悉：`dudu task finish --status ok --needs-lead false --needs-owner false --summary \"一句话结论\"`（仅记账，不唤醒主理）；\n"
+            "- 需要主理判断/编排：`--status ok|failed|timeout|blocked --needs-lead true --needs-owner false --summary \"一句话结论\"`；\n"
+            "- 需要老板拍板或知悉：`--status ok --needs-lead false --needs-owner true --summary \"一句话结论\"`。\n"
+            + ("（本例行配置了 needs_owner=true：只要发现需提醒老板的事项，调用 `dudu task finish` 时请传 `--needs-owner true`。）\n" if bool(row.get("needs_owner", False)) else "")
+            + "若未调用收尾命令就结束，系统会默认按 `needs_lead=true` 交主理复核。"
         )
         rb = str(row.get("backend") or "").strip().lower()
         if not rb:
@@ -785,25 +845,40 @@ class RoutineManager:
         self._wake()
         return True, f"，已派并行任务 {t['id']}"
 
-    def _dispatch_routine_wake(self, row, rt, attempt, *, evidence=None):
+    def _dispatch_routine_wake(self, row, rt, attempt, *, evidence=None, envelope=None, envelope_error=""):
         if row.get("dispatch") == "task":
-            return self._dispatch_routine_task(row, rt, attempt, evidence=evidence)
-        ok = self._enqueue_routine_letter(row, attempt, evidence=evidence)
-        return ok, ("" if ok else "，重复事件未入箱")
+            ok, note = self._dispatch_routine_task(row, rt, attempt, evidence=evidence)
+            return ok, note, False
+        return self._enqueue_routine_letter(row, attempt, evidence=evidence, envelope=envelope, envelope_error=envelope_error)
 
-    def _try_wake(self, row, rt, attempt, now_ts, *, code, output):
+    def _try_wake(self, row, rt, attempt, now_ts, *, code, output, status_label="", envelope=None, envelope_error=""):
         if self.roles.get_role(row["to"]) is None:
-            return False, "，目标角色不存在"
+            return False, "，目标角色不存在", False
+        failed_exec = (code not in (None, 0) or status_label == "命令超时")
+        if not failed_exec and row.get("dispatch") != "task" and not bool(row.get("needs_owner", False)) and envelope is not None:
+            from .envelope import classify_envelope_route, validate_envelope
+            v_env, _ = validate_envelope(envelope)
+            ro_chk = self.roles.get_role(row["to"])
+            if v_env is not None and ro_chk is not None and ro_chk.get("lead") and classify_envelope_route(v_env) == "digest_only":
+                _, note, digest_only = self._enqueue_routine_letter(
+                    row, attempt, evidence={"returncode": code, "output": output, "status_label": status_label},
+                    envelope=v_env, envelope_error=envelope_error,
+                )
+                return False, note, digest_only
         ok_brk, is_probe, probe_gap, brk_msg = self._allow_wake_under_breaker(row, rt, now_ts)
         if not ok_brk:
-            return False, f"，{brk_msg}"
-        ok, note = self._dispatch_routine_wake(row, rt, attempt, evidence={"returncode": code, "output": output})
+            return False, f"，{brk_msg}", False
+        ok, note, digest_only = self._dispatch_routine_wake(
+            row, rt, attempt,
+            evidence={"returncode": code, "output": output, "status_label": status_label},
+            envelope=envelope, envelope_error=envelope_error,
+        )
         if not ok:
-            return False, note
+            return False, note, digest_only
         self._record_wake(rt, now_ts, is_probe=is_probe, probe_gap=probe_gap)
-        return True, note
+        return True, note, digest_only
 
-    def _finalize_command(self, row, attempt, code, status, *, has_stdout, digest, stdout_digest=None, output=""):
+    def _finalize_command(self, row, attempt, code, status, *, has_stdout, digest, stdout_digest=None, output="", envelope=None, envelope_error=""):
         with file_lock(self.lock_path, exclusive=True):
             st = self._load_state_unlocked()
             rt = st["routines"].get(row["id"], {})
@@ -816,7 +891,8 @@ class RoutineManager:
                 atomic_json(self.state_path, st)
                 return
             wake, prev_dig = row.get("wake", "always"), rt.get("output_digest", hashlib.sha256(b"").hexdigest())
-            was_fail, woke = bool(rt.get("failing")), False
+            was_fail, woke, digest_only = bool(rt.get("failing")), False, False
+            raw_status_label = status
             if code is not None and code != 0:
                 streak = int(rt.get("fail_streak") or 0) + 1
                 rt["failing"] = True
@@ -829,7 +905,7 @@ class RoutineManager:
                     elif digest is not None and digest == rt.get("last_woken_failed_digest"):
                         status += "，与上次失败输出相同，未重复唤醒"
                     else:
-                        woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                        woke, note, _ = self._try_wake(row, rt, attempt, now_ts, code=code, output=output, status_label=raw_status_label, envelope=envelope, envelope_error=envelope_error)
                         status += note
                         if woke and digest is not None:
                             rt["last_woken_failed_digest"] = digest
@@ -838,7 +914,7 @@ class RoutineManager:
                     if same_fail:
                         status += "，与上次失败输出相同，未重复唤醒"
                     else:
-                        woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                        woke, note, _ = self._try_wake(row, rt, attempt, now_ts, code=code, output=output, status_label=raw_status_label, envelope=envelope, envelope_error=envelope_error)
                         status += note
                         if woke and digest is not None:
                             rt["last_woken_failed_digest"] = digest
@@ -862,29 +938,29 @@ class RoutineManager:
                             if (now_ts - last_at) < wait_sec:
                                 status += f"，与上次输出摘要相同，退避冷却中（{int(wait_sec)}s）"
                             else:
-                                woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                                woke, note, digest_only = self._try_wake(row, rt, attempt, now_ts, code=code, output=output, status_label=raw_status_label, envelope=envelope, envelope_error=envelope_error)
                                 status += note
-                                if woke:
+                                if woke or digest_only:
                                     rt["last_woken_output_at"] = now_ts
                                     rt["same_output_streak"] = o_streak + 1
                         else:
-                            woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                            woke, note, digest_only = self._try_wake(row, rt, attempt, now_ts, code=code, output=output, status_label=raw_status_label, envelope=envelope, envelope_error=envelope_error)
                             status += note
-                            if woke:
+                            if woke or digest_only:
                                 rt["last_woken_output_digest"] = eff_dig
                                 rt["last_woken_output_at"] = now_ts
                                 rt["same_output_streak"] = 0
                 elif wake != "never" and (was_fail or wake == "always" or (wake == "change" and digest is not None and digest != prev_dig)):
-                    woke, note = self._try_wake(row, rt, attempt, now_ts, code=code, output=output)
+                    woke, note, digest_only = self._try_wake(row, rt, attempt, now_ts, code=code, output=output, status_label=raw_status_label, envelope=envelope, envelope_error=envelope_error)
                     status += note
-                    if was_fail and not woke:
+                    if was_fail and not (woke or digest_only):
                         clear_fail = False
                 if clear_fail:
                     rt.pop("failing", None)
                     rt.pop("fail_streak", None)
                     rt.pop("last_failed_digest", None)
                     rt.pop("last_woken_failed_digest", None)
-            skip_change_digest = (code is None or code == 0) and wake == "change" and digest is not None and digest != prev_dig and not woke
+            skip_change_digest = (code is None or code == 0) and wake == "change" and digest is not None and digest != prev_dig and not (woke or digest_only)
             if not rt.get("version") or rt.get("version") == _sig_obj(row):
                 if digest is not None and not skip_change_digest:
                     rt["output_digest"] = digest
@@ -895,14 +971,16 @@ class RoutineManager:
             atomic_json(self.state_path, st)
 
     def _run_command_worker(self, row, attempt, *, lease_held=False):
+        from .envelope import load_envelope_file
         rdir = self.runs_dir / f"{row['id']}-{attempt}"
         rdir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        out_p, err_p = rdir / "stdout.log", rdir / "stderr.log"
+        out_p, err_p, env_p = rdir / "stdout.log", rdir / "stderr.log", rdir / "envelope.json"
         has_out, dig, out_dig, output, code, status = False, None, None, "", 127, "命令执行失败"
+        env_obj, env_err = None, ""
         try:
             cwd_dir = str(Path(row["cwd"]).expanduser()) if row.get("cwd") else None
             with out_p.open("wb") as of, err_p.open("wb") as ef:
-                proc = subprocess.Popen(row["command"], cwd=cwd_dir, env=_command_env(row),
+                proc = subprocess.Popen(row["command"], cwd=cwd_dir, env=_command_env(row, envelope_path=env_p),
                                         stdin=subprocess.DEVNULL, stdout=of, stderr=ef, start_new_session=True)
             try:
                 code, status = proc.wait(timeout=row.get("timeout_seconds")), ""
@@ -911,13 +989,17 @@ class RoutineManager:
                 kill_pgid(proc.pid, signal.SIGKILL)
                 code, status = proc.wait(), "命令超时"
             has_out, dig, out_dig, output = _capture_files(out_p, err_p)
+            env_obj, env_err = load_envelope_file(env_p)
         except (OSError, ValueError) as exc:
             code, status = 127, f"启动或执行命令失败（{type(exc).__name__}）"
             output, dig = status, hashlib.sha256(status.encode("utf-8")).hexdigest()
             out_dig = None
         finally:
             try:
-                self._finalize_command(row, attempt, code, status, has_stdout=has_out, digest=dig, stdout_digest=out_dig, output=output)
+                self._finalize_command(
+                    row, attempt, code, status, has_stdout=has_out, digest=dig, stdout_digest=out_dig,
+                    output=output, envelope=env_obj, envelope_error=env_err,
+                )
             finally:
                 with self._active_lock:
                     self._active_cmds.pop(row["id"], None)
@@ -1110,7 +1192,12 @@ class RoutineManager:
                         if not rt.get("res_sig"):
                             rt["res_sig"] = res_sig
                             changed = True
-                    new_slot = rt.get("slot") is None or slot > rt["slot"]
+                    had_slot = rt.get("slot") is not None
+                    if not had_slot and slot < minute and not was_deferred:
+                        rt["slot"], changed = minute, True
+                        logging.info("例行任务 %s：新例行首次扫描，初始化时间基线为当前时刻（minute=%d）", ident, minute)
+                        continue
+                    new_slot = (not had_slot) or slot > rt["slot"]
                     if new_slot:
                         rt["slot"], changed = slot, True
                         if ts - slot * 60 > CATCHUP_SECONDS and not was_deferred:
@@ -1201,7 +1288,7 @@ class RoutineManager:
                             if not ok_brk:
                                 rt.update(last_run=ts, phase="done", attempt=attempt, woke=False, result=brk_msg, version=ver)
                             else:
-                                ok, note = self._dispatch_routine_wake(row, rt, attempt)
+                                ok, note, _ = self._dispatch_routine_wake(row, rt, attempt)
                                 if ok:
                                     self._record_wake(rt, ts, is_probe=is_probe, probe_gap=probe_gap)
                                 default_ok = "已派并行任务" if row.get("dispatch") == "task" else "已投递信箱"

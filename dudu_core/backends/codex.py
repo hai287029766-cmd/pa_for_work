@@ -133,7 +133,7 @@ def build_argv(binary, prompt, *, model, effort=DEFAULT_EFFORT, session=None, sa
 def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=None, cfg=None,
         idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, network=None, tool_read_dirs=(), tool_state_dirs=(),
-        read_only=False, state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
+        read_only=False, extra_write_deny=(), state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
         max_tool_steps=None, soft_timeout=None):
     resolved_model = resolve_model(model=model, cfg=cfg)
@@ -151,10 +151,16 @@ def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=N
         "read-only" if ro else "workspace-write", cfg=cfg, state_base=state_base, config_override=config_override,
         cwd=cwd, writable_roots=() if ro else (list(writable_roots or ()) if task_session else list(add_dirs or ())),
         repo=None if ro else repo, network=False if ro else network, task_session=False if ro else task_session,
-        role_socket=role_sock, shell_env=_shell_env_subset(env, task_session=task_session),
+        lead=lead, role_socket=role_sock, shell_env=_shell_env_subset(env, task_session=task_session),
         tool_read_dirs=() if ro else tool_read_dirs, tool_state_dirs=() if ro else tool_state_dirs,
+        extra_write_deny=extra_write_deny,
     )
-    argv = build_argv(binary, prompt, model=resolved_model, effort=resolved_effort, session=None if ro else session, sandbox_configs=sandbox_configs)
+    # 始终保留 Codex 原生内层沙箱（严禁传 --dangerously-bypass-approvals-and-sandbox 扩大 ~/.codex/auth.json 可读面）；
+    # 后台道由 codex_sandbox_settings 将角色目录本身设 read 并仅放行 scratch，由 Codex 原生 XNU Seatbelt 拦截大小写与 rename 绕过。
+    argv = build_argv(
+        binary, prompt, model=resolved_model, effort=resolved_effort,
+        session=None if ro else session, sandbox_configs=sandbox_configs,
+    )
     return exec_backend(
         argv, env=env, cwd=cwd, idle=idle, terminal=codex_terminal,
         frame_activity=codex_tool_activity(clock=clock), parse_fn=parse_output,

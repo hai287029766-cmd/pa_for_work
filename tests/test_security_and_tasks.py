@@ -74,7 +74,11 @@ class TestSecurityAndTasks(IsolatedDuduTestCase):
         self.assertIn(f"read_file({home}/.codex/auth.json)", deny)
         self.assertIn(f"read_file({home}/.config/dudu-core)", deny)
         self.assertIn(f"read_file({home}/Library/Keychains)", deny)
-        self.assertIn(f"read_file({self.state_dir})", deny)
+        # 主理仅开放 state_dir/{job-runs,tasks} 只读，其余状态文件与凭据仍禁读，且整目录禁写
+        self.assertIn(f"read_file({self.state_dir}/approvals.json)", deny)
+        self.assertIn(f"read_file({self.state_dir}/board_token)", deny)
+        self.assertNotIn(f"read_file({self.state_dir}/job-runs)", deny)
+        self.assertNotIn(f"read_file({self.state_dir}/tasks)", deny)
         # 禁写内核目录与本仓库运行副本
         self.assertIn(f"write_file({home}/.local/state/dudu-core)", deny)
         self.assertIn(f"write_file({home}/.config/dudu-core)", deny)

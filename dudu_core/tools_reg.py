@@ -1,6 +1,7 @@
 """工具登记表 tools.json、dudu tool 路由与代跑、对外工具审批及运行记录（G2 / 默认拒绝）。"""
 import copy
 import itertools
+import logging
 import math
 import os
 import re
@@ -149,6 +150,7 @@ def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
             raise ToolError(f"工具「{clean}」readonly_actions 包含无效子命令：{item!r}")
         if sa not in readonly_actions:
             readonly_actions.append(sa)
+    readonly_params = _norm_param_list(raw.get("readonly_params"))
     for bk in ("sandbox_ok", "host_internal", "host_readonly", "needs_credentials", "outward", "irreversible", "strip_proxy", "write_tool", "authz_managed"):
         if bk in raw and type(raw[bk]) is not bool:
             raise ToolError(f"工具「{clean}」{bk} 须为布尔值")
@@ -190,7 +192,7 @@ def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
         "needs_credentials": bool(raw.get("needs_credentials", False)),
         "outward": bool(raw.get("outward", False)), "irreversible": bool(raw.get("irreversible", False)),
         "params": params, "path_params": path_params, "bool_params": bool_params, "free_params": free_params,
-        "readonly_actions": readonly_actions, "allowed_subcommands": allowed_subcommands,
+        "readonly_actions": readonly_actions, "readonly_params": readonly_params, "allowed_subcommands": allowed_subcommands,
         "int_ranges": int_ranges, "allowed_path_roots": allowed_path_roots, "strip_proxy": strip_proxy,
         "write_tool": write_tool, "authz_managed": authz_managed,
         "tool_dirs": list(dict.fromkeys(_expand_path(p) for p in (raw.get("tool_dirs") or ()) if str(p or "").strip())),
@@ -199,8 +201,93 @@ def _normalize_tool_entry(name, raw, *, state_base=None, config_override=None):
     }
 
 
+_DEFAULT_SAFE_READONLY_PARAMS = frozenset({
+    "pool", "dry_run", "json", "text", "days", "status", "keyword",
+    "space", "type", "assignee", "priority", "id", "name",
+    "offset", "page", "format",
+})
+
+
+def is_help_tool_args(tool, extra_args):
+    """判定工具参数是否包含独立的 --help / -h（支持可选合法首子命令，仅在 -- 之前且前置参数已声明）。"""
+    if not isinstance(extra_args, (list, tuple)) or not extra_args:
+        return False
+    bool_set = {norm_param_key(p) for p in ((tool or {}).get("bool_params") or ()) if str(p or "").strip()}
+    val_set = {
+        norm_param_key(p)
+        for p in (*((tool or {}).get("params") or ()), *((tool or {}).get("path_params") or ()), *((tool or {}).get("free_params") or ()))
+        if str(p or "").strip()
+    }
+    idx = 0
+    s0 = str(extra_args[0])
+    if s0 and not s0.startswith("-") and s0 != "--":
+        allowed_subs = {str(x).strip() for x in ((tool or {}).get("allowed_subcommands") or ()) if str(x or "").strip()}
+        ro_acts = {str(x).strip() for x in ((tool or {}).get("readonly_actions") or ()) if str(x or "").strip()}
+        if allowed_subs:
+            valid_sub = s0 in allowed_subs
+        elif ro_acts:
+            valid_sub = (s0 in ro_acts) or bool(_SUBCMD_RE.fullmatch(s0))
+        else:
+            valid_sub = bool(_SUBCMD_RE.fullmatch(s0))
+        if not valid_sub:
+            return False
+        idx = 1
+    skip_next = False
+    for tok in extra_args[idx:]:
+        s = str(tok)
+        if skip_next:
+            skip_next = False
+            continue
+        if s == "--":
+            return False
+        if s in ("-h", "--help"):
+            return True
+        if s.startswith("--"):
+            if "=" in s:
+                fn = norm_param_key(s.split("=", 1)[0])
+                if fn not in val_set and fn not in bool_set:
+                    return False
+                continue
+            fn = norm_param_key(s)
+            if fn in bool_set:
+                continue
+            if fn in val_set:
+                skip_next = True
+                continue
+            return False
+        return False
+    return False
+
+
+def format_tool_local_help(tool):
+    """生成工具的本地用法说明（不触发宿主命令执行，也不弹审批卡）。"""
+    lines = [f"工具：{tool.get('name', '')}"]
+    if tool.get("description"):
+        lines.append(f"说明：{tool['description']}")
+    if subs := list(tool.get("allowed_subcommands") or ()):
+        lines.append("允许子命令：" + "、".join(subs))
+    if ro_acts := list(tool.get("readonly_actions") or ()):
+        lines.append("免审只读子命令：" + "、".join(ro_acts))
+    if ro_ps := list(tool.get("readonly_params") or ()):
+        lines.append("只读参数白名单：" + "、".join(f"--{p.replace('_', '-')}" for p in ro_ps))
+    pparams = list(tool.get("path_params") or ())
+    pp_set = set(pparams)
+    if params := [p for p in (tool.get("params") or ()) if p not in pp_set]:
+        lines.append("值参数：" + "、".join(f"--{p.replace('_', '-')}" for p in params))
+    if bparams := list(tool.get("bool_params") or ()):
+        lines.append("布尔开关：" + "、".join(f"--{p.replace('_', '-')}" for p in bparams))
+    if pparams:
+        lines.append("路径参数：" + "、".join(f"--{p.replace('_', '-')}" for p in pparams))
+    if fparams := list(tool.get("free_params") or ()):
+        lines.append("自由文本参数：" + "、".join(f"--{p.replace('_', '-')}" for p in fparams))
+    if isinstance(ranges := tool.get("int_ranges"), dict) and ranges:
+        lines.append("整数区间：" + "、".join(f"{k}=[{v[0]}..{v[1]}]" for k, v in ranges.items() if isinstance(v, (list, tuple)) and len(v) == 2))
+    lines.append("提示：此帮助由 dudu-core 本地直接返回，未执行宿主命令、未触发审批。")
+    return "\n".join(lines) + "\n"
+
+
 def is_readonly_tool_call(tool, extra_args):
-    """判定对外混合工具的本次调用是否严格命中免审只读子命令（禁位置参数、禁 limit/write 等写参数）。"""
+    """判定对外混合工具的本次调用是否严格命中免审只读子命令及安全参数白名单。"""
     if not isinstance(tool, dict) or not (tool.get("readonly_actions") or ()):
         return False
     try:
@@ -209,13 +296,24 @@ def is_readonly_tool_call(tool, extra_args):
         return False
     if not args or args[0] not in tool["readonly_actions"]:
         return False
+    if "--" in args[1:]:
+        return False
     parsed, ok = parse_call_params(
         args[1:],
         declared_params=[*(tool.get("params") or ()), *(tool.get("free_params") or ())],
         bool_params=tool.get("bool_params") or (),
         allow_positional=False,
     )
-    return bool(ok and "limit" not in parsed and "write" not in parsed)
+    if not ok:
+        return False
+    keys = set(parsed.keys())
+    ro_wl = {norm_param_key(p) for p in (tool.get("readonly_params") or ()) if str(p or "").strip()}
+    if ro_wl:
+        return keys.issubset(ro_wl)
+    fp_pp = {norm_param_key(p) for p in (*(tool.get("free_params") or ()), *(tool.get("path_params") or ())) if str(p or "").strip()}
+    if keys & fp_pp:
+        return False
+    return keys.issubset(_DEFAULT_SAFE_READONLY_PARAMS)
 
 
 def validate_host_internal_call(tool, extra_args, *, state_base=None, config_override=None):
@@ -369,14 +467,15 @@ class ToolStore:
     def add_tool(self, name, *, command, cwd="", description="", sandbox_ok=False,
                  host_internal=False, host_readonly=False, needs_credentials=False, outward=False,
                  irreversible=False, params=None, path_params=None, bool_params=None, free_params=None,
-                 readonly_actions=None, allowed_subcommands=None, int_ranges=None, allowed_path_roots=None,
+                 readonly_actions=None, readonly_params=None, allowed_subcommands=None, int_ranges=None, allowed_path_roots=None,
                  strip_proxy=False, write_tool=False, authz_managed=False, tool_dirs=None, state_dirs=None, env=None, timeout_seconds=None):
         entry = _normalize_tool_entry(name, {
             "command": command, "cwd": cwd, "description": description, "sandbox_ok": sandbox_ok,
             "host_internal": host_internal, "host_readonly": host_readonly,
             "needs_credentials": needs_credentials, "outward": outward, "irreversible": irreversible,
             "params": params or [], "path_params": path_params or [], "bool_params": bool_params or [], "free_params": free_params or [],
-            "readonly_actions": readonly_actions or [], "allowed_subcommands": allowed_subcommands or [],
+            "readonly_actions": readonly_actions or [], "readonly_params": readonly_params or [],
+            "allowed_subcommands": allowed_subcommands or [],
             "int_ranges": {} if int_ranges is None else int_ranges,
             "allowed_path_roots": allowed_path_roots or [], "strip_proxy": strip_proxy,
             "write_tool": bool(write_tool), "authz_managed": bool(authz_managed),
@@ -452,13 +551,38 @@ class ToolStore:
             authz_store=self.authz, roles_store=self.roles,
             state_base=self.base, config_override=self.config_override,
         )
+        if az["decision"] == "deny" and (az.get("hard_guard") or az.get("rule_id")):
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_deny", status="denied",
+                                    role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
+                                    project=project, command=full_argv, cwd=tool.get("cwd") or "",
+                                    policy_id=az.get("rule_id")))
+            logging.info("沙箱或权限拦截（authz_deny）：tool=%s，role=%s，rule=%s，reason=%s", tool["name"], caller_role, az.get("rule_id") or "-", az["reason"])
+            raise PermissionError(az["reason"])
+
+        if is_help_tool_args(tool, args):
+            help_text = format_tool_local_help(tool)
+            self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="local_help", status="ok",
+                                    role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
+                                    project=project, command=full_argv, cwd=tool.get("cwd") or "",
+                                    returncode=0, duration_ms=0, stdout_preview=_clip(help_text, 400)))
+            logging.info("工具帮助本地直返（免审）：tool=%s，role=%s", tool["name"], caller_role)
+            return {"mode": "proxied", "call_id": call_id, "tool": tool["name"], "returncode": 0,
+                    "status": "ok", "outcome_status": "ok", "stdout": help_text, "stderr": "", "duration_ms": 0}
+
+        if (allowed_subs := list(tool.get("allowed_subcommands") or ())) and (not args or args[0] not in allowed_subs):
+            msg = f"工具「{tool['name']}」仅允许子命令：{', '.join(allowed_subs)}"
+            logging.info("沙箱或权限拦截（子命令越界）：tool=%s，role=%s，args=%s", tool["name"], caller_role, args[:3])
+            raise ToolError(msg)
+
         if az["decision"] == "deny":
             self.log_call(self._rec(call_id=call_id, tool=tool["name"], mode="authz_deny", status="denied",
                                     role=caller_role, task_id=task_id, run_id=run_id, letter_id=letter_id,
                                     project=project, command=full_argv, cwd=tool.get("cwd") or "",
                                     policy_id=az.get("rule_id")))
+            logging.info("沙箱或权限拦截（authz_deny）：tool=%s，role=%s，rule=%s，reason=%s", tool["name"], caller_role, az.get("rule_id") or "-", az["reason"])
             raise PermissionError(az["reason"])
         if mode == "local" and not allow_local:
+            logging.info("沙箱或权限拦截（禁止沙箱任务调本地工具）：tool=%s，role=%s，task=%s", tool["name"], caller_role, task_id or "-")
             raise PermissionError(f"工具「{tool['name']}」为 sandbox_ok 本地工具，不允许在 agy 沙箱任务中经 dudu tool 本地执行（防绕过沙箱）")
         if az["decision"] == "auto":
             if mode == "local":
@@ -591,6 +715,7 @@ class ToolStore:
             "authz_managed": is_authz_managed_tool(tool, config_override=self.config_override), "write_tool": bool(tool.get("write_tool")),
             "declared_params": list(tool.get("params") or ()), "path_params": list(tool.get("path_params") or ()),
             "bool_params": list(tool.get("bool_params") or ()), "free_params": list(tool.get("free_params") or ()),
+            "allowed_subcommands": list(tool.get("allowed_subcommands") or ()),
             "strip_proxy": bool(tool.get("strip_proxy")),
             "caller_role": caller_role, "task_id": task_id, "run_id": run_id, "letter_id": letter_id,
             "project": project, "status": "pending", "created_at": float(self.clock()), "decided_at": None, "result": None,

@@ -357,19 +357,24 @@ def _mentions_target(mentions, target_open_id=""):
     return False
 
 
-def normalize_card_action(raw, *, owner_open_id, dm_chat_id):
+def normalize_card_action(raw, *, owner_open_id, dm_chat_id, log_drop=False):
     """规范化并严格校验飞书卡片交互回调：仅放行已配对本人私聊中的审批按钮点击（fail-closed）。"""
-    if not isinstance(raw, dict):
+    def _drop(reason, extra=""):
+        if log_drop:
+            logging.info("card.action.trigger 丢弃：原因=%s%s", reason, f"（{extra}）" if extra else "")
         return None
+
+    if not isinstance(raw, dict):
+        return _drop("事件体不是对象")
     owner, exp_chat = str(owner_open_id or "").strip(), str(dm_chat_id or "").strip()
     if not owner or not exp_chat:
-        return None
+        return _drop("尚未完成本人私聊配对")
 
     if isinstance(raw.get("event"), dict) and isinstance(raw.get("header"), dict):
         hdr, ev = raw["header"], raw["event"]
         ev_type = str(hdr.get("event_type") or "").strip()
         if ev_type != EVENT_CARD_ACTION:
-            return None
+            return _drop("非卡片交互事件", ev_type)
         eid = str(hdr.get("event_id") or "").strip()
         op = ev.get("operator") if isinstance(ev.get("operator"), dict) else {}
         ctx = ev.get("context") if isinstance(ev.get("context"), dict) else {}
@@ -383,7 +388,7 @@ def normalize_card_action(raw, *, owner_open_id, dm_chat_id):
     else:
         ev_type = str(raw.get("type") or "").strip()
         if ev_type != EVENT_CARD_ACTION:
-            return None
+            return _drop("非卡片交互事件", ev_type)
         eid = str(raw.get("event_id") or "").strip()
         op_id = str(raw.get("operator_id") or "").strip()
         cid = str(raw.get("chat_id") or "").strip()
@@ -393,22 +398,22 @@ def normalize_card_action(raw, *, owner_open_id, dm_chat_id):
         aval = raw.get("action_value")
 
     if op_id != owner or cid != exp_chat:
-        return None
+        return _drop("非本人或非配对私聊", f"op_match={op_id == owner},chat_match={cid == exp_chat}")
     if atag != "button":
-        return None
+        return _drop("非按钮动作", atag)
     if isinstance(aval, str):
         aval = _parse_json_obj(aval)
     if not isinstance(aval, dict):
-        return None
+        return _drop("按钮载荷不是对象")
     if str(aval.get("dudu_action") or "").strip() != "approval_decide":
-        return None
+        return _drop("非审批卡片动作", str(aval.get("dudu_action") or ""))
     apr_id = str(aval.get("approval_id") or "").strip()
     dec = str(aval.get("decision") or "").strip().lower()
     if not apr_id or dec not in _ALLOWED_CARD_DECISIONS:
-        return None
+        return _drop("审批编号缺失或决策非法", f"apr={apr_id},dec={dec}")
     if not eid:
         if not tok:
-            return None
+            return _drop("event_id 与 token 同时缺失")
         eid = hashlib.sha256(json.dumps([tok, mid, apr_id, dec], ensure_ascii=False).encode("utf-8")).hexdigest()[:24]
     return {
         "event_kind": "card_action",
@@ -1450,10 +1455,12 @@ class FeishuChannel:
 
     def accept_card_action(self, raw_item):
         cfg = self._cfg()
+        logging.info("card.action.trigger 收到原始回调事件")
         norm = normalize_card_action(
             raw_item,
             owner_open_id=get_setting("owner.open_id", "", config=cfg),
             dm_chat_id=get_setting("feishu.dm_chat_id", "", config=cfg),
+            log_drop=True,
         )
         if norm is None:
             return None
@@ -1465,7 +1472,11 @@ class FeishuChannel:
             st["seen"][dkey] = int(float(self.wall_clock()) * 1000)
             return True
 
-        return norm if self._mutate_state(_mark) else None
+        if not self._mutate_state(_mark):
+            logging.info("card.action.trigger 丢弃：原因=重复事件去重（event_id=%s，apr=%s）", norm["event_id"], norm["approval_id"])
+            return None
+        logging.info("card.action.trigger 已接收：event_id=%s，apr=%s，decision=%s", norm["event_id"], norm["approval_id"], norm["decision"])
+        return norm
 
     def step_receive_card_actions(self):
         return self._drain_queue(self._card_pushed, self.accept_card_action)

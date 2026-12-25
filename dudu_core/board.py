@@ -351,10 +351,24 @@ class BoardBuilder:
             if (pid := ev.get("project")) and pid not in proj_warn and ev.get("kind") in ("card_not_updated", "card_updated"):
                 proj_warn[pid] = ev.get("kind") == "card_not_updated" and _is_within_24h(ev.get("time"), now)
 
+        dual_lane = bool(get_setting("lead.dual_lane", False, config=cfg))
         agents = []
         for role in self.roles.list_roles():
             rname = role["name"]
-            running, queued = self.mailbox.role_snapshot(rname)
+            is_lead_r = bool(role.get("lead"))
+            running, queued = self.mailbox.role_snapshot(rname, lane=("fg" if (is_lead_r and dual_lane) else None))
+            bg_running, bg_queued = (
+                self.mailbox.role_snapshot(rname, lane="bg")
+                if is_lead_r else (None, [])
+            )
+            if is_lead_r and not dual_lane:
+                # 单道模式下仅在热回滚遗留真实后台执行中轮次时展示 bg_lane，且不遮蔽同时在跑的前台轮次。
+                if bg_running is not None and bg_running.get("claimed_lane") != "bg":
+                    bg_running = None
+                if bg_running is not None and running is not None and running.get("id") == bg_running.get("id"):
+                    fg_cand, _ = self.mailbox.role_snapshot(rname, lane="fg")
+                    running = fg_cand if (fg_cand is not None and fg_cand.get("id") != bg_running.get("id")) else None
+                bg_queued = []
             finished = self.mailbox.recent_finished(rname, limit=5)
             active_tasks = [
                 {"id": t["id"], "title": t.get("title") or _one_line(t.get("text"), 32), "backend": t["backend"],
@@ -376,6 +390,17 @@ class BoardBuilder:
             else:
                 now_box = {"state": "idle", "state_label": "空闲", "letter_id": None, "title": "", "project": None,
                            "started_at": None, "elapsed_seconds": 0, "elapsed_text": "", "active_tasks": active_tasks}
+            if is_lead_r and (dual_lane or bg_running is not None):
+                bg_lp = (live_map.get(f"{rname}:bg") or {}).get("phase")
+                if bg_running is not None:
+                    bg_el = max(0.0, now - float(bg_running.get("started_at") or bg_running.get("created") or now))
+                    bg_st, bg_lbl = (("switching", "换底座中") if bg_lp == "switching" else (("retrying", "卡住重试中") if (bg_lp == "retrying" or int(bg_running.get("stall_count") or 0) > 0) else ("running", "在干活")))
+                    bg_box = {"enabled": dual_lane, "state": bg_st, "state_label": bg_lbl, "letter_id": bg_running["id"],
+                              "title": letter_title(bg_running), "elapsed_text": fmt_duration(bg_el), "queued_count": len(bg_queued)}
+                else:
+                    bg_box = {"enabled": dual_lane, "state": "idle", "state_label": "空闲", "letter_id": None,
+                              "title": "", "elapsed_text": "", "queued_count": len(bg_queued)}
+                now_box["bg_lane"] = bg_box
 
             rh = [ev for ev in health_all if ev.get("role") == rname]
             lcard = next((ev for ev in rh if ev.get("kind") in ("card_not_updated", "card_updated")), None)
@@ -681,18 +706,40 @@ def _bucket_brief(b):
 
 def format_status_text(roles, mailbox, tasks, *, now=None, cfg=None):
     ts, cfg_eff, lines = float(time.time() if now is None else now), (cfg if cfg is not None else load_config()), []
+    dual_lane = bool(get_setting("lead.dual_lane", False, config=cfg_eff))
     for role in roles.list_roles():
-        running, queued = mailbox.role_snapshot(role["name"])
+        is_lead_r = bool(role.get("lead"))
+        running, queued = mailbox.role_snapshot(role["name"], lane=("fg" if (is_lead_r and dual_lane) else None))
+        drain_bg_run = None
+        if is_lead_r and not dual_lane:
+            cand_bg, _ = mailbox.role_snapshot(role["name"], lane="bg")
+            if cand_bg is not None and cand_bg.get("claimed_lane") == "bg":
+                drain_bg_run = cand_bg
+                if running is not None and running.get("id") == drain_bg_run.get("id"):
+                    fg_cand, _ = mailbox.role_snapshot(role["name"], lane="fg")
+                    running = fg_cand if (fg_cand is not None and fg_cand.get("id") != drain_bg_run.get("id")) else None
         rcnt = mailbox.running_count(role["name"]) if hasattr(mailbox, "running_count") else (1 if running else 0)
+        eff_rcnt = max(0, rcnt - (1 if drain_bg_run is not None else 0))
         spec = format_backend_spec(role.get("backend"), role.get("model") or "", role.get("effort") or "", cfg=cfg_eff)
         if running is not None:
             proj = f"｜项目：{running['project']}" if running.get("project") else ""
             dur = fmt_duration(ts - float(running.get("started_at") or running.get("created") or ts))
-            pnote = f"（{rcnt} 个并行子会话）" if rcnt > 1 else ""
+            pnote = f"（{eff_rcnt} 个并行子会话）" if (eff_rcnt > 1 and not (is_lead_r and dual_lane)) else ""
             busy = f"在忙{pnote}：「{letter_title(running, 28)}」（已跑 {dur}{proj}）"
         else:
             busy = "空闲"
         lines.append(f"{role['name']}｜底座：{spec}｜{busy}｜排队 {len(queued)} 封")
+        if is_lead_r and dual_lane:
+            bg_run, bg_q = mailbox.role_snapshot(role["name"], lane="bg")
+            if bg_run is not None:
+                bg_dur = fmt_duration(ts - float(bg_run.get("started_at") or bg_run.get("created") or ts))
+                bg_busy = f"在忙：「{letter_title(bg_run, 28)}」（已跑 {bg_dur}）"
+            else:
+                bg_busy = "空闲"
+            lines.append(f"{role['name']}:bg｜后台道｜{bg_busy}｜排队 {len(bg_q)} 封")
+        elif drain_bg_run is not None:
+            bg_dur = fmt_duration(ts - float(drain_bg_run.get("started_at") or drain_bg_run.get("created") or ts))
+            lines.append(f"{role['name']}:bg｜后台道（回滚排空中）｜在忙：「{letter_title(drain_bg_run, 28)}」（已跑 {bg_dur}）")
     rt, qt = tasks.list_tasks(statuses=("running",)), tasks.list_tasks(statuses=("queued",))
     if rt or qt:
         lines.append(f"任务会话｜运行中 {len(rt)} 个｜排队 {len(qt)} 个")
@@ -890,7 +937,7 @@ def build_outward_approval_card(apr, *, project_label="", dir_targets=None, inte
         else:
             template = "grey"
             title = f"【已处理｜{topic}｜{caller}】对外工具审批：{apr['tool']}"
-        note_text = str(resolved_note or resolved_status).strip()[:300]
+        note_text = str(resolved_note or resolved_status).strip()[:600]
         elements.append({"tag": "markdown", "content": f"{base_body}\n- **处理结果**：{note_text}"})
     else:
         template = "orange"

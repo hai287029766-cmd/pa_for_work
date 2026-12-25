@@ -119,7 +119,7 @@ class TestRoutineTaskAndUserBatch(IsolatedDuduTestCase):
             self.assertEqual(t1["effective_tier"], "light")
             self.assertTrue(t1["silent_no_reply"])
             self.assertIn("STATE_CHANGED=1", t1["text"])
-            self.assertIn("[NO_REPLY]", t1["text"])
+            self.assertIn("dudu task finish", t1["text"])
             self.assertEqual(t1["model"], "gemini-4-neon-medium")
 
             # 3) 防重叠：上一任务仍 queued 时再次命中，不重复创建任务
@@ -170,24 +170,27 @@ class TestRoutineTaskAndUserBatch(IsolatedDuduTestCase):
             self.assertEqual(tasks[0]["mutex_mode"], "shared")
             self.assertEqual(len(kernel.mailbox.list_letters(lead, statuses=("queued",))), 0)
 
-            # 1) 裸 [NO_REPLY] 静默闭环：不入箱、不叫醒主理、清 scratch_dir
+            # 1) 显式调用收尾信封（ok / needs_lead=false / needs_owner=false）静默记账：不入箱、不叫醒主理、清 scratch_dir
             sd1 = Path(tasks[0]["scratch_dir"])
             self.assertTrue(sd1.is_dir())
-            kernel.tasks.complete(tasks[0]["id"], "[NO_REPLY]")
+            kernel.tasks.set_envelope(tasks[0]["id"], {"status": "ok", "needs_lead": False, "needs_owner": False, "summary": "巡检无异常"})
+            kernel.tasks.complete(tasks[0]["id"], "无异常")
             kernel.flush_task_batches(force=True)
             self.assertFalse(sd1.exists())
             self.assertEqual(len(kernel.mailbox.list_letters(lead, statuses=("queued",))), 0)
 
-            # 2) 带 [META:...] 前缀的 [NO_REPLY] 同样静默闭环
+            # 2) 未调用 dudu task finish 就结束（即使正文是 [NO_REPLY]），默认 needs_lead=true 交主理复核
             t_meta_nr = kernel.tasks.create(
-                owner_role=lead, backend="gemini", text="巡检", tier="light",
+                owner_role=lead, backend="gemini", text="巡检未收尾", tier="light",
                 routine_id="r-meta-nr", silent_no_reply=True,
             )
             sd_meta = Path(t_meta_nr["scratch_dir"])
             kernel.tasks.complete(t_meta_nr["id"], "[META:纯告知|例行巡检]\n[NO_REPLY]")
             kernel.flush_task_batches(force=True)
             self.assertFalse(sd_meta.exists())
-            self.assertEqual(len(kernel.mailbox.list_letters(lead, statuses=("queued",))), 0)
+            self.assertEqual(len(kernel.mailbox.list_letters(lead, statuses=("queued",))), 1)
+            l_fb = kernel.mailbox.claim_next(lead, "r-chk-fb")
+            kernel.mailbox.complete(lead, l_fb["id"], "ok")
 
             # 3) 失败任务不得静默吞掉，必须上报主理
             t_fail = kernel.tasks.create(
@@ -211,7 +214,9 @@ class TestRoutineTaskAndUserBatch(IsolatedDuduTestCase):
                 routine_id="r-mix-2", silent_no_reply=True,
             )
             sd_mix1, sd_mix2 = Path(t_mix_nr["scratch_dir"]), Path(t_mix_rep["scratch_dir"])
-            kernel.tasks.complete(t_mix_nr["id"], "[NO_REPLY]")
+            kernel.tasks.set_envelope(t_mix_nr["id"], {"status": "ok", "needs_lead": False, "needs_owner": False, "summary": "静默无异常"})
+            kernel.tasks.complete(t_mix_nr["id"], "静默完成")
+            kernel.tasks.set_envelope(t_mix_rep["id"], {"status": "ok", "needs_lead": False, "needs_owner": True, "summary": "发现 1 个异常单待确认"})
             kernel.tasks.complete(t_mix_rep["id"], "[META:需决策|例行告警]\n发现 1 个异常单待确认")
             kernel.flush_task_batches(force=True)
             self.assertFalse(sd_mix1.exists())
@@ -412,8 +417,9 @@ class TestRoutineTaskAndUserBatch(IsolatedDuduTestCase):
             self.assertTrue(wait_until(lambda: len(kernel.tasks.list_tasks(routine_id="r-chg")) == 2, timeout=5.0))
             self.assertIn("V2", [x for x in kernel.tasks.list_tasks(routine_id="r-chg") if x["id"] != t_v1["id"]][0]["text"])
 
-            # 5) silent_no_reply 任务带 commit 或 [META:需决策|...] 不得静默吞掉
+            # 5) 即使信封标 ok/needs_owner=false，一旦带 needs_lead=true 或未调用收尾命令就不得静默吞掉
             t_dec = kernel.tasks.create(owner_role=lead, backend="gemini", text="需拍板", tier="light", routine_id="r-dec", silent_no_reply=True)
+            kernel.tasks.set_envelope(t_dec["id"], {"status": "ok", "needs_lead": False, "needs_owner": True, "summary": "需拍板"})
             kernel.tasks.complete(t_dec["id"], "[META:需决策|例行]\n[NO_REPLY]")
             t_cmt = kernel.tasks.create(owner_role=lead, backend="gemini", text="有提交", tier="light", routine_id="r-cmt", silent_no_reply=True)
             kernel.tasks.complete(t_cmt["id"], "[NO_REPLY]", git_info={"commit": "abc1234", "commits": ["abc1234"], "diff_stat": "1 file changed"})

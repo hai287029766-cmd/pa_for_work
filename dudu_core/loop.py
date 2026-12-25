@@ -38,10 +38,10 @@ from .config import (
 from .feishu import FeishuChannel, render_feishu_mentions
 from .ipc import IPCServer
 from .jobs import JobError, JobManager, public_job_view, redact_receipt_value, validate_job_options
-from .mailbox import Mailbox
+from .mailbox import Mailbox, eff_lead_lane
 from .media import enrich_image_attachments, format_enriched_images_block
 from .pairing import PairingError, PairingStore, is_paired
-from .paths import has_forbidden_char, state_dir
+from .paths import has_forbidden_char, read_json, state_dir
 from .permissions import _is_safe_owned_dir, resolved
 from .projects import ProjectError, ProjectStore
 from .resources import ResourceCoordinator
@@ -79,11 +79,12 @@ READ_ONLY_OPS = frozenset({
     "authz_list", "authz_check",
     "job_list", "job_show",
 })
-TASK_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tools_list", "tool_meta"})
+TASK_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tools_list", "tool_meta", "task_finish"})
 SOCIAL_ALLOWED_OPS = frozenset({"tool_plan", "tool_record", "tool_meta", "ask_owner", "social_memo"})
 ROLE_RO_ALLOWED_OPS = frozenset({"status", "roles_list", "tools_list", "tool_meta", "tool_plan", "tool_record", "job_list", "job_show", "authz_list", "authz_check"})
 MAX_ASK_OWNER_PER_RUN = 3
 MAX_SOCIAL_MEMO_PER_RUN = 2
+MAX_LEAD_ESCALATE_PER_RUN = 3
 SOCIAL_MEME_LOW_MIN_REPLIES = 4
 SOCIAL_MEME_LOW_COOLDOWN_SEC = 600.0
 _MEME_BATTLE_KEYWORDS = ("斗图", "表情包", "吊图")
@@ -163,15 +164,6 @@ def _reply_anchor(letter):
 def _is_no_reply(text):
     t = str(text or "").strip().strip("`").strip()
     return t.upper() == "[NO_REPLY]"
-
-
-def _is_silent_routine_task(t):
-    if not (isinstance(t, dict) and t.get("silent_no_reply") and t.get("status") == "done"):
-        return False
-    if t.get("commit") or t.get("commits"):
-        return False
-    act, _, body_clean = _parse_meta_and_classify(str(t.get("result") or ""))
-    return act not in ("需决策", "待审批") and _is_no_reply(body_clean)
 
 
 _LETTER_REPLY_BLOCK_RE = re.compile(
@@ -523,9 +515,11 @@ class Kernel:
         self._active_roles, self._active_social, self._active_tasks, self._outward_threads = {}, {}, {}, []
         self._takeovers_started, self._pending_restart_keys, self.restart_requested = False, [], False
         self._ask_owner_counts, self._social_memo_counts = {}, {}
+        self._lead_escalate_counts = {}
         self._bot_reply_history, self._bot_circuit_dm = {}, {}
         self._social_meme_state = {}
         self._explicit_deliveries = set()
+        self._bg_logged_letters = set()
         self._flush_lock = threading.Lock()
         self._last_task_flush_at = {}
         self._last_artifact_prune_at = 0.0
@@ -601,7 +595,7 @@ class Kernel:
                 protected.update(str(x).strip() for x in (lt.get("runs") or ()) if str(x or "").strip())
             for t in self.tasks.list_running():
                 protected.update(str(x).strip() for x in (t.get("runs") or ()) if str(x or "").strip())
-            for _kind, _rn, _obj, meta in self._pending_takeovers:
+            for _kind, _rn, _obj, meta, *_rest in self._pending_takeovers:
                 if isinstance(meta, dict) and meta.get("run_id"):
                     protected.add(str(meta["run_id"]).strip())
             r_cnt = self.routines.prune_runs(now=ts)
@@ -618,12 +612,19 @@ class Kernel:
         all_running_letters = self.mailbox.list_running()
         primary_letters = [(rn, lt) for rn, lt in all_running_letters if not lt.get("bundled_into")]
         companion_letters = [(rn, lt) for rn, lt in all_running_letters if lt.get("bundled_into")]
-        items = [
-            ("letter", rn, lt, (r["backend"] if (r := self.roles.get_role(rn)) else None),
-             (r.get("session") if r else None), ((r.get("model") or "") if r else ""))
-            for rn, lt in primary_letters
-        ] + [("task", None, t, t.get("backend"), t.get("session"), t.get("model") or "") for t in self.tasks.list_running()]
-        for kind, rn, obj, db, ds, dm in items:
+        items = []
+        for rn, lt in primary_letters:
+            r = self.roles.get_role(rn)
+            runs = list(lt.get("runs") or [])
+            last_rid = runs[-1] if runs else None
+            meta_lane = None
+            if last_rid and isinstance(m_obj := read_json(self.runner.base / "runs" / str(last_rid) / "meta.json"), dict):
+                meta_lane = m_obj.get("lane") if m_obj.get("lane") in ("fg", "bg") else None
+            is_bg_lt = (meta_lane == "bg") if meta_lane is not None else (lt.get("claimed_lane") == "bg")
+            ds = (r.get("bg_session") if (r and r.get("lead") and is_bg_lt) else (r.get("session") if r else None))
+            items.append(("letter", rn, lt, (r["backend"] if r else None), ds, ((r.get("model") or "") if r else ""), ("bg" if is_bg_lt else "fg")))
+        items.extend(("task", None, t, t.get("backend"), t.get("session"), t.get("model") or "", None) for t in self.tasks.list_running())
+        for kind, rn, obj, db, ds, dm, rec_lane in items:
             runs = list(obj.get("runs") or [])
             st, meta = self.runner.inspect_run(runs[-1] if runs else None, default_backend=db, default_session=ds, default_model=dm)
             if st in ("alive", "completed") and meta is not None:
@@ -634,13 +635,13 @@ class Kernel:
                         now=float(self.wall_clock()), track_wait=False, force_reattach=True,
                     )
                 (self.takeover_letters if kind == "letter" else self.takeover_tasks).append(obj)
-                self._pending_takeovers.append((kind, rn, obj, meta))
+                self._pending_takeovers.append((kind, rn, obj, meta, rec_lane))
             elif kind == "letter":
                 if (req := self.mailbox.mark_stalled_requeue(rn, obj["id"])) is not None:
                     self.recovered_letters.append(req)
             elif (req := self.tasks.mark_stalled_requeue(obj["id"])) is not None:
                 self.recovered_tasks.append(req)
-        takeover_primaries = {obj["id"] for kind, _rn, obj, _meta in self._pending_takeovers if kind == "letter"}
+        takeover_primaries = {obj["id"] for kind, _rn, obj, _meta, *_rest in self._pending_takeovers if kind == "letter"}
         for rn, lt in companion_letters:
             if lt.get("bundled_into") not in takeover_primaries:
                 cur = self.mailbox.get_letter(rn, lt["id"])
@@ -672,7 +673,18 @@ class Kernel:
                 f"已标记为 unknown，请先核对外部实际状态再决定是否补发，切勿盲目重跑。"
             )
             if u_caller and u_caller != "user" and self.roles.get_role(u_caller):
-                self.mailbox.enqueue(u_caller, u_msg, sender="system", project=uapr.get("project"), kind="tool_result", event_key=f"outward-unknown:{u_id}")
+                from .envelope import make_safe_envelope
+                u_ro = self.roles.get_role(u_caller)
+                u_env = make_safe_envelope(
+                    status="timeout", needs_lead=True, needs_owner=False,
+                    summary=f"对外工具「{u_tool}」（{u_id}）中断结果不明，请先对账",
+                    refs=[str(u_id), str(u_tool)],
+                )
+                self.mailbox.enqueue(
+                    u_caller, u_msg, sender="system", project=uapr.get("project"), kind="tool_result",
+                    event_key=f"outward-unknown:{u_id}",
+                    lane=("bg" if (u_ro and u_ro.get("lead")) else None), envelope=u_env,
+                )
             if self.feishu is not None and is_paired(load_config(self.config_override)):
                 self.feishu.send(f"outward-unknown-{u_id}", u_msg)
 
@@ -681,8 +693,13 @@ class Kernel:
             return
         self._takeovers_started = True
         while self._pending_takeovers:
-            kind, rn, obj, meta = self._pending_takeovers.pop(0)
-            self._spawn_worker(kind, obj, role_name=rn, takeover_meta=meta)
+            item = self._pending_takeovers.pop(0)
+            kind, rn, obj, meta = item[0], item[1], item[2], item[3]
+            rec_lane = item[4] if len(item) >= 5 else None
+            tk_lane = rec_lane if (kind == "letter" and rec_lane in ("fg", "bg")) else (
+                "bg" if (kind == "letter" and isinstance(meta, dict) and meta.get("lane") == "bg") else "fg"
+            )
+            self._spawn_worker(kind, obj, role_name=rn, takeover_meta=meta, lane=tk_lane)
 
     def wake(self):
         self.wake_event.set()
@@ -1239,19 +1256,32 @@ class Kernel:
             msg = f"已拒绝对外工具「{apr['tool']}」执行申请（{apr['id']}）。"
             self.feishu.send(reply_key, msg)
             if (caller := apr.get("caller_role")) and caller != "user" and self.roles.get_role(caller):
-                self.mailbox.enqueue(caller, f"【对外工具审批结果】本人已拒绝执行工具「{apr['tool']}」（申请：{apr['id']}）。",
-                                     sender="system", project=apr.get("project"), kind="tool_result", event_key=f"outward-reject:{apr['id']}")
+                from .envelope import make_safe_envelope
+                c_ro = self.roles.get_role(caller)
+                rej_env = make_safe_envelope(
+                    status="blocked", needs_lead=True, needs_owner=False,
+                    summary=f"本人已拒绝执行对外工具「{apr['tool']}」（{apr['id']}）",
+                    refs=[str(apr["id"]), str(apr["tool"])],
+                )
+                self.mailbox.enqueue(
+                    caller, f"【对外工具审批结果】本人已拒绝执行工具「{apr['tool']}」（申请：{apr['id']}）。",
+                    sender="system", project=apr.get("project"), kind="tool_result", event_key=f"outward-reject:{apr['id']}",
+                    lane=("bg" if (c_ro and c_ro.get("lead")) else None), envelope=rej_env,
+                )
                 self.wake()
             return {"ok": True, "decision": "rejected", "id": apr["id"], "message": msg} if return_result else None
 
         rule_note = ""
+        rule_created = False
+        rule_error = ""
         if always or directory_scope:
             oid = str((load_config(self.config_override).get("owner") or {}).get("open_id") or "").strip()
             ev_id = str(evidence_id or f"apr-ev-{apr['id']}")
             te = self.tools.get_tool(apr["tool"]) or {}
             if is_authz_managed_tool(te, config_override=self.config_override) or apr.get("authz_managed"):
                 if directory_scope:
-                    rule_note = "；但未建立长期授权（受控授权工具不支持按目录长期放行，请在看板权限矩阵中按仓库/空间配置）。"
+                    rule_error = "受控授权工具不支持按目录长期放行，请在看板权限矩阵中按仓库/空间配置"
+                    rule_note = f"；但未建立长期授权（{rule_error}）。"
                 else:
                     try:
                         caller_r = str(apr.get("caller_role") or "").strip()
@@ -1294,8 +1324,10 @@ class Kernel:
                             tools_store=self.tools,
                             config_override=self.config_override,
                         )
+                        rule_created = True
                         rule_note = f"；已新增长期授权策略 {pol['id']}（{format_policy_brief(pol)}）。"
                     except AuthzError as exc:
+                        rule_error = str(exc)
                         rule_note = f"；但未建立长期授权（{exc}）。"
             else:
                 apr_bools = set(apr.get("bool_params") or ())
@@ -1322,9 +1354,12 @@ class Kernel:
                     if verified is None:
                         raise ApprovalError("本人同意依据核验失败")
                     rule = self.approvals.add(draft["scope"], draft["match"], evidence=verified, irreversible_notify=draft["irreversible_notify"])
+                    rule_created = True
                     rule_note = f"；已记下第 {rule['id']} 条长期授权：{rule['scope']}｜条件：{format_match_brief(rule['match'])}｜不可逆每次告知：{'是' if rule['irreversible_notify'] else '否'}。如不同意可回复「撤销第 {rule['id']} 条」。"
                 except ApprovalError as exc:
+                    rule_error = str(exc)
                     rule_note = f"；但未建立长期授权（{exc}）。"
+            logging.info("审批长期授权处理结果：apr=%s，tool=%s，created=%s，error=%s", apr["id"], apr["tool"], rule_created, rule_error or "-")
 
         if isinstance(apr.get("job_spec"), dict):
             try:
@@ -1341,7 +1376,7 @@ class Kernel:
                         self.tools.mark_approval_launched(apr["id"], error=az_rechk["reason"])
                         msg = f"已拦截后台作业「{apr['tool']}」（{apr['id']}）：{az_rechk['reason']}{rule_note}"
                         self.feishu.send(reply_key, msg)
-                        return {"ok": False, "status": 403, "decision": "denied", "id": apr["id"], "message": msg} if return_result else None
+                        return {"ok": False, "status": 403, "decision": "denied", "id": apr["id"], "message": msg, "rule_created": rule_created, "rule_error": rule_error} if return_result else None
                     job_env = {"DUDU_KERNEL_PROXIED": "1", "DUDU_CALLER_ROLE": str(caller_job), "DUDU_STATE": str(self.base)}
                     if self.config_override is not None:
                         job_env["DUDU_CONFIG"] = str(self.config_override)
@@ -1356,7 +1391,7 @@ class Kernel:
                 msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），但启动后台托管作业失败：{exc}{rule_note}"
                 self.feishu.send(reply_key, msg)
             self.wake()
-            return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg} if return_result else None
+            return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg, "rule_created": rule_created, "rule_error": rule_error} if return_result else None
 
         if rule_note:
             msg = f"已同意对外工具「{apr['tool']}」（{apr['id']}），开始执行{rule_note}"
@@ -1382,7 +1417,33 @@ class Kernel:
             if ep := (res.get("stderr") or "").strip()[:800]:
                 summary += f"\n错误输出：\n{ep}"
             if (caller := apr.get("caller_role")) and caller != "user" and self.roles.get_role(caller):
-                self.mailbox.enqueue(caller, summary, sender="system", project=apr.get("project"), kind="tool_result", event_key=f"outward-done:{apr['id']}")
+                from .envelope import append_daily_event, classify_envelope_route, make_safe_envelope
+                caller_obj = self.roles.get_role(caller)
+                if res.get("outcome_status") == "unknown":
+                    env_st, needs_lead = "timeout", True
+                elif res.get("returncode") == 0:
+                    env_st, needs_lead = "ok", False
+                else:
+                    env_st, needs_lead = "failed", True
+                t_env = make_safe_envelope(
+                    status=env_st, needs_lead=needs_lead, needs_owner=False,
+                    summary=f"对外工具 {apr['tool']}（{apr['id']}）退出码 {res['returncode']}",
+                    refs=[str(apr["id"])],
+                )
+                if caller_obj is not None and caller_obj.get("lead") and classify_envelope_route(t_env) == "digest_only":
+                    lead_dir = self.roles.role_files(caller_obj)[0].parent
+                    append_daily_event(
+                        self.base, lead_dir,
+                        source=f"tool:{apr['tool']}", status=env_st, summary=t_env["summary"], todo="无", refs=t_env["refs"],
+                        ts=float(self.wall_clock()),
+                    )
+                    logging.info("对外工具完成静默记账（未唤醒主理）：tool=%s，apr=%s", apr["tool"], apr["id"])
+                else:
+                    self.mailbox.enqueue(
+                        caller, summary, sender="system", project=apr.get("project"), kind="tool_result",
+                        lane=("bg" if (caller_obj and caller_obj.get("lead")) else None),
+                        envelope=t_env, event_key=f"outward-done:{apr['id']}",
+                    )
             self.feishu.send(f"outward-done-{apr['id']}", summary)
             self.wake()
 
@@ -1390,19 +1451,23 @@ class Kernel:
         with self._active_lock:
             self._outward_threads.append(t)
         t.start()
-        return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg} if return_result else None
+        return {"ok": True, "decision": "approved", "id": apr["id"], "message": msg, "rule_created": rule_created, "rule_error": rule_error} if return_result else None
 
     def route_card_action(self, action):
         if not isinstance(action, dict):
+            logging.info("card.action.trigger 丢弃：原因=动作体不是对象")
             return None
         cfg = load_config(self.config_override)
         owner_oid = str((cfg.get("owner") or {}).get("open_id") or "").strip()
         dm_chat = str((cfg.get("feishu") or {}).get("dm_chat_id") or "").strip()
         if not is_paired(cfg) or not owner_oid or not dm_chat:
+            logging.info("card.action.trigger 丢弃：原因=尚未完成本人私聊配对")
             return None
         if str(action.get("operator_id") or "").strip() != owner_oid or str(action.get("chat_id") or "").strip() != dm_chat:
+            logging.info("card.action.trigger 丢弃：原因=非本人或非配对私聊")
             return None
         if str(action.get("dudu_action") or "").strip() != "approval_decide":
+            logging.info("card.action.trigger 丢弃：原因=非审批卡片动作（%s）", action.get("dudu_action"))
             return None
         apr_id = str(action.get("approval_id") or "").strip()
         dec = str(action.get("decision") or "").strip().lower()
@@ -1410,6 +1475,7 @@ class Kernel:
         tok = str(action.get("token") or "").strip()
         mid = str(action.get("message_id") or "").strip()
         if not apr_id or not eid:
+            logging.info("card.action.trigger 丢弃：原因=缺少审批编号或 event_id（apr=%s，eid=%s）", apr_id, eid)
             return None
         apr_before = self.tools.get_approval(apr_id)
         if dec == "approve_once":
@@ -1429,7 +1495,13 @@ class Kernel:
         elif dec == "reject":
             res = self._handle_outward_decision(apr_id, approve=False, reply_key=f"card-apr-{eid}", return_result=True)
         else:
+            logging.info("card.action.trigger 丢弃：原因=未知决策（apr=%s，decision=%s）", apr_id, dec)
             return None
+        logging.info(
+            "card.action.trigger 执行结果：event_id=%s，apr=%s，decision=%s，ok=%s，status=%s，rule_created=%s，rule_error=%s",
+            eid, apr_id, dec, (res or {}).get("ok"), (res or {}).get("decision") or (res or {}).get("status"),
+            (res or {}).get("rule_created", False), (res or {}).get("rule_error") or "-",
+        )
 
         apr_cur = self.tools.get_approval(apr_id) or apr_before
         if apr_cur is not None and (tok or mid):
@@ -1522,7 +1594,7 @@ class Kernel:
 
     def _authenticate_ipc(self, body, peer_pid):
         """S1：令牌绑定 pgid；本机写操作须带 owner.key；无令牌连接仅允许只读操作。"""
-        base = {"letter_id": None, "run_id": None, "origin_from": None, "is_task": False, "is_social": False, "social_policy": None, "role_read_only": False, "no_local_tools": False, "task_id": None, "project": None}
+        base = {"letter_id": None, "run_id": None, "origin_from": None, "is_task": False, "is_social": False, "social_policy": None, "role_read_only": False, "no_local_tools": False, "task_id": None, "project": None, "lane": "fg"}
         if tok := str(body.get("token") or "").strip():
             info = self.tokens.verify(tok)
             if info is None:
@@ -1542,7 +1614,8 @@ class Kernel:
                     "is_task": bool(info.get("is_task")), "is_social": bool(info.get("is_social")),
                     "social_policy": copy.deepcopy(info.get("social_policy")),
                     "role_read_only": bool(info.get("role_read_only")),
-                    "no_local_tools": bool(info.get("no_local_tools"))}
+                    "no_local_tools": bool(info.get("no_local_tools")),
+                    "lane": "bg" if info.get("lane") == "bg" else "fg"}
         if str(body.get("caller_role") or "").strip():
             raise PermissionError("缺少有效的会话令牌")
         if peer_pid and (meta := active_role_for_pid(peer_pid)) is not None:
@@ -1552,6 +1625,7 @@ class Kernel:
                     "is_social": bool(meta.get("is_social")), "social_policy": copy.deepcopy(meta.get("social_policy")),
                     "role_read_only": bool(meta.get("role_read_only")),
                     "no_local_tools": bool(meta.get("no_local_tools")),
+                    "lane": "bg" if meta.get("lane") == "bg" else "fg",
                     "letter_id": meta.get("task_id") if is_t else meta.get("letter_id"), "run_id": meta.get("run_id"), "task_id": meta.get("task_id") if is_t else None}
         if okey := str(body.get("owner_key") or "").strip():
             exp = read_owner_key(self.config_override) or ensure_owner_key(self.config_override)
@@ -2246,6 +2320,11 @@ class Kernel:
             if mode == "local" and not a.get("is_owner"):
                 raise PermissionError(f"工具「{tname}」为 sandbox_ok 本地工具，不允许非宿主机调用方提权为后台宿主作业")
             call_args = _validate_extra_args(b.get("args") or [])
+            from .tools_reg import format_tool_local_help, is_help_tool_args
+            if is_help_tool_args(tool, call_args):
+                raise JobError("检测到 --help/-h，请改用 `dudu tool <工具> --help` 查看本地用法，无需提交后台作业：\n" + format_tool_local_help(tool))
+            if (allowed_subs := list(tool.get("allowed_subcommands") or ())) and (not call_args or call_args[0] not in allowed_subs):
+                raise JobError(f"工具「{tname}」仅允许子命令：{', '.join(allowed_subs)}")
             role_obj_chk = self.roles.get_role(a["role"]) if (a.get("role") and a["role"] != "user") else None
             eff_ro = bool(a.get("role_read_only") or (role_obj_chk and role_obj_chk.get("read_only")))
             if not a.get("is_owner") and (eff_ro or a.get("is_task") or is_authz_managed_tool(tool, config_override=self.config_override)):
@@ -2427,7 +2506,8 @@ class Kernel:
                 outward=b.get("outward", False), irreversible=b.get("irreversible", False),
                 params=b.get("params") or [], path_params=b.get("path_params") or [],
                 bool_params=b.get("bool_params") or [], free_params=b.get("free_params") or [],
-                readonly_actions=b.get("readonly_actions") or [], allowed_subcommands=b.get("allowed_subcommands") or [],
+                readonly_actions=b.get("readonly_actions") or [], readonly_params=b.get("readonly_params") or [],
+                allowed_subcommands=b.get("allowed_subcommands") or [],
                 int_ranges=b.get("int_ranges"), allowed_path_roots=b.get("allowed_path_roots") or [],
                 strip_proxy=b.get("strip_proxy", False),
                 write_tool=bool(b.get("write_tool", False)),
@@ -2505,6 +2585,9 @@ class Kernel:
             "config_set": lambda b, _a: self._ipc_config_write("config_set", b),
             "config_rollback": lambda b, _a: self._ipc_config_write("config_rollback", b),
             "pair_generate": _pair_gen, "run": self._ipc_run, "ask_owner": self._ipc_ask_owner, "social_memo": self._ipc_social_memo,
+            "task_finish": self._ipc_task_finish,
+            "lead_log": self._ipc_lead_log,
+            "lead_escalate": self._ipc_lead_escalate,
             "cancel": lambda b, a: self._cancel_item(str(b.get("id") or "").strip(), caller_name=a["role"], caller_is_lead=a["lead"]),
             "roles_list": lambda _b, _a: {"roles": self.roles.list_roles()},
             "roles_add": _roles_add, "roles_set": _roles_set, "roles_remove": _roles_remove,
@@ -2572,8 +2655,9 @@ class Kernel:
                 return {"letter": updated, "cancelled": False, "text": f"信件 {ident} 已处于终态（{prev}），无需取消。"}
             if prev == "running":
                 with self._active_lock:
-                    if (entry := self._active_roles.get(rn)) and entry.get("letter_id") == ident:
-                        entry["cancel_event"].set()
+                    for akey in (rn, f"{rn}:bg"):
+                        if (entry := self._active_roles.get(akey)) and entry.get("letter_id") == ident:
+                            entry["cancel_event"].set()
                     if (sentry := self._active_social.get(ident)):
                         sentry["cancel_event"].set()
                 kill_active_matching(letter_id=ident)
@@ -2581,29 +2665,41 @@ class Kernel:
             return {"letter": updated, "cancelled": True, "text": f"已取消信件 {ident}（原状态：{prev}）。"}
         raise ValueError(f"未找到编号为「{ident}」的信件或任务会话")
 
-    def _spawn_worker(self, kind, obj, *, role_name=None, takeover_meta=None):
+    def _spawn_worker(self, kind, obj, *, role_name=None, takeover_meta=None, lane=None):
         cancel = threading.Event()
+        is_bg_lead = bool(kind == "letter" and lane == "bg" and (ro_chk := self.roles.get_role(role_name)) and ro_chk.get("lead"))
+        eff_lane = "bg" if is_bg_lead else "fg"
+        active_key = f"{role_name}:bg" if is_bg_lead else role_name
+
         def worker():
             try:
-                outcome = self.runner.run_letter(role_name, obj, cancel_event=cancel, takeover_meta=takeover_meta) if kind == "letter" else self.runner.run_task(obj, cancel_event=cancel, takeover_meta=takeover_meta)
+                outcome = (
+                    self.runner.run_letter(role_name, obj, cancel_event=cancel, takeover_meta=takeover_meta, lane=eff_lane)
+                    if kind == "letter"
+                    else self.runner.run_task(obj, cancel_event=cancel, takeover_meta=takeover_meta)
+                )
             except Exception as exc:
                 logging.exception("运行 %s %s 异常", kind, obj.get("id"))
                 if kind == "letter":
-                    failed, ro = self.mailbox.fail(role_name, obj["id"], f"运行器异常：{exc}"), self.roles.get_role(role_name)
-                    outcome = {"ok": False, "kind": "letter", "role": role_name, "lead": bool(ro and ro.get("lead")), "letter": failed or obj, "error": f"运行器异常：{exc}"}
+                    ro = self.roles.get_role(role_name)
+                    failed = self.mailbox.fail(
+                        role_name, obj["id"], f"运行器异常：{exc}",
+                        executed_lane=(eff_lane if (ro and ro.get("lead")) else None),
+                    )
+                    outcome = {"ok": False, "kind": "letter", "role": role_name, "lead": bool(ro and ro.get("lead")), "lane": eff_lane, "letter": failed or obj, "error": f"运行器异常：{exc}"}
                 else:
                     outcome = {"ok": False, "kind": "task", "task": self.tasks.fail(obj["id"], f"运行器异常：{exc}") or obj, "error": f"运行器异常：{exc}"}
             self.completed_queue.put(outcome)
             self.wake()
 
         is_soc = kind == "letter" and bool(obj.get("is_social"))
-        tname = f"dudu-social-{obj['id']}" if is_soc else f"dudu-{'run-' + role_name if kind == 'letter' else 'task-' + obj['id']}"
+        tname = f"dudu-social-{obj['id']}" if is_soc else (f"dudu-run-{role_name}-bg" if is_bg_lead else f"dudu-{'run-' + role_name if kind == 'letter' else 'task-' + obj['id']}")
         t = threading.Thread(target=worker, name=tname, daemon=True)
         with self._active_lock:
             if is_soc:
                 self._active_social[obj["id"]] = {"thread": t, "role": role_name, "letter_id": obj["id"], "cancel_event": cancel}
             elif kind == "letter":
-                self._active_roles[role_name] = {"thread": t, "letter_id": obj["id"], "cancel_event": cancel}
+                self._active_roles[active_key] = {"thread": t, "letter_id": obj["id"], "cancel_event": cancel}
             else:
                 self._active_tasks[obj["id"]] = {"thread": t, "cancel_event": cancel}
         try:
@@ -2613,8 +2709,8 @@ class Kernel:
                 if is_soc:
                     self._active_social.pop(obj["id"], None)
                 elif kind == "letter":
-                    if (cur := self._active_roles.get(role_name)) and cur.get("letter_id") == obj["id"]:
-                        self._active_roles.pop(role_name, None)
+                    if (cur := self._active_roles.get(active_key)) and cur.get("letter_id") == obj["id"]:
+                        self._active_roles.pop(active_key, None)
                 else:
                     self._active_tasks.pop(obj["id"], None)
             raise
@@ -2626,19 +2722,23 @@ class Kernel:
             return default
         batch_n = int(get_setting("mailbox.batch_max_letters", 6, config=cfg) or 6)
         aging_s = int(get_setting("mailbox.aging_promote_seconds", 60, config=cfg) or 0)
+        dual_lane = bool(get_setting("lead.dual_lane", False, config=cfg))
         lead_name = self.roles.get_lead()["name"]
         now_ts = float(self.wall_clock())
         best = float(default)
         for role in self.roles.list_roles():
-            with self._active_lock:
-                if role["name"] in self._active_roles:
-                    continue
-            rem = self.mailbox.peek_batch_wait(
-                role["name"], lead_name=lead_name, now=now_ts,
-                aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
-            )
-            if rem is not None and 0.0 < rem < best:
-                best = max(0.05, rem)
+            slots = ((role["name"], "fg"), (f"{role['name']}:bg", "bg")) if (role.get("lead") and dual_lane) else ((role["name"], None),)
+            for akey, ln in slots:
+                with self._active_lock:
+                    if akey in self._active_roles:
+                        continue
+                rem = self.mailbox.peek_batch_wait(
+                    role["name"], lead_name=lead_name, now=now_ts,
+                    aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
+                    lane=ln,
+                )
+                if rem is not None and 0.0 < rem < best:
+                    best = max(0.05, rem)
         return best
 
     def schedule_mailboxes(self):
@@ -2652,34 +2752,43 @@ class Kernel:
         aging_s = int(get_setting("mailbox.aging_promote_seconds", 60, config=cfg) or 0)
         coalesce_s = float(get_setting("mailbox.coalesce_seconds", 15, config=cfg) or 0)
         relaxed = bool(get_setting("mailbox.relaxed_internal_batch", True, config=cfg))
+        dual_lane = bool(get_setting("lead.dual_lane", False, config=cfg))
         lead_name = self.roles.get_lead()["name"]
         now_ts = float(self.wall_clock())
         for role in self.roles.list_roles():
-            while not self.stop_event.is_set():
-                with self._active_lock:
-                    total_busy = len(self._active_roles) + len(self._active_social) + len(self._active_tasks)
-                    if role["name"] in self._active_roles or (not role.get("lead") and total_busy >= limit):
-                        break
-                if coalesce_s > 0 and batch_n > 1:
-                    wait_rem = self.mailbox.peek_batch_wait(
-                        role["name"], lead_name=lead_name, now=now_ts,
-                        aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
+            is_lead_r = bool(role.get("lead"))
+            slots = ((role["name"], "fg"), (f"{role['name']}:bg", "bg")) if (is_lead_r and dual_lane) else ((role["name"], None),)
+            for akey, ln in slots:
+                is_fg_lead = bool(is_lead_r and ln != "bg")
+                while not self.stop_event.is_set():
+                    with self._active_lock:
+                        total_busy = len(self._active_roles) + len(self._active_social) + len(self._active_tasks)
+                        if akey in self._active_roles or (is_lead_r and not dual_lane and f"{role['name']}:bg" in self._active_roles) or (not is_fg_lead and total_busy >= limit):
+                            break
+                    if coalesce_s > 0 and batch_n > 1:
+                        wait_rem = self.mailbox.peek_batch_wait(
+                            role["name"], lead_name=lead_name, now=now_ts,
+                            aging_promote_seconds=aging_s, coalesce_seconds=coalesce_s, max_letters=batch_n,
+                            lane=ln,
+                        )
+                        if wait_rem is not None and wait_rem > 0:
+                            break
+                    spawn_lane = "bg" if (is_lead_r and dual_lane and ln == "bg") else "fg"
+                    lt = self.mailbox.claim_next_batch(
+                        role["name"], run_id=self.runner.next_run_id(),
+                        max_letters=batch_n, max_chars=batch_c,
+                        lead_name=lead_name, is_lead=is_lead_r,
+                        allow_parallel_social=True,
+                        aging_promote_seconds=aging_s,
+                        relaxed_internal=relaxed,
+                        lane=ln,
+                        claimed_lane=(spawn_lane if is_lead_r else None),
                     )
-                    if wait_rem is not None and wait_rem > 0:
+                    if lt is None:
                         break
-                lt = self.mailbox.claim_next_batch(
-                    role["name"], run_id=self.runner.next_run_id(),
-                    max_letters=batch_n, max_chars=batch_c,
-                    lead_name=lead_name, is_lead=bool(role.get("lead")),
-                    allow_parallel_social=True,
-                    aging_promote_seconds=aging_s,
-                    relaxed_internal=relaxed,
-                )
-                if lt is None:
-                    break
-                self._spawn_worker("letter", lt, role_name=role["name"])
-                if not lt.get("is_social"):
-                    break
+                    self._spawn_worker("letter", lt, role_name=role["name"], lane=spawn_lane)
+                    if not lt.get("is_social"):
+                        break
 
     def schedule_tasks(self):
         with self._active_lock:
@@ -2733,6 +2842,7 @@ class Kernel:
         if not self._flush_lock.acquire(blocking=False):
             return min(float(default), 0.5)
         try:
+            from .envelope import classify_envelope_route
             now_ts = float(self.wall_clock())
             groups = self._task_coalesce_groups()
             if not groups:
@@ -2740,8 +2850,10 @@ class Kernel:
             best = float(default)
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
             for gkey, grp in groups.items():
-                if all(_is_silent_routine_task(t) for it in grp["items"] for t in it["tasks"]):
-                    return 0.05
+                if grp["tgt"].get("lead"):
+                    routes = [classify_envelope_route(t.get("envelope")) for it in grp["items"] for t in it["tasks"]]
+                    if any(r == "fg" for r in routes) or all(r == "digest_only" for r in routes):
+                        return 0.05
                 if any(t.get("notify_each") or t.get("_streaming_batch") for it in grp["items"] for t in it["tasks"]):
                     return 0.05
                 first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in grp["items"] for t in it["tasks"])
@@ -2756,8 +2868,143 @@ class Kernel:
         finally:
             self._flush_lock.release()
 
+    def _ipc_lead_log(self, body, auth):
+        if not auth.get("lead"):
+            raise PermissionError("dudu lead log 仅允许主理或宿主机本人调用")
+        from .envelope import append_daily_event
+        raw_sum = body.get("summary")
+        if not isinstance(raw_sum, str):
+            raise ValueError("summary 须为字符串")
+        summary = raw_sum.strip()
+        if not summary or has_forbidden_char(summary, allow_cc=("\t", "\n", "\r")):
+            raise ValueError("summary 须为不含控制字符的非空字符串")
+        lead = self.roles.get_lead()
+        lead_dir = self.roles.role_files(lead)[0].parent
+        raw_src = body.get("source")
+        if raw_src is not None and not isinstance(raw_src, str):
+            raise ValueError("source 须为字符串")
+        raw_todo = body.get("todo")
+        if raw_todo is not None and not isinstance(raw_todo, str):
+            raise ValueError("todo 须为字符串")
+        source = (raw_src or "").strip() or (f"lead:{auth.get('lane') or 'fg'}" if not auth.get("is_owner") else "owner")
+        todo = (raw_todo or "无").strip() or "无"
+        raw_refs = body.get("refs")
+        if raw_refs is None:
+            raw_refs = ()
+        elif not isinstance(raw_refs, (list, tuple)) or len(raw_refs) > 20:
+            raise ValueError("refs 须为不超过 20 项的字符串数组")
+        refs = []
+        for rv in raw_refs:
+            if not isinstance(rv, str):
+                raise ValueError("refs 项须为字符串")
+            s = rv.strip()
+            if not s:
+                continue
+            if len(s) > 300 or "\0" in s or has_forbidden_char(s):
+                raise ValueError(f"refs 项超长或含非法控制字符：{s[:40]!r}")
+            refs.append(s)
+        if auth.get("letter_id") and auth["letter_id"] not in refs and len(refs) < 20:
+            refs.append(str(auth["letter_id"]))
+        dst = append_daily_event(
+            self.base, lead_dir,
+            source=source, status="ok", summary=summary, todo=todo, refs=refs,
+            ts=float(self.wall_clock()),
+        )
+        if auth.get("letter_id"):
+            with self._active_lock:
+                self._bg_logged_letters.add(str(auth["letter_id"]))
+        return {"ok": True, "path": str(dst), "text": f"已记入当日事件摘要：{dst.name}"}
+
+    def _ipc_lead_escalate(self, body, auth):
+        if not auth.get("lead"):
+            raise PermissionError("dudu lead escalate 仅允许主理后台道或宿主机本人调用")
+        if not auth.get("is_owner") and auth.get("lane") != "bg":
+            raise PermissionError("dudu lead escalate 仅允许主理后台道（lane=bg）调用；前台道请直接回复老板")
+        from .envelope import append_daily_event, make_safe_envelope
+        raw_sum = body.get("summary")
+        raw_msg = body.get("message")
+        raw_title_in = body.get("title")
+        if not isinstance(raw_sum, str) or not isinstance(raw_msg, str):
+            raise ValueError("summary 与 message 须为字符串")
+        if raw_title_in is not None and not isinstance(raw_title_in, str):
+            raise ValueError("title 须为字符串")
+        summary = raw_sum.strip()
+        message = raw_msg.strip()
+        if not summary or has_forbidden_char(summary, allow_cc=("\t", "\n", "\r")):
+            raise ValueError("summary 须为不含控制字符的非空字符串")
+        if not message or len(message) > 8000 or has_forbidden_char(message, allow_cc=("\t", "\n", "\r")):
+            raise ValueError("升级详情 message 须为 1–8000 字符且不含非法控制字符")
+        raw_title = (raw_title_in or "").strip()
+        if raw_title and (len(raw_title) > 80 or has_forbidden_char(raw_title)):
+            raise ValueError("title 须为不超过 80 字且不含控制字符的字符串")
+        raw_refs = body.get("refs")
+        if raw_refs is None:
+            raw_refs = ()
+        elif not isinstance(raw_refs, (list, tuple)) or len(raw_refs) > 20:
+            raise ValueError("refs 须为不超过 20 项的数组")
+        refs = []
+        for rv in raw_refs:
+            if not isinstance(rv, str):
+                raise ValueError("refs 项须为字符串")
+            s = rv.strip()
+            if not s:
+                continue
+            if len(s) > 300 or "\0" in s or has_forbidden_char(s):
+                raise ValueError(f"refs 项超长或含非法控制字符：{s[:40]!r}")
+            refs.append(s)
+        if not auth.get("is_owner"):
+            rkey = str(auth.get("letter_id") or auth.get("run_id") or "bg")
+            with self._active_lock:
+                if len(self._lead_escalate_counts) > 2048:
+                    for old_k in list(self._lead_escalate_counts)[:512]:
+                        self._lead_escalate_counts.pop(old_k, None)
+                cnt = int(self._lead_escalate_counts.get(rkey) or 0) + 1
+                if cnt > MAX_LEAD_ESCALATE_PER_RUN:
+                    raise PermissionError(f"本轮后台道升级前台次数已达上限（{MAX_LEAD_ESCALATE_PER_RUN} 次）")
+                self._lead_escalate_counts[rkey] = cnt
+        lead = self.roles.get_lead()
+        lead_dir = self.roles.role_files(lead)[0].parent
+        if auth.get("letter_id") and auth["letter_id"] not in refs and len(refs) < 20:
+            refs.append(str(auth["letter_id"]))
+        env = make_safe_envelope(status="ok", needs_lead=False, needs_owner=True, summary=summary, refs=refs)
+        proj = self.projects.resolve_project_id(body.get("project")) if body.get("project") else auth.get("project")
+        title = (raw_title or summary[:40]).strip()[:80]
+        src = f"{lead['name']}:bg" if auth.get("lane") == "bg" else str(auth.get("role") or lead["name"])
+        lt = self.mailbox.enqueue(
+            lead["name"], message, sender=src, project=proj, title=title,
+            kind="escalation", priority="high", report_to="user", lane="fg",
+            envelope=env, from_lead=True,
+        )
+        append_daily_event(
+            self.base, lead_dir,
+            source=f"{src}:escalate", status="ok", summary=f"已升级前台：{summary}",
+            todo="前台通知老板", refs=[*refs, lt["id"]], ts=float(self.wall_clock()),
+        )
+        if auth.get("letter_id"):
+            with self._active_lock:
+                self._bg_logged_letters.add(str(auth["letter_id"]))
+        self.wake()
+        return {"ok": True, "letter": lt, "text": f"已升级至前台道（{lt['id']}）"}
+
+    def _ipc_task_finish(self, body, auth):
+        if not auth.get("is_task") or not auth.get("task_id"):
+            raise PermissionError("dudu task finish 仅允许一次性任务会话调用")
+        from .envelope import validate_envelope
+        env, err = validate_envelope(body.get("envelope"))
+        if env is None:
+            raise ValueError(f"回执信封无效：{err}")
+        updated = self.tasks.set_envelope(auth["task_id"], env, source="task_finish")
+        if updated is None:
+            raise ValueError(f"未找到任务：{auth['task_id']}")
+        logging.info(
+            "任务登记结构化回执信封：task=%s，status=%s，needs_lead=%s，needs_owner=%s",
+            auth["task_id"], env["status"], env["needs_lead"], env["needs_owner"],
+        )
+        return {"task_id": auth["task_id"], "envelope": env, "text": f"已记录任务 {auth['task_id']} 收尾信封（status={env['status']}，needs_lead={env['needs_lead']}，needs_owner={env['needs_owner']}）。"}
+
     def flush_task_batches(self, *, force=False):
         with self._flush_lock:
+            from .envelope import append_daily_event, classify_envelope_route, make_safe_envelope, validate_envelope
             window_s = 0.0 if force else float(get_setting("tasks.batch_coalesce_seconds", 20, path=self.config_override) or 0)
             now_ts = float(self.wall_clock())
             stale_cut = now_ts - max(window_s * 4.0, 300.0)
@@ -2766,6 +3013,7 @@ class Kernel:
             if not groups:
                 return
             active_roles = {t.get("owner_role") for t in self.tasks.list_tasks(statuses=("queued", "running"))}
+
             def _cleanup_flushed_items(items_list):
                 task_tmp_root = Path(f"/private/tmp/dudu-task-{os.getuid()}")
                 troot_safe = _is_safe_owned_dir(task_tmp_root)
@@ -2797,42 +3045,119 @@ class Kernel:
                                     continue
                                 shutil.rmtree(cand, ignore_errors=True)
 
-            for gkey, grp in groups.items():
-                items = grp["items"]
-                notify_items = []
-                for it in items:
-                    rem_tasks = [t for t in it["tasks"] if not _is_silent_routine_task(t)]
-                    if rem_tasks:
-                        notify_items.append({**it, "tasks": rem_tasks})
-                if not notify_items:
-                    silent_ids = [t["id"] for it in items for t in it["tasks"] if t.get("id")]
-                    logging.info("例行并行任务静默闭环（[NO_REPLY]，未打扰 %s）：%s", grp["tgt"]["name"], ",".join(silent_ids))
-                    _cleanup_flushed_items(items)
-                    continue
-                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in notify_items for t in it["tasks"])
-                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in notify_items for t in it["tasks"])
-                last_flush = self._last_task_flush_at.get(gkey)
-                recently = last_flush is not None and (now_ts - last_flush) < window_s
-                busy = grp["tgt"]["name"] in active_roles or any(it["owner_role"] in active_roles for it in notify_items)
-                if not is_stream and window_s > 0 and (busy or (recently and grp["eff_rt"] != "user")) and (now_ts - first_at) < window_s:
-                    continue
-                tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
-                body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in notify_items])
-                proj = next((it["proj"] for it in notify_items if it.get("proj")), None)
-                title = next((it["parent_lt"].get("title") for it in notify_items if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
-                all_tids = sorted(t["id"] for it in notify_items for t in it["tasks"] if t.get("id"))
-                if is_stream:
-                    tid_dig = hashlib.sha256(json.dumps(all_tids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-                    ek = f"task-batch-part:{notify_items[0]['bid']}:{tid_dig}" if len(notify_items) == 1 else f"task-batches-part:{tid_dig}"
+            def _agg_env(items_list, *, route):
+                envs = []
+                refs = []
+                for it in items_list:
+                    for t in it["tasks"]:
+                        v, _ = validate_envelope(t.get("envelope"))
+                        if v is not None:
+                            envs.append(v)
+                            refs.extend(v.get("refs") or ())
+                        else:
+                            refs.append(str(t.get("id") or ""))
+                if len(envs) == 1 and sum(len(it["tasks"]) for it in items_list) == 1:
+                    return envs[0]
+                non_ok = next((e["status"] for e in envs if e["status"] != "ok"), "ok")
+                cnt = sum(len(it["tasks"]) for it in items_list)
+                return make_safe_envelope(
+                    status=non_ok,
+                    needs_lead=(route == "bg"),
+                    needs_owner=(route == "fg"),
+                    summary=f"合并 {cnt} 项任务回执（去向：{route}）",
+                    refs=list(dict.fromkeys(r for r in refs if r))[:20],
+                )
+
+            def _enqueue_group_items(tgt, eff_rt, anchor, items_list, *, route_label, lane=None, prio=None, env=None):
+                body = format_multi_batch_summary([(it["bid"], it["tasks"]) for it in items_list])
+                proj = next((it["proj"] for it in items_list if it.get("proj")), None)
+                title = next((it["parent_lt"].get("title") for it in items_list if isinstance(it.get("parent_lt"), dict) and it["parent_lt"].get("title")), None)
+                all_tids = sorted(t["id"] for it in items_list for t in it["tasks"] if t.get("id"))
+                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in items_list for t in it["tasks"])
+                tid_dig = hashlib.sha256(json.dumps(all_tids, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                if is_stream or route_label:
+                    sfx = f":{route_label}" if route_label else ""
+                    ek = f"task-batch-part{sfx}:{items_list[0]['bid']}:{tid_dig}" if len(items_list) == 1 else f"task-batches-part{sfx}:{tid_dig}"
                 else:
                     ek = (
-                        f"task-batch:{notify_items[0]['bid']}" if len(notify_items) == 1
-                        else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in notify_items), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+                        f"task-batch:{items_list[0]['bid']}" if len(items_list) == 1
+                        else "task-batches:" + hashlib.sha256(json.dumps(sorted(it["bid"] for it in items_list), ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
                     )
                 self.mailbox.enqueue(
                     tgt["name"], body, sender="system", project=proj, title=title,
-                    kind="task_summary", report_to=eff_rt, event_key=ek, **anchor,
+                    kind="task_summary", report_to=eff_rt, priority=prio, lane=lane, envelope=env,
+                    event_key=ek, **anchor,
                 )
+
+            for gkey, grp in groups.items():
+                items = grp["items"]
+                tgt, eff_rt, anchor = grp["tgt"], grp["eff_rt"], grp["anchor"]
+                if tgt.get("lead"):
+                    lead_dir = self.roles.role_files(tgt)[0].parent
+                    digest_items, fg_items, bg_items = [], [], []
+                    for it in items:
+                        d_ts, f_ts, b_ts = [], [], []
+                        for t in it["tasks"]:
+                            r = classify_envelope_route(t.get("envelope"))
+                            if r == "digest_only":
+                                d_ts.append(t)
+                            elif r == "fg":
+                                f_ts.append(t)
+                            else:
+                                b_ts.append(t)
+                        if d_ts:
+                            digest_items.append({**it, "tasks": d_ts})
+                        if f_ts:
+                            fg_items.append({**it, "tasks": f_ts})
+                        if b_ts:
+                            bg_items.append({**it, "tasks": b_ts})
+                    if digest_items:
+                        d_ids = []
+                        for it in digest_items:
+                            for t in it["tasks"]:
+                                v_env, _ = validate_envelope(t.get("envelope"))
+                                append_daily_event(
+                                    self.base, lead_dir,
+                                    source=f"task:{t.get('routine_id') or t['id']}",
+                                    status=(v_env or {}).get("status", "ok"),
+                                    summary=(v_env or {}).get("summary", f"任务 {t['id']} 静默完成"),
+                                    todo="无",
+                                    refs=(v_env or {}).get("refs") or (t["id"],),
+                                    ts=now_ts,
+                                )
+                                d_ids.append(t["id"])
+                        logging.info("任务按回执信封静默记账（未唤醒 %s）：%s", tgt["name"], ",".join(d_ids))
+                        _cleanup_flushed_items(digest_items)
+                    if fg_items:
+                        _enqueue_group_items(
+                            tgt, eff_rt, anchor, fg_items, route_label="fg",
+                            lane="fg", prio="high", env=_agg_env(fg_items, route="fg"),
+                        )
+                        _cleanup_flushed_items(fg_items)
+                        self.wake()
+                    if bg_items:
+                        is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in bg_items for t in it["tasks"])
+                        first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in bg_items for t in it["tasks"])
+                        last_flush = self._last_task_flush_at.get(gkey)
+                        recently = last_flush is not None and (now_ts - last_flush) < window_s
+                        busy = tgt["name"] in active_roles or any(it["owner_role"] in active_roles for it in bg_items)
+                        if is_stream or window_s <= 0 or not (busy or (recently and eff_rt != "user")) or (now_ts - first_at) >= window_s:
+                            _enqueue_group_items(
+                                tgt, eff_rt, anchor, bg_items, route_label="bg" if (digest_items or fg_items) else "",
+                                lane="bg", prio=None, env=_agg_env(bg_items, route="bg"),
+                            )
+                            _cleanup_flushed_items(bg_items)
+                            self._last_task_flush_at[gkey] = now_ts
+                            self.wake()
+                    continue
+                is_stream = any(t.get("notify_each") or t.get("_streaming_batch") for it in items for t in it["tasks"])
+                first_at = min(float(t.get("finished_at") or t.get("created") or now_ts) for it in items for t in it["tasks"])
+                last_flush = self._last_task_flush_at.get(gkey)
+                recently = last_flush is not None and (now_ts - last_flush) < window_s
+                busy = tgt["name"] in active_roles or any(it["owner_role"] in active_roles for it in items)
+                if not is_stream and window_s > 0 and (busy or (recently and eff_rt != "user")) and (now_ts - first_at) < window_s:
+                    continue
+                _enqueue_group_items(tgt, eff_rt, anchor, items, route_label="")
                 _cleanup_flushed_items(items)
                 self._last_task_flush_at[gkey] = now_ts
                 self.wake()
@@ -2922,15 +3247,41 @@ class Kernel:
             return
         rn = outcome["role"]
         lt = outcome["letter"]
+        is_bg_lead = bool(outcome.get("lead") and outcome.get("lane") == "bg")
+        active_key = f"{rn}:bg" if is_bg_lead else rn
         with self._active_lock:
             if lt.get("is_social"):
                 self._active_social.pop(lt["id"], None)
-            elif (cur := self._active_roles.get(rn)) and cur.get("letter_id") == lt["id"]:
-                self._active_roles.pop(rn, None)
+            elif (cur := self._active_roles.get(active_key)) and cur.get("letter_id") == lt["id"]:
+                self._active_roles.pop(active_key, None)
             explicit_targets = {t for lid, t in self._explicit_deliveries if lid == lt["id"]}
             if explicit_targets:
                 self._explicit_deliveries = {pair for pair in self._explicit_deliveries if pair[0] != lt["id"]}
+            was_bg_logged = lt["id"] in self._bg_logged_letters
+            self._bg_logged_letters.discard(lt["id"])
+            self._lead_escalate_counts.pop(str(lt["id"]), None)
+            for _rid in (lt.get("runs") or ()):
+                self._lead_escalate_counts.pop(str(_rid), None)
         if outcome.get("aborted") or outcome.get("cancelled"):
+            return
+        if is_bg_lead:
+            from .envelope import append_daily_event
+            if (not was_bg_logged) or (not outcome.get("ok")):
+                raw_bg = outcome.get("text") if outcome.get("ok") else (outcome.get("error") or "后台道执行失败")
+                clean_bg = clean_protocol_residue(raw_bg) or raw_bg.strip()
+                first_ln = next((x.strip() for x in clean_bg.splitlines() if x.strip()), "") or ("后台处理完成" if outcome.get("ok") else "后台道执行失败")
+                lead_obj = self.roles.get_role(rn) or self.roles.get_lead()
+                lead_dir = self.roles.role_files(lead_obj)[0].parent
+                append_daily_event(
+                    self.base, lead_dir,
+                    source=f"lead:bg:{lt.get('kind') or 'task'}",
+                    status=("ok" if outcome.get("ok") else "failed"),
+                    summary=first_ln[:200],
+                    todo=("需核查后台道失败" if not outcome.get("ok") else "无"),
+                    refs=[lt["id"]],
+                    ts=float(self.wall_clock()),
+                )
+            logging.info("后台道完成（不自动发飞书）：角色=%s，信件=%s，ok=%s，已显式记账=%s", rn, lt["id"], outcome.get("ok"), was_bg_logged)
             return
         raw = outcome.get("text") if outcome.get("ok") else (outcome.get("error") or "执行失败")
         cleaned = clean_protocol_residue(raw) or raw.strip()
