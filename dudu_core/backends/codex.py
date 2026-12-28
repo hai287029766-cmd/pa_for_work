@@ -131,7 +131,7 @@ def build_argv(binary, prompt, *, model, effort=DEFAULT_EFFORT, session=None, sa
 
 
 def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
+        idle=1200, first_byte_idle=None, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, network=None, tool_read_dirs=(), tool_state_dirs=(),
         read_only=False, extra_write_deny=(), state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
@@ -162,7 +162,7 @@ def run(prompt, *, backend="codex", model=None, effort=None, session=None, cwd=N
         session=None if ro else session, sandbox_configs=sandbox_configs,
     )
     return exec_backend(
-        argv, env=env, cwd=cwd, idle=idle, terminal=codex_terminal,
+        argv, env=env, cwd=cwd, idle=idle, first_byte_idle=first_byte_idle, terminal=codex_terminal,
         frame_activity=codex_tool_activity(clock=clock), parse_fn=parse_output,
         session=session, model=resolved_model, clock=clock, stop_event=stop_event,
         cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,

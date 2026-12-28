@@ -201,22 +201,29 @@ def pid_exists(pid):
         return False
 
 
-def process_info(pid):
+def _process_state(pid):
     if not isinstance(pid, int) or pid <= 1:
-        return None
+        return "missing", None
     try:
         env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANG"}
         env["LC_ALL"] = "C"
         res = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "lstart=", "-o", "command="], capture_output=True, text=True, timeout=2, env=env)
     except (OSError, subprocess.TimeoutExpired):
-        return {}
+        return "unknown", {}
     line = res.stdout.strip()
     if res.returncode != 0 or not line:
-        return None
+        return "missing", None
     parts = line.split(maxsplit=6)
     if len(parts) < 7:
-        return {}
-    return None if "Z" in parts[0] else {"stat": parts[0], "lstart": " ".join(parts[1:6]), "command": parts[6].strip()}
+        return "unknown", {}
+    if "Z" in parts[0]:
+        return "zombie", None
+    return "alive", {"stat": parts[0], "lstart": " ".join(parts[1:6]), "command": parts[6].strip()}
+
+
+def process_info(pid):
+    state, info = _process_state(pid)
+    return info if state == "alive" else ({} if state == "unknown" else None)
 
 
 def process_alive(pid, *, expected_lstart=None, expected_command=None):
@@ -301,16 +308,52 @@ def _read_text(path):
     return path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
 
 
-def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, terminal, frame_activity, clock, stop_event, cancel_event, process_meta, max_tool_steps=None, soft_timeout=None):
+def _pos_finite(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return math.inf
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return math.inf
+    return f if (math.isfinite(f) and f > 0) else math.inf
+
+
+def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, first_byte_idle=None, grace, terminal, frame_activity, clock, stop_event, cancel_event, process_meta, max_tool_steps=None, soft_timeout=None, expected_lstart=None, expected_command=None):
     is_owned = proc is not None
     with _ACTIVE_LOCK:
         _ACTIVE_PGIDS[group_id] = dict(process_meta or {})
     incomplete, ended, tool_active, terminal_seen = bytearray(), None, False, False
     started_at = float(clock())
-    idle_until = (started_at + float(idle)) if idle else math.inf
+    run_idle = _pos_finite(idle)
+    fb_idle = _pos_finite(first_byte_idle)
+    eff_first_idle = min(run_idle, fb_idle)
+    first_ready = not math.isfinite(fb_idle)
+    init_span = run_idle if first_ready else eff_first_idle
+    idle_until = (started_at + init_span) if math.isfinite(init_span) else math.inf
     soft_deadline = (started_at + float(soft_timeout)) if (soft_timeout and float(soft_timeout) > 0) else math.inf
     step_lim = int(max_tool_steps) if (max_tool_steps and int(max_tool_steps) > 0) else 0
     out_pos, err_pos, kill_on_exit = 0, 0, is_owned
+
+    def _non_owned_exited_result():
+        out_t, err_t = _read_text(out_path), _read_text(err_path)
+        seen_t = terminal_seen or any(terminal(f) for f in stream_objects(out_t))
+        return out_t, err_t, (0 if seen_t else 1), seen_t
+
+    def _non_owned_alive():
+        return process_alive(pid, expected_lstart=expected_lstart, expected_command=expected_command)
+
+    def _can_sigkill_non_owned():
+        st, info = _process_state(pid)
+        if st == "unknown":
+            return True
+        if st in ("zombie", "missing"):
+            # zombie 时 PID 未释放；missing（PID 1 在 0.15s 内迅速回收 leader）且 group_id == pid 时保留 cd57bf1 孤儿孙进程清理，
+            # POSIX 无法在回收后原子排除极低概率 PID/PGID 同窗复用；group_id != pid 则保守跳过。
+            return group_id == pid
+        return not (
+            (expected_lstart and info.get("lstart") and info["lstart"] != expected_lstart)
+            or (expected_command and info.get("command") and info["command"] != expected_command)
+        )
 
     try:
         while True:
@@ -336,44 +379,63 @@ def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, termi
                     err_pos += len(err_c)
 
             if out_c or err_c:
-                if idle:
-                    idle_until = float(clock()) + float(idle)
+                if frame_activity is None and out_c and not first_ready:
+                    first_ready = True
+                if first_ready:
+                    idle_until = (float(clock()) + run_idle) if math.isfinite(run_idle) else math.inf
                 if out_c and ended is None:
                     incomplete.extend(out_c)
                     lines = incomplete.split(b"\n")
                     incomplete[:] = lines.pop()
                     for line in lines:
                         for frame in stream_objects(line):
+                            if not first_ready:
+                                first_ready = True
+                                idle_until = (float(clock()) + run_idle) if math.isfinite(run_idle) else math.inf
                             if frame_activity is not None:
                                 was = tool_active
                                 tool_active = bool(frame_activity(frame))
-                                if was and not tool_active and idle:
-                                    idle_until = float(clock()) + float(idle)
+                                if was and not tool_active:
+                                    idle_until = (float(clock()) + run_idle) if math.isfinite(run_idle) else math.inf
                                 if step_lim and int(getattr(frame_activity, "step_count", 0)) > step_lim:
+                                    if not is_owned and not _non_owned_alive():
+                                        return _non_owned_exited_result()
                                     kill_on_exit = True
                                     return _read_text(out_path), _read_text(err_path), STEP_BUDGET_EXIT_CODE, terminal_seen
                             if terminal(frame):
                                 ended, terminal_seen = float(clock()) + float(grace), True
-                if ended is None and not math.isinf(soft_deadline) and float(clock()) >= soft_deadline:
-                    kill_on_exit = True
-                    return _read_text(out_path), _read_text(err_path), SOFT_TIMEOUT_EXIT_CODE, terminal_seen
+                now_c = float(clock())
+                if ended is None and not math.isinf(soft_deadline) and now_c >= soft_deadline:
+                    if (proc.poll() is None) if is_owned else _non_owned_alive():
+                        kill_on_exit = True
+                        return _read_text(out_path), _read_text(err_path), SOFT_TIMEOUT_EXIT_CODE, terminal_seen
+                    if not is_owned:
+                        return _non_owned_exited_result()
+                if ended is None and not tool_active and not math.isinf(idle_until) and now_c >= idle_until:
+                    if (proc.poll() is None) if is_owned else _non_owned_alive():
+                        kill_on_exit = True
+                        return _read_text(out_path), _read_text(err_path), 124, terminal_seen
+                    if not is_owned:
+                        return _non_owned_exited_result()
                 continue
 
             if is_owned:
                 if (rc := proc.poll()) is not None:
                     return _read_text(out_path), _read_text(err_path), rc, terminal_seen
             elif not pid_exists(pid):
-                out_t, err_t = _read_text(out_path), _read_text(err_path)
-                terminal_seen = terminal_seen or any(terminal(f) for f in stream_objects(out_t))
-                return out_t, err_t, (0 if terminal_seen else 1), terminal_seen
+                return _non_owned_exited_result()
 
             now_m = float(clock())
             if ended is None and now_m >= soft_deadline:
+                if not is_owned and not _non_owned_alive():
+                    return _non_owned_exited_result()
                 kill_on_exit = True
                 return _read_text(out_path), _read_text(err_path), SOFT_TIMEOUT_EXIT_CODE, terminal_seen
             deadline = ended if ended is not None else min(soft_deadline, (math.inf if tool_active else idle_until))
             rem = deadline - now_m
             if rem <= 0:
+                if ended is None and not is_owned and not _non_owned_alive():
+                    return _non_owned_exited_result()
                 kill_on_exit = True
                 rc_exit = 0 if ended is not None else (SOFT_TIMEOUT_EXIT_CODE if soft_deadline <= idle_until or tool_active else 124)
                 return _read_text(out_path), _read_text(err_path), rc_exit, terminal_seen
@@ -389,12 +451,14 @@ def _monitor_logs(*, pid, group_id, proc, out_path, err_path, idle, grace, termi
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
+                kill_pgid(group_id, signal.SIGKILL)
             else:
                 time.sleep(0.15)
-            kill_pgid(group_id, signal.SIGKILL)
+                if ended is not None or _can_sigkill_non_owned():
+                    kill_pgid(group_id, signal.SIGKILL)
 
 
-def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda _: False,
+def run_group(args, *, env=None, cwd=None, idle=None, first_byte_idle=None, grace=5.0, terminal=lambda _: False,
               frame_activity=None, input_text=None, clock=time.monotonic, stop_event=None,
               cancel_event=None, stdout_log=None, stderr_log=None, process_meta=None, on_spawn=None,
               max_tool_steps=None, soft_timeout=None):
@@ -424,7 +488,7 @@ def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda
             except Exception:
                 pass
         out_t, err_t, code, _ = _monitor_logs(
-            pid=pid, group_id=pid, proc=proc, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
+            pid=pid, group_id=pid, proc=proc, out_path=out_p, err_path=err_p, idle=idle, first_byte_idle=first_byte_idle, grace=grace,
             terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta,
             max_tool_steps=max_tool_steps, soft_timeout=soft_timeout,
         )
@@ -435,7 +499,7 @@ def run_group(args, *, env=None, cwd=None, idle=None, grace=5.0, terminal=lambda
 
 
 def wait_existing_process(pid, *, pgid=None, expected_lstart=None, expected_command=None, stdout_log, stderr_log=None,
-                          idle=None, grace=1.0, terminal=lambda _: False, frame_activity=None,
+                          idle=None, first_byte_idle=None, grace=1.0, terminal=lambda _: False, frame_activity=None,
                           clock=time.monotonic, stop_event=None, cancel_event=None, process_meta=None,
                           max_tool_steps=None, soft_timeout=None):
     out_p, err_p = Path(stdout_log), Path(stderr_log) if stderr_log else Path(stdout_log).with_name("stderr.log")
@@ -443,16 +507,16 @@ def wait_existing_process(pid, *, pgid=None, expected_lstart=None, expected_comm
         out_t, err_t = _read_text(out_p), _read_text(err_p)
         seen = any(terminal(f) for f in stream_objects(out_t))
         return out_t, err_t, (0 if seen else 1), seen
-    return _monitor_logs(pid=int(pid), group_id=int(pgid or pid), proc=None, out_path=out_p, err_path=err_p, idle=idle, grace=grace,
+    return _monitor_logs(pid=int(pid), group_id=int(pgid or pid), proc=None, out_path=out_p, err_path=err_p, idle=idle, first_byte_idle=first_byte_idle, grace=grace,
                          terminal=terminal, frame_activity=frame_activity, clock=clock, stop_event=stop_event, cancel_event=cancel_event, process_meta=process_meta,
-                         max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
+                         max_tool_steps=max_tool_steps, soft_timeout=soft_timeout, expected_lstart=expected_lstart, expected_command=expected_command)
 
 
-def exec_backend(argv, *, env, cwd, idle, terminal, frame_activity, parse_fn, session, model,
+def exec_backend(argv, *, env, cwd, idle, first_byte_idle=None, terminal, frame_activity, parse_fn, session, model,
                  input_text=None, clock=time.monotonic, stop_event=None, cancel_event=None,
                  stdout_log=None, process_meta=None, on_spawn=None, max_tool_steps=None, soft_timeout=None):
     try:
-        stdout, stderr, code = run_group(argv, env=env, cwd=cwd, idle=idle, terminal=terminal, frame_activity=frame_activity,
+        stdout, stderr, code = run_group(argv, env=env, cwd=cwd, idle=idle, first_byte_idle=first_byte_idle, terminal=terminal, frame_activity=frame_activity,
                                          input_text=input_text, clock=clock, stop_event=stop_event, cancel_event=cancel_event,
                                          stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
                                          max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

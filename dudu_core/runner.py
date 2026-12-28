@@ -16,7 +16,7 @@ from .backends import (
     process_alive, stream_objects, wait_existing_process,
 )
 from .board import record_health_event
-from .config import get_setting, load_config, stall_seconds
+from .config import first_byte_stall_seconds, get_setting, load_config, stall_seconds
 from .envelope import append_daily_event, daily_event_digest_path
 from .media import format_enriched_images_block, media_dir
 from .paths import BIN_DIR, atomic_json, fmt_bj, read_json, runs_root, state_dir
@@ -670,7 +670,7 @@ class Runner:
         if isinstance(pid, int) and pid > 1 and process_alive(pid, expected_lstart=meta.get("lstart"), expected_command=meta.get("command")):
             stdout, stderr, code, _ = wait_existing_process(
                 pid, pgid=pgid, expected_lstart=meta.get("lstart"), expected_command=meta.get("command"),
-                stdout_log=out_p, stderr_log=err_p, idle=stall_seconds(cfg), terminal=term_fn,
+                stdout_log=out_p, stderr_log=err_p, idle=stall_seconds(cfg), first_byte_idle=first_byte_stall_seconds(cfg), terminal=term_fn,
                 frame_activity=act_fn(clock=self.clock), clock=self.clock,
                 stop_event=self.stop_event, cancel_event=cancel_event, process_meta=process_meta,
                 max_tool_steps=max_tool_steps, soft_timeout=soft_timeout,
@@ -706,7 +706,7 @@ class Runner:
             res = fail_result(f"未知底座：{backend}", session=session, code=127)
         else:
             kw = dict(backend=backend, model=model or None, effort=eff_actual, session=session, cwd=cwd, cfg=cfg,
-                      idle=stall_seconds(cfg), extra_env=extra_env, add_dirs=add_dirs, writable_roots=writable_roots,
+                      idle=stall_seconds(cfg), first_byte_idle=first_byte_stall_seconds(cfg), extra_env=extra_env, add_dirs=add_dirs, writable_roots=writable_roots,
                       repo=repo, task_session=task_session, lead=lead, tool_read_dirs=tread, tool_state_dirs=tstate,
                       state_base=self.base, config_override=self.config_override, clock=self.clock,
                       stop_event=self.stop_event, cancel_event=cancel_event, stdout_log=out_l,

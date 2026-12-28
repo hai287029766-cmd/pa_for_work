@@ -3,6 +3,7 @@ import copy
 import datetime as dt
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -45,7 +46,7 @@ DEFAULT_CONFIG = {
         "projects_registry": "~/.config/dudu-core/projects",
         "lark_cli": "", "agy": "", "codex": "", "dsh": "",
     },
-    "proxy": "", "max_parallel": 12, "stall_seconds": 1200, "context_limit_ratio": 0.7, "max_session_rounds": 20,
+    "proxy": "", "max_parallel": 12, "stall_seconds": 1200, "first_byte_stall_seconds": 90, "context_limit_ratio": 0.7, "max_session_rounds": 20,
     "max_session_cache_tokens": 3800000,
     "lead": {"name": "主理", "backend": "claude", "duty": "负责所有项目的分派、跟进与向用户汇报。", "fallback": ["gemini", "codex"], "dual_lane": False},
     "agy": {"claude_model": "claude-opus-5-5-high", "gemini_model": "gemini-4-neon-high", "sandbox_departments": False, "sandbox_lead": False},
@@ -388,9 +389,24 @@ def _valid_quiet_hours(v):
 _CRED_PATH = lambda v: isinstance(v, str) and "\0" not in v and (not v.strip() or Path(v.strip()).expanduser().is_absolute())
 _OPT_CRED_PATH = lambda v: v is None or _CRED_PATH(v)
 
+def _valid_first_byte_stall_seconds(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(f) and 0 <= f <= 86400
+
+
 _VALIDATION_RULES = (
     ("max_parallel", _POS_INT, "max_parallel 必须为正整数（>= 1）"),
     ("stall_seconds", _POS_NUM, "stall_seconds 必须为正数（> 0）"),
+    (
+        "first_byte_stall_seconds",
+        _valid_first_byte_stall_seconds,
+        "first_byte_stall_seconds 必须为 0–86400 之间的有限数字（0 表示关闭独立首包超时）",
+    ),
     ("context_limit_ratio", lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and 0.0 < float(v) <= 1.0, "context_limit_ratio 必须在 (0, 1] 范围内"),
     ("max_session_rounds", _POS_INT, "max_session_rounds 必须为正整数（>= 1）"),
     ("proxy", _STR, "proxy 必须为字符串"),
@@ -883,3 +899,16 @@ def stall_seconds(config=None, *, path=None):
         return n if n > 0 else 1200.0
     except (TypeError, ValueError):
         return 1200.0
+
+
+def first_byte_stall_seconds(config=None, *, path=None):
+    raw = get_setting("first_byte_stall_seconds", 90, config=config, path=path)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 90.0
+    try:
+        n = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 90.0
+    if not math.isfinite(n) or n < 0 or n > 86400:
+        return 90.0
+    return None if n == 0 else n

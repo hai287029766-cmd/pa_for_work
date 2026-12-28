@@ -384,7 +384,7 @@ def _task_skill_read_roots(home=None):
 
 
 def run(prompt, *, backend="claude", model=None, effort="high", session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
+        idle=1200, first_byte_idle=None, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         extra_write_deny=(), state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
@@ -637,7 +637,7 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
                 agy_binary=binary,
             )
             argv = sandbox_wrap(_resolve_exec(argv), guard_prof)
-        return exec_backend(argv, env=env, cwd=eff_cwd, idle=idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
+        return exec_backend(argv, env=env, cwd=eff_cwd, idle=idle, first_byte_idle=first_byte_idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, clock=clock, stop_event=stop_event,
                             cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
                             max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

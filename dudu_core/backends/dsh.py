@@ -191,7 +191,7 @@ def build_sbpl_profile(*, task_session, cwd, writable_roots=(), home, work, sock
 
 
 def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, cwd=None, cfg=None,
-        idle=1200, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
+        idle=1200, first_byte_idle=None, extra_env=None, add_dirs=(), read_dirs=(), writable_roots=None, repo=None,
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         extra_write_deny=(), state_base=None, config_override=None, dsh_home=None, clock=time.monotonic,
         stop_event=None, cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
@@ -296,7 +296,7 @@ def run(prompt, *, backend="deepseek", model=None, effort="high", session=None, 
         if api_key := _load_api_key(cfg):
             merged.setdefault("RELAY_API_KEY", api_key)
         env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
-        return exec_backend(argv, env=env, cwd=cwd, idle=idle, terminal=dsh_terminal, frame_activity=dsh_tool_activity(clock=clock),
+        return exec_backend(argv, env=env, cwd=cwd, idle=idle, first_byte_idle=first_byte_idle, terminal=dsh_terminal, frame_activity=dsh_tool_activity(clock=clock),
                             parse_fn=parse_output, session=session, model=rmodel, input_text=prompt, clock=clock,
                             stop_event=stop_event, cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
                             max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)

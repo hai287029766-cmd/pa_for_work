@@ -572,6 +572,737 @@ class TestRunnerBackendsUsage(IsolatedDuduTestCase):
             meta = json.loads((runs_root(self.state_dir) / t_latest["runs"][-1] / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["effort"], exp)
 
+    def test_first_byte_stall_90s_retries_then_switches_fallback(self):
+        """默认 first_byte_stall_seconds=90 下，首包 0 字节挂死 91s 即触发同会话重试并切换备用底座。"""
+        from unittest import mock
+        from dudu_core.backends import _monitor_logs as _orig_mon
+
+        base_clock = FakeClock(1000.0)
+        enter_lock = threading.Lock()
+        enter_count = 0
+        entered_events = [threading.Event(), threading.Event()]
+        in_first = [False]
+
+        def tracked_clock():
+            nonlocal enter_count
+            val = base_clock()
+            if in_first[0]:
+                with enter_lock:
+                    if enter_count < len(entered_events):
+                        entered_events[enter_count].set()
+                        enter_count += 1
+                    in_first[0] = False
+            return val
+
+        def _sync_mon(*args, **kw):
+            in_first[0] = True
+            return _orig_mon(*args, **kw)
+
+        agy_calls = self.root / "fb_agy_calls.jsonl"
+        write_executable(
+            self.fake_bin / "fake_agy",
+            f"""
+            import json, sys, time
+            from pathlib import Path
+            args = sys.argv[1:]
+            session = args[args.index("-r") + 1] if "-r" in args else None
+            prompt = next((a[3:] for a in args if a.startswith("-p=")), "")
+            with Path({json.dumps(str(agy_calls))}).open("a", encoding="utf-8") as f:
+                f.write(json.dumps({{"session": session, "prompt": prompt}}, ensure_ascii=False) + "\\n")
+            time.sleep(30)
+            """,
+        )
+        write_executable(
+            self.fake_bin / "fake_codex",
+            """
+            import json
+            print(json.dumps({"type": "thread.started", "thread_id": "th-fb-fast"}))
+            print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "快速切备成功"}}))
+            print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}))
+            """,
+        )
+
+        from dudu_core.feishu import FeishuChannel
+        roles = RoleStore(self.state_dir, config_override=self.config_path)
+        roles.ensure_lead()
+        roles.add_role("研发部", backend="gemini", duty="负责代码。", fallback=["codex"])
+        roles.update_session("研发部", expected_backend="gemini", expected_generation=0, session="conv-fb-1", session_rounds=1)
+        mailbox = Mailbox(self.state_dir)
+        feishu = FeishuChannel(self.state_dir, config_override=self.config_path, enable_listener=False)
+        feishu.start()
+        runner = Runner(roles, mailbox, feishu=feishu, state_base=self.state_dir, config_override=self.config_path, clock=tracked_clock)
+
+        mailbox.enqueue("研发部", "检查首包挂死", sender="主理")
+        claimed = mailbox.claim_next("研发部", run_id="run-fb-init")
+        stop_driver = threading.Event()
+
+        def advance_driver():
+            for idx, ev in enumerate(entered_events):
+                if not ev.wait(timeout=3.0) or stop_driver.is_set():
+                    return
+                # 同时等待 fake_agy 完成本轮调用落盘再推进 91s，避免杀在落盘前
+                dl = time.monotonic() + 3.0
+                while not stop_driver.is_set() and time.monotonic() < dl:
+                    if agy_calls.exists():
+                        cnt = len([ln for ln in agy_calls.read_text(encoding="utf-8").splitlines() if ln.strip()])
+                        if cnt >= idx + 1:
+                            break
+                    time.sleep(0.01)
+                base_clock.advance(91.0)
+
+        t = threading.Thread(target=advance_driver, daemon=True)
+        t.start()
+        try:
+            with mock.patch("dudu_core.backends._monitor_logs", side_effect=_sync_mon):
+                outcome = runner.run_letter("研发部", claimed)
+        finally:
+            stop_driver.set()
+            t.join(timeout=1.0)
+            feishu.wait_outbox(timeout=3.0)
+            feishu.stop()
+
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(outcome["text"], "快速切备成功")
+        a_rows = [json.loads(ln) for ln in agy_calls.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(a_rows), 2)
+        self.assertEqual(a_rows[0]["session"], "conv-fb-1")
+        self.assertEqual(a_rows[1]["session"], "conv-fb-1")
+        self.assertIn("上一轮卡住被中断", a_rows[1]["prompt"])
+
+    def test_first_byte_stall_not_cleared_by_stderr_or_partial_non_json(self):
+        """未出首帧前，持续 stderr 刷写、完整非 JSON 行与残缺字节均不得解除 90s 首包超时。"""
+        import sys
+        from unittest import mock
+        from dudu_core.backends import agy, run_group, stream_objects as _orig_so
+
+        base_clock = FakeClock(1000.0)
+        seen_non_json = []
+        non_json_consumed = threading.Event()
+        err_file_ref = [None]
+        polled_1050 = threading.Event()
+
+        def noise_clock():
+            val = base_clock()
+            if val >= 1050.0:
+                polled_1050.set()
+            return val
+
+        def _wrap_so(raw_text):
+            if raw_text in (b"not-json", b"[]"):
+                seen_non_json.append(raw_text)
+                if b"not-json" in seen_non_json and b"[]" in seen_non_json:
+                    non_json_consumed.set()
+            return _orig_so(raw_text)
+
+        script = (
+            "import sys, time\n"
+            "sys.stdout.write('not-json\\n[]\\n{'); sys.stdout.flush()\n"
+            "for _ in range(1000):\n"
+            "    sys.stderr.write('warn: retrying connect\\n'); sys.stderr.flush()\n"
+            "    time.sleep(0.005)\n"
+        )
+        stop_drv = threading.Event()
+
+        def driver():
+            if not non_json_consumed.wait(timeout=3.0) or stop_drv.is_set():
+                return
+            dl = time.monotonic() + 3.0
+            while not stop_drv.is_set() and time.monotonic() < dl:
+                ep = err_file_ref[0]
+                if ep is not None and ep.is_file() and ep.stat().st_size > 0:
+                    break
+                time.sleep(0.005)
+            base_clock.advance(50.0)
+            if not polled_1050.wait(timeout=3.0) or stop_drv.is_set():
+                return
+            base_clock.advance(41.0)
+
+        out_log = self.root / "noise_stdout.log"
+        err_log = self.root / "noise_stderr.log"
+        err_file_ref[0] = err_log
+        t = threading.Thread(target=driver, daemon=True)
+        t.start()
+        try:
+            with mock.patch("dudu_core.backends.stream_objects", side_effect=_wrap_so):
+                out, err, code = run_group(
+                    [sys.executable, "-c", script],
+                    idle=1200.0,
+                    first_byte_idle=90.0,
+                    terminal=agy.agy_terminal,
+                    frame_activity=agy.agy_tool_activity(clock=noise_clock),
+                    clock=noise_clock,
+                    stdout_log=out_log,
+                    stderr_log=err_log,
+                )
+        finally:
+            stop_drv.set()
+            t.join(timeout=1.0)
+
+        self.assertTrue(polled_1050.is_set(), "未确认在 1050.0s 消费非 JSON 输出并继续等待")
+        self.assertEqual(code, 124)
+        self.assertIn("not-json", out)
+        self.assertIn("{", out)
+        self.assertIn("warn: retrying connect", err)
+
+    def test_first_frame_switches_back_to_full_run_idle_timeout(self):
+        """首帧合法 JSON 到达后自动切换回 1200s 运行超时，长思考（300s > 90s）不被误杀，且 1205s 仍会触发 124。"""
+        import sys
+        from dudu_core.backends import codex, run_group
+
+        base_clock = FakeClock(1000.0)
+        frame_seen = threading.Event()
+        polled_at_1300 = threading.Event()
+
+        def tracked_clock():
+            val = base_clock()
+            if val >= 1300.0 and frame_seen.is_set():
+                polled_at_1300.set()
+            return val
+
+        orig_obs = codex.codex_tool_activity(clock=tracked_clock)
+
+        def wrap_obs(frame):
+            if isinstance(frame, dict) and frame.get("type") == "thread.started":
+                frame_seen.set()
+            return orig_obs(frame)
+
+        proceed_flag = self.root / "proceed_finish"
+        script = (
+            "import json, time\n"
+            "from pathlib import Path\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 'th-1'}), flush=True)\n"
+            "dl = time.monotonic() + 10.0\n"
+            f"while not Path({str(proceed_flag)!r}).exists() and time.monotonic() < dl:\n"
+            "    time.sleep(0.02)\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': '长思考完成'}}), flush=True)\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 12, 'output_tokens': 6}}), flush=True)\n"
+        )
+        stop_drv = threading.Event()
+
+        def driver():
+            if not frame_seen.wait(timeout=3.0) or stop_drv.is_set():
+                return
+            base_clock.advance(300.0)
+            if not polled_at_1300.wait(timeout=3.0) or stop_drv.is_set():
+                return
+            proceed_flag.write_text("1", encoding="utf-8")
+
+        t = threading.Thread(target=driver, daemon=True)
+        t.start()
+        try:
+            out, _err, code = run_group(
+                [sys.executable, "-c", script],
+                idle=1200.0,
+                first_byte_idle=90.0,
+                terminal=codex.codex_terminal,
+                frame_activity=wrap_obs,
+                clock=tracked_clock,
+            )
+        finally:
+            stop_drv.set()
+            t.join(timeout=1.0)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(polled_at_1300.is_set(), "未确认在 1300.0s 轮询过（防假绿）")
+        parsed = codex.parse_output(out, "", code)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["text"], "长思考完成")
+
+        # 确认首帧后并非变成无限等待：再静默 1205s 仍会触发 124
+        base2 = FakeClock(1000.0)
+        frame2 = threading.Event()
+        obs2_orig = codex.codex_tool_activity(clock=base2)
+
+        def obs2(frame):
+            if isinstance(frame, dict) and frame.get("type") == "thread.started":
+                frame2.set()
+            return obs2_orig(frame)
+
+        s2 = "import json, time\nprint(json.dumps({'type': 'thread.started', 'thread_id': 'th-2'}), flush=True)\ntime.sleep(30)\n"
+        t2 = threading.Thread(target=lambda: (frame2.wait(timeout=3.0) and base2.advance(1205.0)), daemon=True)
+        t2.start()
+        try:
+            _o2, _e2, rc2 = run_group([sys.executable, "-c", s2], idle=1200.0, first_byte_idle=90.0,
+                                      terminal=codex.codex_terminal, frame_activity=obs2, clock=base2)
+        finally:
+            t2.join(timeout=1.0)
+        self.assertEqual(rc2, 124)
+
+    def test_first_byte_stall_config_validation_zero_disable_and_min_with_stall(self):
+        """配置校验接受 0/90/45.5/86400 并拒绝非法值；0 回落 stall_seconds；stall_seconds 更小时取小值。"""
+        import io
+        import sys
+        from dudu_core import cli
+        from dudu_core.backends import agy, run_group
+        from dudu_core.config import ConfigError, first_byte_stall_seconds, load_config, validate_config
+
+        def _wait_flag(path, timeout=3.0):
+            dl = time.monotonic() + timeout
+            while not path.exists() and time.monotonic() < dl:
+                time.sleep(0.01)
+            return path.exists()
+
+        base_cfg = load_config(self.config_path)
+        for good in (0, -0.0, 90, 45.5, 86400):
+            c = dict(base_cfg, first_byte_stall_seconds=good)
+            validate_config(c)
+        for bad in (None, -1, True, False, 86401, float("inf"), float("-inf"), float("nan"), "90", b"90", 10**400):
+            c = dict(base_cfg, first_byte_stall_seconds=bad)
+            with self.assertRaises(ConfigError, msg=f"should reject {bad!r}"):
+                validate_config(c)
+
+        self.assertIsNone(first_byte_stall_seconds({"first_byte_stall_seconds": 0}))
+        self.assertIsNone(first_byte_stall_seconds({"first_byte_stall_seconds": -0.0}))
+        self.assertEqual(first_byte_stall_seconds({"first_byte_stall_seconds": 45.5}), 45.5)
+        self.assertEqual(first_byte_stall_seconds({"first_byte_stall_seconds": 86400}), 86400.0)
+        for fb_bad in (None, True, False, -5, 86401, float("inf"), float("-inf"), float("nan"), "90", b"90", 10**400):
+            self.assertEqual(first_byte_stall_seconds({"first_byte_stall_seconds": fb_bad}), 90.0, repr(fb_bad))
+
+        # CLI config set 路径
+        from dudu_core.loop import Kernel
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_ipc=True, enable_board=False):
+            buf, err = io.StringIO(), io.StringIO()
+            rc = cli.main(["config", "set", "first_byte_stall_seconds", "45.5"], state_base=self.state_dir, stdout=buf, stderr=err)
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertEqual(first_byte_stall_seconds(path=self.config_path), 45.5)
+            buf, err = io.StringIO(), io.StringIO()
+            rc = cli.main(["config", "set", "first_byte_stall_seconds", "0"], state_base=self.state_dir, stdout=buf, stderr=err)
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIsNone(first_byte_stall_seconds(path=self.config_path))
+
+        # 直接传 first_byte_idle=0 与 None 均回落 stall_seconds：95s 不超时、1205s 超时
+        for fb_arg in (0, None):
+            base0 = FakeClock(1000.0)
+            entered0 = threading.Event()
+            polled_1095 = threading.Event()
+            f0 = self.root / f"zero_started_{fb_arg}"
+            done0 = self.root / f"zero_done_{fb_arg}"
+
+            def c0():
+                v = base0()
+                entered0.set()
+                if v >= 1095.0:
+                    polled_1095.set()
+                return v
+
+            s0 = (
+                "import json, time\nfrom pathlib import Path\n"
+                f"Path({str(f0)!r}).write_text('1', encoding='utf-8')\n"
+                "dl = time.monotonic() + 10.0\n"
+                f"while not Path({str(done0)!r}).exists() and time.monotonic() < dl: time.sleep(0.02)\n"
+                "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'ok'}}), flush=True)\n"
+            )
+
+            def d0():
+                if not entered0.wait(timeout=3.0) or not _wait_flag(f0):
+                    done0.write_text("1", encoding="utf-8")
+                    return
+                base0.advance(95.0)
+                if not polled_1095.wait(timeout=3.0):
+                    done0.write_text("1", encoding="utf-8")
+                    return
+                done0.write_text("1", encoding="utf-8")
+
+            t0 = threading.Thread(target=d0, daemon=True)
+            t0.start()
+            try:
+                _o, _e, rc0 = run_group([sys.executable, "-c", s0], idle=1200.0, first_byte_idle=fb_arg,
+                                        terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=c0), clock=c0)
+            finally:
+                t0.join(timeout=1.0)
+            self.assertEqual(rc0, 0)
+            self.assertTrue(polled_1095.is_set())
+
+        base0b = FakeClock(1000.0)
+        entered0b = threading.Event()
+        f0b = self.root / "zero_stall_started"
+
+        def c0b():
+            v = base0b()
+            entered0b.set()
+            return v
+
+        s0b = f"import time\nfrom pathlib import Path\nPath({str(f0b)!r}).write_text('1', encoding='utf-8')\ntime.sleep(30)\n"
+        t0b = threading.Thread(target=lambda: (entered0b.wait(timeout=3.0) and _wait_flag(f0b) and base0b.advance(1205.0)), daemon=True)
+        t0b.start()
+        try:
+            _o, _e, rc0b = run_group([sys.executable, "-c", s0b], idle=1200.0, first_byte_idle=0,
+                                     terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=c0b), clock=c0b)
+        finally:
+            t0b.join(timeout=1.0)
+        self.assertEqual(rc0b, 124)
+
+        # stall_seconds=15 < first_byte_stall_seconds=90 时取 min(15, 90)=15s
+        base_m = FakeClock(1000.0)
+        entered_m = threading.Event()
+        fm = self.root / "min_started"
+
+        def cm():
+            v = base_m()
+            entered_m.set()
+            return v
+
+        sm = f"import time\nfrom pathlib import Path\nPath({str(fm)!r}).write_text('1', encoding='utf-8')\ntime.sleep(30)\n"
+        tm = threading.Thread(target=lambda: (entered_m.wait(timeout=3.0) and _wait_flag(fm) and base_m.advance(16.0)), daemon=True)
+        tm.start()
+        try:
+            _o, _e, rcm = run_group([sys.executable, "-c", sm], idle=15.0, first_byte_idle=90.0,
+                                    terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=cm), clock=cm)
+        finally:
+            tm.join(timeout=1.0)
+        self.assertEqual(rcm, 124)
+
+    def test_takeover_existing_run_respects_first_byte_and_post_first_frame_timeouts(self):
+        """崩溃接管双态：0 字节日志按 90s 首包超时回收（并杀掉进程组）；已有首帧日志享有 1200s 运行超时。"""
+        import subprocess
+        import sys
+        from unittest import mock
+        from dudu_core.backends import agy, process_info
+        from dudu_core.config import load_config
+        from dudu_core.paths import runs_root
+
+        roles = RoleStore(self.state_dir, config_override=self.config_path)
+        roles.ensure_lead()
+        mailbox = Mailbox(self.state_dir)
+        runner = Runner(roles, mailbox, state_base=self.state_dir, config_override=self.config_path)
+
+        # 态 A：0 字节日志 -> 91s 触发 stall 且验证进程确实被内核杀掉退出（不靠 finally 掩盖）
+        rdir_a = runs_root(self.state_dir) / "run-tk-empty"
+        rdir_a.mkdir(parents=True, exist_ok=True)
+        out_a, err_a = rdir_a / "stdout.log", rdir_a / "stderr.log"
+        out_a.write_text("", encoding="utf-8")
+        err_a.write_text("", encoding="utf-8")
+        ready_a = self.root / "tk_a_ready"
+        script_a = (
+            "import time\nfrom pathlib import Path\n"
+            f"Path({str(ready_a)!r}).write_text('1', encoding='utf-8')\n"
+            "time.sleep(30)\n"
+        )
+        proc_a = subprocess.Popen([sys.executable, "-c", script_a], start_new_session=True)
+        deadline_a = time.monotonic() + 2.0
+        while not ready_a.exists() and time.monotonic() < deadline_a:
+            time.sleep(0.01)
+        self.assertTrue(ready_a.exists(), "proc_a 未在 2s 内完成启动")
+        base_a = FakeClock(1000.0)
+        entered_a = threading.Event()
+
+        def clock_a():
+            val = base_a()
+            entered_a.set()
+            return val
+
+        runner.clock = clock_a
+        info_a = process_info(proc_a.pid) or {}
+        meta_a = {"run_id": "run-tk-empty", "backend": "gemini", "model": "gemini-4-neon-medium", "session": "s-a",
+                  "pid": proc_a.pid, "pgid": proc_a.pid, "lstart": info_a.get("lstart"), "command": info_a.get("command"),
+                  "stdout_log": str(out_a), "stderr_log": str(err_a)}
+        ta = threading.Thread(target=lambda: (entered_a.wait(timeout=3.0) and base_a.advance(91.0)), daemon=True)
+        ta.start()
+        try:
+            res_a = runner._takeover_existing_run(meta_a, cfg=load_config(self.config_path))
+            proc_a.wait(timeout=2.0)
+        finally:
+            ta.join(timeout=1.0)
+            if proc_a.poll() is None:
+                proc_a.kill()
+                proc_a.wait(timeout=2.0)
+        self.assertFalse(res_a["ok"], res_a)
+        self.assertEqual(res_a["error_kind"], "stall")
+        self.assertEqual(res_a["returncode"], 124)
+
+        # 态 B：已有首帧日志 -> 严格基于 frame_activity/clock/terminal 事件同步，零固定 sleep
+        rdir_b = runs_root(self.state_dir) / "run-tk-framed"
+        rdir_b.mkdir(parents=True, exist_ok=True)
+        out_b, err_b = rdir_b / "stdout.log", rdir_b / "stderr.log"
+        out_b.write_text(json.dumps({"event": "init", "conversation_id": "s-b"}) + "\n", encoding="utf-8")
+        err_b.write_text("", encoding="utf-8")
+        ready_b, go_b = self.root / "tk_b_ready", self.root / "tk_b_go"
+        script_b = (
+            "import json, time\nfrom pathlib import Path\n"
+            f"Path({str(ready_b)!r}).write_text('1', encoding='utf-8')\n"
+            "dl = time.monotonic() + 10.0\n"
+            f"while not Path({str(go_b)!r}).exists() and time.monotonic() < dl: time.sleep(0.02)\n"
+            "print(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'conversation_id': 's-b', 'response': '接管完成'}}), flush=True)\n"
+        )
+        with out_b.open("ab") as of, err_b.open("ab") as ef:
+            proc_b = subprocess.Popen([sys.executable, "-c", script_b], stdout=of, stderr=ef, start_new_session=True)
+        deadline_b = time.monotonic() + 2.0
+        while not ready_b.exists() and time.monotonic() < deadline_b:
+            time.sleep(0.01)
+        self.assertTrue(ready_b.exists(), "proc_b 未在 2s 内完成启动")
+        base_b = FakeClock(1000.0)
+        init_seen_b = threading.Event()
+        polled_1300_b = threading.Event()
+        result_seen_b = threading.Event()
+
+        def clock_b():
+            val = base_b()
+            if val >= 1300.0 and init_seen_b.is_set():
+                polled_1300_b.set()
+            return val
+
+        orig_act_factory = agy.agy_tool_activity
+
+        def wrap_act_factory(*args, **kw):
+            inner = orig_act_factory(*args, **kw)
+
+            def obs(frame):
+                if isinstance(frame, dict):
+                    if frame.get("event") == "init":
+                        init_seen_b.set()
+                    elif frame.get("event") == "result":
+                        result_seen_b.set()
+                res = inner(frame)
+                obs.step_count = getattr(inner, "step_count", 0)
+                return res
+
+            obs.step_count = 0
+            return obs
+
+        runner.clock = clock_b
+        info_b = process_info(proc_b.pid) or {}
+        meta_b = {"run_id": "run-tk-framed", "backend": "gemini", "model": "gemini-4-neon-medium", "session": "s-b",
+                  "pid": proc_b.pid, "pgid": proc_b.pid, "lstart": info_b.get("lstart"), "command": info_b.get("command"),
+                  "stdout_log": str(out_b), "stderr_log": str(err_b)}
+
+        def drv_b():
+            if not init_seen_b.wait(timeout=3.0):
+                cancel_b.set()
+                go_b.write_text("1", encoding="utf-8")
+                return
+            base_b.advance(300.0)
+            if not polled_1300_b.wait(timeout=3.0):
+                cancel_b.set()
+                go_b.write_text("1", encoding="utf-8")
+                return
+            go_b.write_text("1", encoding="utf-8")
+            if not result_seen_b.wait(timeout=3.0):
+                cancel_b.set()
+                return
+            for _ in range(100):
+                if done_b.wait(0.02):
+                    break
+                base_b.advance(2.0)
+            if not done_b.is_set():
+                cancel_b.set()
+
+        done_b = threading.Event()
+        cancel_b = threading.Event()
+        tb = threading.Thread(target=drv_b, daemon=True)
+        tb.start()
+        try:
+            with mock.patch.object(agy, "agy_tool_activity", side_effect=wrap_act_factory):
+                res_b = runner._takeover_existing_run(meta_b, cfg=load_config(self.config_path), cancel_event=cancel_b)
+        finally:
+            done_b.set()
+            tb.join(timeout=1.0)
+            try:
+                proc_b.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc_b.kill()
+                proc_b.wait(timeout=2.0)
+        self.assertTrue(polled_1300_b.is_set(), "未确认在 1300.0s 轮询过（防假绿）")
+        self.assertTrue(res_b["ok"], res_b)
+        self.assertEqual(res_b["text"], "接管完成")
+
+    def test_takeover_zombie_pid_not_misreported_as_stall_124(self):
+        """接管非托管进程在僵尸态（含 soft_timeout）与 PID 复用时不得误报 124 或误杀无关进程。"""
+        import subprocess
+        import sys
+        from unittest import mock
+        from dudu_core.backends import agy, process_info, wait_existing_process
+
+        rdir = self.root / "tk-zombie"
+        rdir.mkdir(parents=True, exist_ok=True)
+        out_p, err_p = rdir / "stdout.log", rdir / "stderr.log"
+        out_p.write_text("", encoding="utf-8")
+        err_p.write_text("", encoding="utf-8")
+        ready = self.root / "zk_ready"
+        exit_f = self.root / "zk_exit"
+        script = (
+            "import sys, time\nfrom pathlib import Path\n"
+            f"Path({str(ready)!r}).write_text('1', encoding='utf-8')\n"
+            f"while not Path({str(exit_f)!r}).exists(): time.sleep(0.01)\n"
+            "sys.stderr.write('boom\\n'); sys.stderr.flush()\n"
+            "sys.exit(2)\n"
+        )
+        with out_p.open("ab") as of, err_p.open("ab") as ef:
+            proc = subprocess.Popen([sys.executable, "-c", script], stdout=of, stderr=ef, start_new_session=True)
+        dl = time.monotonic() + 2.0
+        while not ready.exists() and time.monotonic() < dl:
+            time.sleep(0.01)
+        self.assertTrue(ready.exists())
+        info = process_info(proc.pid) or {}
+        clock = FakeClock(1000.0)
+        entered = threading.Event()
+
+        def tracked_clock():
+            val = clock()
+            entered.set()
+            return val
+
+        def drv():
+            entered.wait(timeout=3.0)
+            exit_f.write_text("1", encoding="utf-8")
+            z_dl = time.monotonic() + 2.0
+            while time.monotonic() < z_dl and process_info(proc.pid) is not None:
+                time.sleep(0.01)
+            clock.advance(91.0)
+
+        t = threading.Thread(target=drv, daemon=True)
+        t.start()
+        was_zombie = False
+        try:
+            with mock.patch("dudu_core.backends.kill_pgid") as m_kill:
+                _out, err, code, seen = wait_existing_process(
+                    proc.pid, pgid=proc.pid, expected_lstart=info.get("lstart"), expected_command=info.get("command"),
+                    stdout_log=out_p, stderr_log=err_p, idle=1200.0, first_byte_idle=90.0,
+                    terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=tracked_clock), clock=tracked_clock,
+                )
+            was_zombie = process_info(proc.pid) is None
+        finally:
+            t.join(timeout=1.0)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        self.assertTrue(was_zombie, "未确认子进程进入 Z 僵尸态")
+        m_kill.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertFalse(seen)
+        self.assertIn("boom", err)
+
+        # 僵尸态触发 soft_timeout（soft_timeout=30 < first_byte_idle=90）同样不误杀也不报 -202
+        out_s, err_s = rdir / "stdout_soft.log", rdir / "stderr_soft.log"
+        out_s.write_text("", encoding="utf-8")
+        err_s.write_text("", encoding="utf-8")
+        ready_s, exit_s = self.root / "zks_ready", self.root / "zks_exit"
+        script_s = (
+            "import sys, time\nfrom pathlib import Path\n"
+            f"Path({str(ready_s)!r}).write_text('1', encoding='utf-8')\n"
+            "dl = time.monotonic() + 10.0\n"
+            f"while not Path({str(exit_s)!r}).exists() and time.monotonic() < dl: time.sleep(0.01)\n"
+            "sys.exit(2)\n"
+        )
+        with out_s.open("ab") as of, err_s.open("ab") as ef:
+            proc_s = subprocess.Popen([sys.executable, "-c", script_s], stdout=of, stderr=ef, start_new_session=True)
+        dl_s = time.monotonic() + 2.0
+        while not ready_s.exists() and time.monotonic() < dl_s:
+            time.sleep(0.01)
+        self.assertTrue(ready_s.exists())
+        info_s = process_info(proc_s.pid) or {}
+        clock_s = FakeClock(1000.0)
+        entered_s = threading.Event()
+
+        def cs():
+            val = clock_s()
+            entered_s.set()
+            return val
+
+        def drvs():
+            entered_s.wait(timeout=3.0)
+            exit_s.write_text("1", encoding="utf-8")
+            z_dl = time.monotonic() + 2.0
+            while time.monotonic() < z_dl and process_info(proc_s.pid) is not None:
+                time.sleep(0.01)
+            clock_s.advance(31.0)
+
+        ts = threading.Thread(target=drvs, daemon=True)
+        ts.start()
+        was_zombie_s = False
+        try:
+            with mock.patch("dudu_core.backends.kill_pgid") as m_kill_s:
+                _os, _es, code_s, seen_s = wait_existing_process(
+                    proc_s.pid, pgid=proc_s.pid, expected_lstart=info_s.get("lstart"), expected_command=info_s.get("command"),
+                    stdout_log=out_s, stderr_log=err_s, idle=1200.0, first_byte_idle=90.0, soft_timeout=30.0,
+                    terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=cs), clock=cs,
+                )
+            was_zombie_s = process_info(proc_s.pid) is None
+        finally:
+            ts.join(timeout=1.0)
+            try:
+                proc_s.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc_s.kill()
+                proc_s.wait(timeout=2.0)
+        self.assertTrue(was_zombie_s)
+        m_kill_s.assert_not_called()
+        self.assertEqual(code_s, 1)
+        self.assertFalse(seen_s)
+
+        # PID 复用场景（expected_command 不匹配）：入口直接判定已退出，不误杀也不报 124
+        proc2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+        try:
+            with mock.patch("dudu_core.backends.kill_pgid") as m_kill2:
+                _o2, _e2, rc2, seen2 = wait_existing_process(
+                    proc2.pid, pgid=proc2.pid, expected_lstart=info.get("lstart"), expected_command="other-unrelated-cmd",
+                    stdout_log=out_p, stderr_log=err_p, idle=1200.0, first_byte_idle=90.0,
+                    terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=clock), clock=clock,
+                )
+        finally:
+            proc2.kill()
+            proc2.wait(timeout=2.0)
+        m_kill2.assert_not_called()
+        self.assertEqual(rc2, 1)
+        self.assertFalse(seen2)
+
+    def test_non_owned_sigkill_guard_branches(self):
+        """直测非托管超时 finally SIGKILL 身份守卫：复用拦截，存活匹配/僵尸/已回收（group_id==pid）补发。"""
+        import signal
+        from unittest import mock
+        from dudu_core.backends import _monitor_logs, _process_state, agy
+
+        out_p, err_p = self.root / "sg.out", self.root / "sg.err"
+        out_p.write_text("", encoding="utf-8")
+        err_p.write_text("", encoding="utf-8")
+        cases = [
+            # (label, pid, group_id, second_state, expect_sigkill)
+            ("alive_match", 55555, 55555, ("alive", {"lstart": "L1", "command": "cmd1"}), True),
+            ("alive_reused", 55555, 55555, ("alive", {"lstart": "L2", "command": "evil"}), False),
+            ("zombie_same_pgid", 55555, 55555, ("zombie", None), True),
+            ("missing_same_pgid", 55555, 55555, ("missing", None), True),
+            ("zombie_diff_pgid", 55555, 66666, ("zombie", None), False),
+            ("unknown_ps", 55555, 55555, ("unknown", {}), True),
+        ]
+        for label, pid, gid, st2, exp_kill in cases:
+            clk = FakeClock(1000.0)
+            calls = [0]
+
+            def _fake_state(_p, _s2=st2, _c=calls):
+                _c[0] += 1
+                if _c[0] == 1:
+                    return ("alive", {"lstart": "L1", "command": "cmd1"})
+                return _s2
+
+            def _adv_clk():
+                v = clk()
+                if v == 1000.0:
+                    clk.advance(91.0)
+                return v
+
+            with mock.patch("dudu_core.backends.pid_exists", return_value=True), \
+                 mock.patch("dudu_core.backends._process_state", side_effect=_fake_state), \
+                 mock.patch("dudu_core.backends.kill_pgid") as m_kill, \
+                 mock.patch("dudu_core.backends.time.sleep"):
+                _o, _e, code, _seen = _monitor_logs(
+                    pid=pid, group_id=gid, proc=None, out_path=out_p, err_path=err_p,
+                    idle=1200.0, first_byte_idle=90.0, grace=1.0,
+                    terminal=agy.agy_terminal, frame_activity=agy.agy_tool_activity(clock=clk),
+                    clock=_adv_clk, stop_event=None, cancel_event=None, process_meta={},
+                    expected_lstart="L1", expected_command="cmd1",
+                )
+            self.assertEqual(code, 124, label)
+            sigs = [c.args[1] for c in m_kill.call_args_list]
+            self.assertIn(signal.SIGTERM, sigs, label)
+            if exp_kill:
+                self.assertIn(signal.SIGKILL, sigs, label)
+            else:
+                self.assertNotIn(signal.SIGKILL, sigs, label)
+
+        # 同时核验真实 _process_state 对无效 PID 返回 missing
+        self.assertEqual(_process_state(0), ("missing", None))
+
 
 if __name__ == "__main__":
     import unittest
