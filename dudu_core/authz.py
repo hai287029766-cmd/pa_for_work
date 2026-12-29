@@ -755,7 +755,7 @@ _RESOURCE_VALUE_FLAGS = frozenset({
     "--ref", "--base", "--head", "--path", "--limit", "--create-branch", "--branch", "--remote",
     "--message", "-m", "--review-task-id", "--author-task-id", "--caller-role", "--state-dir",
     "--source-branch", "--target-branch", "--iid", "--title", "--description", "--content",
-    "--content-file", "--doc-format", "--parent-token", "--command", "--pattern", "--block-id",
+    "--content-file", "--doc-format", "--doc-type", "--parent-token", "--command", "--pattern", "--block-id",
     "--caption", "--align", "--max-chars", "--config", "--id", "--work-item-id", "--type",
     "--priority", "--severity", "--template-id", "--status", "--assignee", "--role", "--op",
     "--fields-json", "--view-id", "--work-item-ids", "--meegle-bin",
@@ -780,7 +780,7 @@ def extract_call_context(tool, extra_args):
     has_double_dash = False
     glued_short_flag = False
     pos_tokens = []
-    collected = {"action": [], "repo": [], "gitlab_repo": [], "space": [], "file": []}
+    collected = {"action": [], "repo": [], "gitlab_repo": [], "space": [], "file": [], "doc_ref": [], "parent_token": [], "doc_type": []}
     i = 0
     while i < len(args):
         tok = args[i]
@@ -792,6 +792,8 @@ def extract_call_context(tool, extra_args):
                 glued_short_flag = True
                 if tok.startswith("-a"):
                     collected["action"].append(tok[2:].lstrip("=").strip())
+                elif tok.startswith("-u"):
+                    collected["doc_ref"].append(tok[2:].lstrip("=").strip())
                 i += 1
                 continue
             if "=" in tok:
@@ -824,6 +826,12 @@ def extract_call_context(tool, extra_args):
                     collected["space"].append(val)
                 elif fn == "--file":
                     collected["file"].append(val)
+                elif fn in ("--doc", "--url", "-u"):
+                    collected["doc_ref"].append(val)
+                elif fn == "--parent-token":
+                    collected["parent_token"].append(val)
+                elif fn == "--doc-type":
+                    collected["doc_type"].append(val)
                 continue
             i += 1
             continue
@@ -844,6 +852,9 @@ def extract_call_context(tool, extra_args):
         or len(collected["gitlab_repo"]) > 1
         or len(collected["space"]) > 1
         or len(collected["file"]) > 1
+        or len(collected["doc_ref"]) > 1
+        or len(collected["parent_token"]) > 1
+        or len(collected["doc_type"]) > 1
     )
     repo = collected["repo"][0] if len(collected["repo"]) == 1 else ""
     meego_space = collected["space"][0] if len(collected["space"]) == 1 else ""

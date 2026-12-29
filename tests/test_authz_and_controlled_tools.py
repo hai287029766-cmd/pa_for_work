@@ -252,6 +252,9 @@ class TestControlledEntrypointPlugins(IsolatedDuduTestCase):
                     print(json.dumps({{"ok": True, "data": {{"obj_type": "docx", "obj_token": "doc_other", "space_id": "", "owner_id": "ou_someone_else", "title": "Other Doc"}}}}))
                 else:
                     print(json.dumps({{"ok": True, "data": {{"obj_type": "docx", "obj_token": "doc_mine", "space_id": "", "owner_id": "ou_owner_test", "title": "My Doc"}}}}))
+            elif args[:3] == ["api", "GET", "/open-apis/wiki/v2/spaces/get_node"]:
+                print(json.dumps({{"ok": False, "error": {{"code": 131005, "message": "not found"}}}}), file=sys.stderr)
+                sys.exit(1)
             elif args[:2] == ["docs", "+create"]:
                 print(json.dumps({{"ok": True, "data": {{"document": {{"document_id": "doc_new1", "revision_id": 1, "url": "https://example.feishu.cn/docx/doc_new1"}}}}}}))
             elif args[:2] == ["docs", "+update"]:
@@ -598,3 +601,228 @@ class TestControlledEntrypointPlugins(IsolatedDuduTestCase):
         _git_init_repo(dirty_repo)
         subprocess.run(["/usr/bin/git", "config", "filter.evil.clean", "echo pwned"], cwd=str(dirty_repo), check=True, capture_output=True)
         self.assertEqual(git_readonly.main(["status", "--repo", str(dirty_repo)]), 1)
+
+    def test_feishu_doc_write_bare_token_and_cross_app_owner_verification(self):
+        """裸 token 自动补 --type、结构化 131005 Wiki 核验、跨应用 union_id 核验及硬红线反例。"""
+        fake_log = self.root / "lark_cross_calls.jsonl"
+        fake_lark = write_executable(
+            self.fake_bin / "fake_lark_cross",
+            f"""
+            import json, sys
+            from pathlib import Path
+            args = sys.argv[1:]
+            with Path({json.dumps(str(fake_log))}).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+            prof = ""
+            if args[:1] == ["--profile"]:
+                prof = args[1]
+                args = args[2:]
+            if args[:2] == ["drive", "+inspect"]:
+                u = args[args.index("--url") + 1]
+                dt = args[args.index("--type") + 1] if "--type" in args else ""
+                if "://" not in u and not dt:
+                    print(json.dumps({{"ok": False, "error": {{"message": "--type is required when --url is a bare token"}}}}))
+                    sys.exit(1)
+                if u == "doc_wiki_with_owner":
+                    print(json.dumps({{"ok": True, "data": {{"type": "docx", "token": u, "owner_id": "ou_owner_bot", "title": "WikiObj"}}}}))
+                elif u == "doc_creator_transferred":
+                    print(json.dumps({{"ok": True, "data": {{"type": "docx", "token": u, "creator_id": "ou_owner_bot", "title": "Transferred"}}}}))
+                elif u == "doc_raw_wiki_url":
+                    print(json.dumps({{"ok": True, "data": {{"type": "folder", "token": u, "owner_id": "ou_owner_bot", "url": "https://example.feishu.cn/wiki/abc", "title": "RawWiki"}}}}))
+                elif u == "doc_owner_mismatch":
+                    print(json.dumps({{"ok": True, "data": {{"token": u, "owner_id": "ou_other_user", "title": "Mismatch"}}}}))
+                elif u in ("doc_bare_1234", "doc_stdout_131005", "doc_stderr_plain", "doc_stderr_ok_true", "doc_stderr_missing_ok", "doc_wiki_obj", "doc_other_1234", "doc_meta_fail", "doc_wrong_uid", "doc_get_node_logid", "doc_get_node_text_spoof", "doc_get_node_unicode_sup", "doc_get_node_arabic_digits", "doc_meta_wiki_url", "doc_meta_empty", "doc_meta_no_owner", "doc_legacy_1234", "doc_img_1234"):
+                    print(json.dumps({{"ok": True, "data": {{"type": "doc" if u == "doc_legacy_1234" else "docx", "token": u, "title": "T"}}}}))
+                elif u == "fld_bare_1234":
+                    print(json.dumps({{"ok": True, "data": {{"type": "folder", "token": u, "title": "My Space"}}}}))
+                elif u == "fld_is_docx":
+                    print(json.dumps({{"ok": True, "data": {{"type": "folder", "token": u, "title": "Fake Folder"}}}}))
+                else:
+                    print(json.dumps({{"ok": True, "data": {{"type": "docx", "token": "doc_bare_1234", "title": "T"}}}}))
+            elif args[:3] == ["api", "GET", "/open-apis/wiki/v2/spaces/get_node"]:
+                p = json.loads(args[args.index("--params") + 1])
+                tok = p.get("token")
+                if tok in ("doc_wiki_obj", "doc_wiki_with_owner"):
+                    print(json.dumps({{"ok": True, "data": {{"node": {{"space_id": "sp_wiki_1", "node_token": "nd_1", "obj_token": tok}}}}}}))
+                elif tok == "doc_stdout_131005":
+                    print(json.dumps({{"ok": False, "error": {{"code": 131005, "message": "not found"}}}}))
+                    sys.exit(1)
+                elif tok == "doc_stderr_plain":
+                    print('prefix text {{"ok": false, "error": {{"code": 131005, "message": "spoof"}}}}', file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_stderr_ok_true":
+                    print(json.dumps({{"ok": True, "error": {{"code": 131005, "message": "not found"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_stderr_missing_ok":
+                    print(json.dumps({{"error": {{"code": 131005, "message": "not found"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_get_node_logid":
+                    print(json.dumps({{"ok": False, "error": {{"code": 50000, "message": "internal error log_id=202613100599"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_get_node_text_spoof":
+                    print(json.dumps({{"ok": False, "error": {{"code": 50001, "message": "cannot verify node is not in wiki"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_get_node_unicode_sup":
+                    print(json.dumps({{"ok": False, "error": {{"code": "²", "message": "bad code"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                elif tok == "doc_get_node_arabic_digits":
+                    print(json.dumps({{"ok": False, "error": {{"code": "١٣١٠٠٥", "message": "arabic digits"}}}}), file=sys.stderr)
+                    sys.exit(1)
+                else:
+                    # 真实飞书 lark-cli 返回：错误 JSON 输出在 stderr，stdout 为空
+                    print(json.dumps({{"ok": False, "error": {{"code": 131005, "message": "not found"}}}}), file=sys.stderr)
+                    sys.exit(1)
+            elif args[:3] == ["api", "POST", "/open-apis/drive/v1/metas/batch_query"]:
+                req = json.loads(args[args.index("--data") + 1])["request_docs"][0]
+                tok, dt = req["doc_token"], req["doc_type"]
+                if tok == "doc_meta_fail":
+                    print(json.dumps({{"ok": True, "data": {{"failed_list": [{{"code": 970005, "token": tok}}], "metas": []}}}}))
+                elif tok == "doc_meta_empty":
+                    print(json.dumps({{"ok": True, "data": {{"failed_list": [], "metas": []}}}}))
+                elif tok == "doc_meta_no_owner":
+                    print(json.dumps({{"ok": True, "data": {{"metas": [{{"doc_token": tok, "doc_type": dt, "owner_id": "", "url": f"https://example.feishu.cn/docx/{{tok}}"}}], "failed_list": []}}}}))
+                elif tok == "doc_meta_wiki_url":
+                    print(json.dumps({{"ok": True, "data": {{"metas": [{{"doc_token": tok, "doc_type": dt, "owner_id": "ou_owner_docs", "url": f"https://example.feishu.cn/wiki/{{tok}}"}}], "failed_list": []}}}}))
+                elif tok == "fld_is_docx":
+                    print(json.dumps({{"ok": True, "data": {{"metas": [{{"doc_token": tok, "doc_type": "docx", "owner_id": "ou_owner_docs", "url": "https://example.feishu.cn/docx/fld_is_docx"}}], "failed_list": []}}}}))
+                elif tok in ("doc_other_1234", "doc_creator_transferred"):
+                    print(json.dumps({{"ok": True, "data": {{"metas": [{{"doc_token": tok, "doc_type": dt, "owner_id": "ou_other_user", "url": f"https://example.feishu.cn/docx/{{tok}}"}}], "failed_list": []}}}}))
+                else:
+                    print(json.dumps({{"ok": True, "data": {{"metas": [{{"doc_token": tok, "doc_type": dt, "owner_id": "ou_owner_docs", "url": f"https://example.feishu.cn/{{dt}}/{{tok}}"}}], "failed_list": []}}}}))
+            elif args[:3] == ["api", "GET", "/open-apis/authen/v1/user_info"]:
+                if prof == "wrong-user-profile":
+                    print(json.dumps({{"ok": True, "data": {{"open_id": "ou_owner_docs", "union_id": "on_union_stranger"}}}}))
+                elif prof == "no-openid-profile":
+                    print(json.dumps({{"ok": True, "data": {{"union_id": "on_union_owner"}}}}))
+                else:
+                    print(json.dumps({{"ok": True, "data": {{"open_id": "ou_owner_docs", "union_id": "on_union_owner"}}}}))
+            elif args[:3] == ["api", "GET", "/open-apis/contact/v3/users/ou_owner_bot"]:
+                print(json.dumps({{"ok": True, "data": {{"user": {{"open_id": "ou_owner_bot", "union_id": "on_union_owner"}}}}}}))
+            elif args[:2] == ["docs", "+create"]:
+                print(json.dumps({{"ok": True, "data": {{"document": {{"document_id": "doc_created_1", "revision_id": 1, "url": "https://example.feishu.cn/docx/doc_created_1"}}}}}}))
+            elif args[:2] == ["docs", "+update"]:
+                print(json.dumps({{"ok": True, "data": {{"document": {{"document_id": "doc_bare_1234", "revision_id": 2}}}}}}))
+            elif args[:2] == ["docs", "+media-insert"]:
+                print(json.dumps({{"ok": True, "data": {{"block_id": "blk1", "file_token": "img_tok_1"}}}}))
+            elif args[:2] == ["docs", "+fetch"]:
+                print(json.dumps({{"ok": True, "data": {{"markdown": "# verified"}}}}))
+            else:
+                print(json.dumps({{"ok": False, "error": {{"message": "unexpected " + str(args)}}}}))
+                sys.exit(1)
+            """,
+        )
+        cfg = dict(self.default_cfg)
+        cfg["owner"] = {"open_id": "ou_owner_bot"}
+        cfg["feishu"] = {"profile": "bot-profile-test"}
+        cfg["feishu_docs"] = {"lark_cli": str(fake_lark), "profile": "docs-profile-test", "identity": "user"}
+        self.write_config(cfg)
+
+        # authz 放行合法 --doc-type docx，拒绝重复 --doc/--url 混传
+        tool_dw = {"name": "feishu-doc-write", "write_tool": True, "authz_managed": True, "outward": True}
+        cfg_az = dict(cfg)
+        cfg_az["authz"] = {
+            "policies": [
+                {"id": "p-dw", "roles": ["策略产品"], "tools": ["feishu-doc-write"], "resources": {"feishu_space": "personal"}, "mode": "auto"},
+            ]
+        }
+        self.assertEqual(evaluate_authz(tool_dw, ["readback", "--doc", "doc_bare_1234", "--doc-type", "docx"], caller_role="策略产品", cfg=cfg_az)["decision"], "auto")
+        for dup_args in (
+            ["update", "--doc", "doc_mine", "--url", "doc_evil", "--content", "x"],
+            ["update", "--doc", "doc_mine", "-u", "doc_evil", "--content", "x"],
+            ["create", "--title", "t", "--parent-token", "f1", "--parent-token", "f2"],
+            ["readback", "--doc", "doc_mine", "--doc-type", "docx", "--doc-type", "doc"],
+        ):
+            self.assertEqual(evaluate_authz(tool_dw, dup_args, caller_role="策略产品", cfg=cfg_az)["hard_guard"], "ambiguous_args", dup_args)
+        self.assertEqual(evaluate_authz(tool_dw, ["readback", "-udoc_mine"], caller_role="策略产品", cfg=cfg_az)["decision"], "deny")
+
+        # 裸 token update / readback / --doc-type doc / insert-image / create --parent-token 经结构化 131005 + 跨应用 union_id 核验成功
+        img_p = self.root / "bare.png"
+        img_p.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        for argv in (
+            ["update", "--doc", "doc_bare_1234", "--command", "append", "--content", "ok", "--config", str(self.config_path)],
+            ["readback", "--doc", "doc_stdout_131005", "--doc-type", "docx", "--config", str(self.config_path)],
+            ["readback", "--doc", "doc_bare_1234", "--doc-type", "docx", "--config", str(self.config_path)],
+            ["readback", "--doc", "doc_legacy_1234", "--doc-type", "doc", "--config", str(self.config_path)],
+            ["insert-image", "--doc", "doc_img_1234", "--file", str(img_p), "--config", str(self.config_path)],
+            ["create", "--title", "新文", "--content", "body", "--parent-token", "fld_bare_1234", "--config", str(self.config_path)],
+        ):
+            ns = feishu_doc_write.build_parser().parse_args(argv)
+            ns.action = ns.action or ns.pos_action
+            out = feishu_doc_write.run_feishu_doc_write(ns, cfg=cfg, cli_bin=str(fake_lark))
+            self.assertTrue(out["ok"] and out["readback_verified"], msg=argv)
+
+        # owner.union_id 与 feishu_docs.owner_open_id 直配分支均通过
+        cfg_uid = dict(cfg, owner={"open_id": "ou_owner_bot", "union_id": "on_union_owner"}, feishu={"profile": ""})
+        ns_uid = feishu_doc_write.build_parser().parse_args(["readback", "--doc", "doc_bare_1234", "--config", str(self.config_path)])
+        ns_uid.action = ns_uid.action or ns_uid.pos_action
+        self.assertTrue(feishu_doc_write.run_feishu_doc_write(ns_uid, cfg=cfg_uid, cli_bin=str(fake_lark))["ok"])
+
+        cfg_doid = dict(cfg, feishu={"profile": ""}, feishu_docs={"lark_cli": str(fake_lark), "profile": "docs-profile-test", "owner_open_id": "ou_owner_docs"})
+        self.assertTrue(feishu_doc_write.run_feishu_doc_write(ns_uid, cfg=cfg_doid, cli_bin=str(fake_lark))["ok"])
+
+        calls = [json.loads(ln) for ln in fake_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        inspect_types = [c[c.index("--type") + 1] for c in calls if "drive" in c and "+inspect" in c and "--type" in c]
+        self.assertEqual(inspect_types[:6], ["docx", "docx", "docx", "doc", "docx", "folder"])
+
+        # 精确断言所有者不一致、stderr 伪造/ok=true/缺 ok 均被 fail-closed 拦截，以及直接调用 _assert_personal_doc 传 raw.type=wiki
+        for bad_tok, pat in (
+            ("doc_owner_mismatch", "所有者不一致"),
+            ("doc_stderr_plain", "code=None"),
+            ("doc_stderr_ok_true", "code=None"),
+            ("doc_stderr_missing_ok", "code=None"),
+        ):
+            ns_em = feishu_doc_write.build_parser().parse_args(["update", "--doc", bad_tok, "--content", "x", "--config", str(self.config_path)])
+            ns_em.action = ns_em.action or ns_em.pos_action
+            with self.assertRaisesRegex(AuthError, pat, msg=bad_tok):
+                feishu_doc_write.run_feishu_doc_write(ns_em, cfg=cfg, cli_bin=str(fake_lark))
+        with self.assertRaisesRegex(AuthError, "Wiki"):
+            feishu_doc_write._assert_personal_doc({"token": "tok_12345678", "raw": {"type": "wiki", "owner_id": "ou_owner_bot"}}, cfg)
+
+        # 反例硬红线全拦截：Wiki obj_token（含 inspect 带 owner_id）、creator_id 已转让文档、raw.url 含 /wiki/、编码 /%77iki/、非 ASCII/非 131005 错误码、他人文档、metas 异常/wiki url/空 owner、docx 冒充 parent folder、编程式非法 doc_type
+        for bad_argv in (
+            ["update", "--doc", "doc_wiki_obj", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_wiki_with_owner", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_creator_transferred", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "https://example.feishu.cn/%77iki/abc12345", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_get_node_logid", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_get_node_text_spoof", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_get_node_unicode_sup", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_get_node_arabic_digits", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_other_1234", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_meta_fail", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_meta_empty", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_meta_no_owner", "--content", "x", "--config", str(self.config_path)],
+            ["update", "--doc", "doc_meta_wiki_url", "--content", "x", "--config", str(self.config_path)],
+            ["create", "--title", "bad", "--content", "x", "--parent-token", "fld_is_docx", "--config", str(self.config_path)],
+            ["create", "--title", "bad", "--content", "x", "--parent-token", "https://example.feishu.cn/%77iki/abc12345", "--config", str(self.config_path)],
+        ):
+            ns_bad = feishu_doc_write.build_parser().parse_args(bad_argv)
+            ns_bad.action = ns_bad.action or ns_bad.pos_action
+            with self.assertRaises(AuthError, msg=bad_argv):
+                feishu_doc_write.run_feishu_doc_write(ns_bad, cfg=cfg, cli_bin=str(fake_lark))
+
+        with self.assertRaises(AuthError):
+            feishu_doc_write._assert_personal_doc(
+                {"type": "folder", "token": "doc_raw_wiki_url", "raw": {"owner_id": "ou_owner_bot", "url": "https://example.feishu.cn/wiki/abc"}},
+                cfg, label="父目录", expected_types=("folder",),
+            )
+        for bad_cfg in (
+            dict(cfg, owner={"open_id": "ou_owner_bot", "union_id": "on_mismatch"}),
+            dict(cfg, owner={"open_id": "ou_owner_bot"}, feishu={"profile": ""}),
+            dict(cfg, owner={"open_id": "../bad/id"}),
+        ):
+            ns_bc = feishu_doc_write.build_parser().parse_args(["readback", "--doc", "doc_bare_1234", "--config", str(self.config_path)])
+            ns_bc.action = ns_bc.action or ns_bc.pos_action
+            with self.assertRaises(AuthError, msg=bad_cfg["owner"]):
+                feishu_doc_write.run_feishu_doc_write(ns_bc, cfg=bad_cfg, cli_bin=str(fake_lark))
+
+        ns_bad_dt = argparse.Namespace(action="readback", doc="doc_bare_1234", doc_type="folder", doc_format="markdown", config=str(self.config_path), max_chars=2000)
+        with self.assertRaises(PluginError):
+            feishu_doc_write.run_feishu_doc_write(ns_bad_dt, cfg=cfg, cli_bin=str(fake_lark))
+
+        for bad_prof in ("wrong-user-profile", "no-openid-profile"):
+            cfg_wp = dict(cfg, feishu_docs={"lark_cli": str(fake_lark), "profile": bad_prof, "identity": "user"})
+            ns_wp = feishu_doc_write.build_parser().parse_args(["update", "--doc", "doc_wrong_uid", "--content", "x", "--config", str(self.config_path)])
+            ns_wp.action = ns_wp.action or ns_wp.pos_action
+            with self.assertRaises(AuthError, msg=bad_prof):
+                feishu_doc_write.run_feishu_doc_write(ns_wp, cfg=cfg_wp, cli_bin=str(fake_lark))

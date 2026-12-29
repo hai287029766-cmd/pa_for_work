@@ -17,6 +17,14 @@ if str(ROOT) not in sys.path:
 from dudu_core.config import get_setting  # noqa: E402
 from plugins.common import AuthError, PluginError, load_plugin_config, scrub_text  # noqa: E402
 
+
+class LarkApiError(PluginError):
+    """lark-cli 返回的结构化 API 业务错误（保留原始数字错误码）。"""
+
+    def __init__(self, message, *, code=None):
+        super().__init__(message)
+        self.code = code
+
 _ALLOWED_HOST_SUFFIXES = ("feishu.cn", "larkoffice.com", "larksuite.com", "doubao.com")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _AUTH_ERR_RE = re.compile(
@@ -87,16 +95,32 @@ def _run_lark_json(cli_bin, args_list, *, profile="", timeout=25):
         except ValueError:
             payload = None
     if proc.returncode != 0 or (isinstance(payload, dict) and payload.get("ok") is False):
-        err = (payload or {}).get("error") if isinstance(payload, dict) else None
+        err_payload = payload if isinstance(payload, dict) else None
+        if err_payload is None and proc.stderr.strip():
+            try:
+                cand = json.loads(proc.stderr)
+            except ValueError:
+                cand = None
+            if isinstance(cand, dict):
+                err_payload = cand
+        err = (err_payload or {}).get("error") if (isinstance(err_payload, dict) and err_payload.get("ok") is False) else None
         msg = ""
+        err_code = None
         if isinstance(err, dict):
+            raw_code = err.get("code")
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                err_code = raw_code
+            elif isinstance(raw_code, str):
+                cs = raw_code.strip()
+                if cs and len(cs) <= 20 and cs.isascii() and cs.isdigit():
+                    err_code = int(cs)
             msg = str(err.get("message") or err.get("hint") or json.dumps(err, ensure_ascii=False))
         else:
             msg = (proc.stderr or proc.stdout or "").strip()
         clean = scrub_text(msg, limit=240)
         if _AUTH_ERR_RE.search(clean):
             raise AuthError(f"飞书文档鉴权或权限不足：{clean}")
-        raise PluginError(f"飞书文档读取失败：{clean or '未知错误'}")
+        raise LarkApiError(f"飞书文档读取失败：{clean or '未知错误'}", code=err_code)
     if not isinstance(payload, dict):
         raise PluginError("lark-cli 未返回合法 JSON")
     return payload.get("data") if isinstance(payload.get("data"), dict) else payload

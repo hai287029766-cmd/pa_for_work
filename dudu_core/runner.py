@@ -855,7 +855,7 @@ class Runner:
             nxt = next((b for b in get_candidates_fn() if b not in tried and b != cur_b), None)
             if not nxt:
                 return on_exhausted_fn(cur_b, reason, rid, ek)
-            cur_b, cur_s, stall_c, exp_retried, trans_retried = on_switch_fn(cur_b, nxt, reason, rid), None, 0, False, False
+            cur_b, cur_s, stall_c, exp_retried, trans_retried = on_switch_fn(cur_b, nxt, reason, rid, ek), None, 0, False, False
 
     def run_letter(self, role_name, letter, *, cancel_event=None, takeover_meta=None, lane=None):
         cfg = load_config(self.config_override)
@@ -883,7 +883,7 @@ class Runner:
         role_view_init = _lead_role_view(role, eff_lane)
         rel_projs = () if is_social else self._related_projects_for(role, letter)
         card_snap = snapshot_card_files([p["card_path"] for p in rel_projs]) if (not is_stateless and not role.get("lead") and rel_projs) else {}
-        state = {"role": role, "letter": letter, "gen": role_view_init.get("generation", 0)}
+        state = {"role": role, "letter": letter, "gen": role_view_init.get("generation", 0), "borrowed": False}
         init_b = init_backend
         init_s = None if is_stateless else ((takeover_meta or {}).get("session") if takeover_meta is not None else role_view_init.get("session"))
         self._set_live(live_key, "running", backend=init_b)
@@ -898,7 +898,7 @@ class Runner:
             rfolder = role_md.parent
             if is_bg_lead:
                 (rfolder / "events").mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not is_stateless:
+            if not is_stateless and not state.get("borrowed"):
                 pre_paths = [*rpaths, *(p["card_path"] for p in rel_projs if p.get("card_path"))]
                 state["doc_snap"] = snapshot_doc_fingerprints(pre_paths)
             digest_p = daily_event_digest_path(rfolder, ts=float(self.wall_clock())) if (not is_social and r.get("lead") and not is_bg_lead) else None
@@ -973,7 +973,7 @@ class Runner:
         def _on_success(res, rid, cb, cs):
             r, lt = state["role"], state["letter"]
             rv = _lead_role_view(r, eff_lane)
-            if not is_stateless:
+            if not is_stateless and not state.get("borrowed"):
                 actual = res.get("session") or cs
                 same = bool(actual and cs and actual == cs)
                 u_obj = res.get("usage") or {}
@@ -1015,18 +1015,33 @@ class Runner:
             return {"ok": True, "kind": "letter", "role": r["name"], "lead": bool(r.get("lead")), "lane": eff_lane, "letter": done, "text": clean,
                     "card_updated": cu, "backend": cb, "model": res.get("model") or "", "effort": _resolve_actual_effort(cb, r.get("effort"), cfg, model=res.get("model") or r.get("model") or "")}
 
-        def _on_switch(old_b, nxt_b, reason, rid):
+        def _clear_blocked_session(old_b, og):
+            if not is_stateless and not state.get("borrowed"):
+                if self.roles.update_session(
+                    state["role"]["name"], lane=eff_lane, expected_backend=old_b, expected_generation=og,
+                    session=None, session_rounds=0, context_ratio=None, bump_generation=True,
+                ):
+                    state["gen"] = og + 1
+
+        def _on_switch(old_b, nxt_b, reason, rid, ek=""):
             r, lt, og = state["role"], state["letter"], state["gen"]
             self._set_live(live_key, "switching", backend=nxt_b)
-            if is_ro_role or is_bg_lead:
+            borrow_only = bool(is_ro_role or is_bg_lead or ek == "content_blocked" or state.get("borrowed"))
+            if borrow_only:
+                if ek == "content_blocked":
+                    _clear_blocked_session(old_b, og)
+                state["borrowed"] = True
                 if is_bg_lead:
                     state["role"] = dict(r, backend=nxt_b, model="", bg_session=None, bg_session_rounds=0, bg_context_ratio=None, bg_session_cache_tokens=0, bg_session_doc_fingerprints={})
                 else:
-                    state["role"] = dict(r, backend=nxt_b, model="", session=None, session_rounds=0, context_ratio=None)
+                    state["role"] = dict(r, backend=nxt_b, model="", session=None, session_rounds=0, context_ratio=None, session_cache_tokens=0, session_doc_fingerprints={})
                 self.mailbox.update_stall_count(r["name"], lt["id"], 0)
-                record_health_event(self.base, role=r["name"], project=lt.get("project"), kind="fallback_borrow", level="warning",
-                                    message=f"{old_b} {reason}，本轮{'后台道' if is_bg_lead else ''}临时借用 {nxt_b}（保留原默认底座{'与前台会话' if is_bg_lead else ''}）",
-                                    run_id=rid, letter_id=lt["id"], timestamp=float(self.wall_clock()))
+                keep_note = "保留原默认底座与前台会话" if is_bg_lead else "保留原默认底座"
+                record_health_event(
+                    self.base, role=r["name"], project=lt.get("project"), kind="fallback_borrow", level="warning",
+                    message=f"{old_b} {reason}，本轮{'后台道' if is_bg_lead else ''}临时借用 {nxt_b}（{keep_note}）",
+                    run_id=rid, letter_id=lt["id"], timestamp=float(self.wall_clock()),
+                )
                 self._set_live(live_key, "running", backend=state["role"]["backend"])
                 return state["role"]["backend"]
             sw, _ = self.roles.switch_fallback(r["name"], lane=eff_lane, expected_backend=old_b, expected_generation=og, new_backend=nxt_b)
@@ -1041,6 +1056,8 @@ class Runner:
 
         def _on_exhausted(cb, reason, rid, ek=""):
             r, lt = state["role"], state["letter"]
+            if ek == "content_blocked":
+                _clear_blocked_session(cb, state["gen"])
             is_perm = (ek == "permission_denied") or ("权限" in str(reason))
             msg = f"底座 {cb} 执行受阻：{reason}。" if is_perm else f"底座 {cb} 失败（{reason}），无可用备用底座。"
             record_health_event(self.base, role=r["name"], project=lt.get("project"), kind="backend_failed", level="alert", message=msg, run_id=rid, letter_id=lt["id"], timestamp=float(self.wall_clock()))
@@ -1062,8 +1079,8 @@ class Runner:
                                                "letter_id": state["letter"]["id"],
                                                **({"is_social": True, "social_policy": policy} if is_social else {}),
                                                **({"role_read_only": True} if is_ro_role else {})},
-                on_session_expired_fn=lambda b: None if is_stateless else self.roles.update_session(state["role"]["name"], lane=eff_lane, expected_backend=b, expected_generation=state["gen"], session=None, session_rounds=0, context_ratio=None),
-                on_stall_session_fn=lambda b, cap: None if is_stateless else self.roles.update_session(state["role"]["name"], lane=eff_lane, expected_backend=b, expected_generation=state["gen"], session=cap, session_rounds=int(_lead_role_view(state["role"], eff_lane).get("session_rounds") or 0), context_ratio=_lead_role_view(state["role"], eff_lane).get("context_ratio")),
+                on_session_expired_fn=lambda b: None if (is_stateless or state.get("borrowed")) else self.roles.update_session(state["role"]["name"], lane=eff_lane, expected_backend=b, expected_generation=state["gen"], session=None, session_rounds=0, context_ratio=None),
+                on_stall_session_fn=lambda b, cap: None if (is_stateless or state.get("borrowed")) else self.roles.update_session(state["role"]["name"], lane=eff_lane, expected_backend=b, expected_generation=state["gen"], session=cap, session_rounds=int(_lead_role_view(state["role"], eff_lane).get("session_rounds") or 0), context_ratio=_lead_role_view(state["role"], eff_lane).get("context_ratio")),
                 on_stall_retry_fn=lambda b, rid: (
                     self._set_live(live_key, "retrying", backend=b),
                     self.mailbox.update_stall_count(state["role"]["name"], state["letter"]["id"], 1),
@@ -1157,7 +1174,7 @@ class Runner:
             done = self.tasks.complete(t["id"], clean, session=res.get("session") or cs, git_info=ginfo) if self.tasks else dict(t, status="done", result=clean)
             return {"ok": True, "kind": "task", "task": done or t, "text": clean}
 
-        def _on_switch(old_b, nxt_b, reason, rid):
+        def _on_switch(old_b, nxt_b, reason, rid, ek=""):
             t = state["task"]
             req_tier = t.get("tier") or t.get("effective_tier") or ""
             raw_eff = str(t.get("requested_effort") or "").strip().lower()

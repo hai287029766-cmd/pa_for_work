@@ -1303,6 +1303,198 @@ class TestRunnerBackendsUsage(IsolatedDuduTestCase):
         # 同时核验真实 _process_state 对无效 PID 返回 missing
         self.assertEqual(_process_state(0), ("missing", None))
 
+    def test_classify_error_content_safety_filters(self):
+        """内容安全拦截精准归类为 content_blocked，不误判普通故障或含 bare keyword 的文本。"""
+        from dudu_core.backends import classify_error
+
+        for msg in (
+            'AGY_ERROR: {"short_error":"FAILED_PRECONDITION (code 400): The response was blocked by content safety filters.","status":"INVALID_ARGUMENT","error_code":400}',
+            "Output blocked by content filtering policy for this context",
+            '{"error":{"code":"content_policy_violation"}}',
+            'finish_reason: content_filter',
+            "finish_reason=SAFETY",
+            "blockReason: prohibited_content",
+            "response was filtered due to the prompt triggering safety policy",
+            "请求被内容安全过滤器拦截",
+            "触发内容安全策略",
+            "内容安全审核未通过",
+        ):
+            self.assertEqual(classify_error(msg, 3), ("content_blocked", "内容安全过滤拦截"), msg)
+
+        # 常规故障、混合文本与文件/配置报错均不得误判为 content_blocked
+        self.assertEqual(classify_error("HTTP 401 unauthorized: content_filter middleware rejected header", 1), ("unavailable", "认证失败"))
+        self.assertEqual(classify_error("HTTP 429 rate_limit_exceeded while testing content_filter", 1), ("unavailable", "限流"))
+        self.assertEqual(classify_error("HTTP 500 internal server error in 内容安全策略配置校验", 1), ("unavailable", "上游错误"))
+        self.assertEqual(classify_error("disk_quota exceeded writing content_filter cache", 1), ("unavailable", "本地或上下文限制"))
+        self.assertEqual(classify_error("Error reading file content_filter.py: PermissionError", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("finish_reason: safety_timeout", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("block_reason: content_filter_disabled", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("error_type=content_policy_violation_handler", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("unicode: content_policy_violation", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("response blocked by safety_check", 1), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("上下文已满，请开启新会话", 1), ("unavailable", "本地或上下文限制"))
+        self.assertEqual(classify_error("segmentation fault", 139), ("unavailable", "进程异常退出"))
+        self.assertEqual(classify_error("context_length exceeded", 1), ("unavailable", "本地或上下文限制"))
+
+    def test_content_blocked_borrows_fallback_for_single_turn_without_switching_role(self):
+        """前台/后台/无备用/先切后借场景下 content_blocked 行为完整正确。"""
+        from unittest import mock
+        from dudu_core.board import list_health_events
+
+        roles = RoleStore(self.state_dir, config_override=self.config_path)
+        lead = roles.ensure_lead()
+        roles.add_role(
+            "策略员", backend="gemini", model="gemini-4-neon-medium", effort="medium",
+            duty="策略。", fallback=["codex", "deepseek"],
+        )
+        roles.update_session(
+            "策略员", expected_backend="gemini", expected_generation=0,
+            session="gem-old-1", session_rounds=3, context_ratio=0.4,
+        )
+        mailbox = Mailbox(self.state_dir)
+        runner = Runner(roles, mailbox, state_base=self.state_dir, config_override=self.config_path)
+
+        l1 = mailbox.enqueue("策略员", "触发安全误拦的一封信", sender="user")
+        claimed1 = mailbox.claim_next("策略员", run_id="run-cb-1")
+        calls1 = []
+
+        def _fake_inv1(cb, _prompt, **kw):
+            calls1.append((cb, kw.get("session"), kw.get("model"), kw.get("effort")))
+            if cb == "gemini":
+                return {
+                    "ok": False, "text": "", "session": "gem-old-1", "model": "gemini-4-neon-medium",
+                    "usage": {}, "error_kind": "content_blocked", "error_reason": "内容安全过滤拦截", "returncode": 3,
+                }
+            if cb == "codex":
+                return {
+                    "ok": False, "text": "", "session": None, "model": "gpt-6.2-sol",
+                    "usage": {}, "error_kind": "unavailable", "error_reason": "限流", "returncode": 1,
+                }
+            return {
+                "ok": True, "text": "多跳借道回复完成", "session": "dsh-borrowed-1", "model": "deepseek-v4.1-flash-1214",
+                "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0,
+            }
+
+        with mock.patch.object(runner, "_invoke_backend", side_effect=_fake_inv1):
+            out1 = runner.run_letter("策略员", claimed1)
+
+        self.assertTrue(out1["ok"])
+        self.assertEqual(out1["text"], "多跳借道回复完成")
+        self.assertEqual([c[0] for c in calls1], ["gemini", "codex", "deepseek"])
+
+        r_after1 = roles.get_role("策略员")
+        self.assertEqual(r_after1["backend"], "gemini")
+        self.assertEqual(r_after1["model"], "gemini-4-neon-medium")
+        self.assertEqual(r_after1["effort"], "medium")
+        self.assertIsNone(r_after1["session"])
+        self.assertEqual(r_after1["session_rounds"], 0)
+        self.assertEqual(r_after1["generation"], 1)
+
+        evs = list_health_events(self.state_dir, role="策略员", limit=10)
+        self.assertTrue(evs)
+        self.assertTrue(all(e["kind"] == "fallback_borrow" and e["level"] == "warning" for e in evs))
+        self.assertFalse(any(e["kind"] == "fallback_switch" for e in evs))
+
+        # 下一轮正常信件直接在 gemini-4-neon-medium 上建立新会话运行
+        l2 = mailbox.enqueue("策略员", "后续正常信件", sender="user")
+        claimed2 = mailbox.claim_next("策略员", run_id="run-cb-2")
+        calls2 = []
+
+        def _fake_inv2(cb, _prompt, **kw):
+            calls2.append((cb, kw.get("session"), kw.get("model"), kw.get("effort")))
+            return {
+                "ok": True, "text": "原底座恢复正常", "session": "gem-new-2", "model": "gemini-4-neon-medium",
+                "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0,
+            }
+
+        with mock.patch.object(runner, "_invoke_backend", side_effect=_fake_inv2):
+            out2 = runner.run_letter("策略员", claimed2)
+
+        self.assertTrue(out2["ok"])
+        self.assertEqual(calls2, [("gemini", None, "gemini-4-neon-medium", "medium")])
+        r_after2 = roles.get_role("策略员")
+        self.assertEqual(r_after2["backend"], "gemini")
+        self.assertEqual(r_after2["session"], "gem-new-2")
+        self.assertEqual(r_after2["session_rounds"], 1)
+        self.assertEqual(r_after2["generation"], 1)
+
+        # fallback=[] 无备用底座遇 content_blocked：仍须清掉被污染旧会话并增代
+        roles.set_role("策略员", fallback=[])
+        mailbox.enqueue("策略员", "无备用遇安全拦截", sender="user")
+        claimed3 = mailbox.claim_next("策略员", run_id="run-cb-3")
+        with mock.patch.object(runner, "_invoke_backend", return_value={
+            "ok": False, "text": "", "session": "gem-new-2", "model": "gemini-4-neon-medium",
+            "usage": {}, "error_kind": "content_blocked", "error_reason": "内容安全过滤拦截", "returncode": 3,
+        }):
+            out3 = runner.run_letter("策略员", claimed3)
+        self.assertFalse(out3["ok"])
+        r_after3 = roles.get_role("策略员")
+        self.assertEqual(r_after3["backend"], "gemini")
+        self.assertIsNone(r_after3["session"])
+        self.assertEqual(r_after3["generation"], 2)
+
+        # 先 unavailable 切底座（gemini->codex），再在 codex 遇 content_blocked 借用 deepseek -> 保留 codex
+        roles.set_role("策略员", fallback=["codex", "deepseek"])
+        mailbox.enqueue("策略员", "先切后借", sender="user")
+        claimed4 = mailbox.claim_next("策略员", run_id="run-cb-4")
+
+        def _fake_inv4(cb, _prompt, **kw):
+            if cb == "gemini":
+                return {"ok": False, "text": "", "session": None, "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "unavailable", "error_reason": "限流", "returncode": 1}
+            if cb == "codex":
+                return {"ok": False, "text": "", "session": "cdx-1", "model": "gpt-6.2-sol", "usage": {}, "error_kind": "content_blocked", "error_reason": "内容安全过滤拦截", "returncode": 3}
+            return {"ok": True, "text": "借用成功", "session": "dsh-4", "model": "deepseek-v4.1-flash-1214", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+
+        with mock.patch.object(runner, "_invoke_backend", side_effect=_fake_inv4):
+            out4 = runner.run_letter("策略员", claimed4)
+        self.assertTrue(out4["ok"])
+        r_after4 = roles.get_role("策略员")
+        self.assertEqual(r_after4["backend"], "codex")
+        self.assertIsNone(r_after4["session"])
+
+        # 借道态遇 stall 返回新 session，不得多余调 roles.update_session
+        mailbox.enqueue("策略员", "借道遇卡住重试", sender="user")
+        claimed5 = mailbox.claim_next("策略员", run_id="run-cb-5")
+        upd_calls = []
+        orig_upd = roles.update_session
+        def _spy_upd(*a, **kw):
+            upd_calls.append((a, kw))
+            return orig_upd(*a, **kw)
+        seen_sessions = []
+        def _fake_inv5(cb, _prompt, **kw):
+            seen_sessions.append((cb, kw.get("session")))
+            if len(seen_sessions) == 1:
+                return {"ok": False, "text": "", "session": "cdx-2", "model": "gpt-6.2-sol", "usage": {}, "error_kind": "content_blocked", "error_reason": "内容安全过滤拦截", "returncode": 3}
+            if len(seen_sessions) == 2:
+                return {"ok": False, "text": "", "session": "dsh-cap", "model": "deepseek-v4.1-flash-1214", "usage": {}, "error_kind": "stall", "error_reason": "卡住超时", "returncode": 124}
+            return {"ok": True, "text": "完成", "session": "dsh-ok", "model": "deepseek-v4.1-flash-1214", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+        with mock.patch.object(roles, "update_session", side_effect=_spy_upd), \
+             mock.patch.object(runner, "_invoke_backend", side_effect=_fake_inv5):
+            out5 = runner.run_letter("策略员", claimed5)
+        self.assertTrue(out5["ok"])
+        self.assertEqual(seen_sessions[2], ("deepseek", "dsh-cap"))
+        self.assertIsNone(roles.get_role("策略员")["session"])
+        # 仅有 1 次清原底座污染会话的 update_session 调用，借道后 stall 未再调用
+        self.assertEqual(len(upd_calls), 1)
+
+        # 主理后台道遇 content_blocked：只清 bg_session 并增 bg_generation，保 foreground session 与共享 backend
+        roles.set_role(lead["name"], backend="gemini", fallback=["codex"])
+        roles.update_session(lead["name"], lane="fg", expected_backend="gemini", expected_generation=roles.get_lead()["generation"], session="fg-safe-1", session_rounds=2)
+        roles.update_session(lead["name"], lane="bg", expected_backend="gemini", expected_generation=roles.get_lead()["bg_generation"], session="bg-bad-1", session_rounds=1)
+        bg_gen0 = roles.get_lead()["bg_generation"]
+        lt_bg = mailbox.enqueue(lead["name"], "后台安全拦截", sender="system", kind="task_summary", lane="bg")
+        with mock.patch.object(runner, "_invoke_backend", side_effect=[
+            {"ok": False, "text": "", "session": "bg-bad-1", "model": "gemini-4-neon-medium", "usage": {}, "error_kind": "content_blocked", "error_reason": "内容安全过滤拦截", "returncode": 3},
+            {"ok": True, "text": "后台借道完成", "session": "cdx-bg-1", "model": "gpt-6.2-sol", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0},
+        ]):
+            out_bg = runner.run_letter(lead["name"], lt_bg, lane="bg")
+        self.assertTrue(out_bg["ok"])
+        lead_after = roles.get_lead()
+        self.assertEqual(lead_after["backend"], "gemini")
+        self.assertEqual(lead_after["session"], "fg-safe-1")
+        self.assertIsNone(lead_after["bg_session"])
+        self.assertEqual(lead_after["bg_generation"], bg_gen0 + 1)
+
 
 if __name__ == "__main__":
     import unittest

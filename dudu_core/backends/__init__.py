@@ -126,13 +126,26 @@ _PERM_TLS_CERT_RE = re.compile(
 )
 
 
+_CONTENT_SAFETY_RE = re.compile(
+    r"\b(?:response|output|request|prompt|message|generation|completion)\s+(?:was\s+)?blocked by (?:the\s+)?(?:content[ _-]?)?(?:safety|filtering)(?: filters?| policy| system)?\b|"
+    r"\bresponse was filtered due to the prompt triggering\b|"
+    r"\bblocked by (?:content[ _-]?)?safety(?: filters?| system)\b|"
+    r"(?<![A-Za-z0-9_])[\"']?(?:finish_reason|block_?reason|stop_reason)[\"']?\s*[:=]\s*[\"']?(?:safety|content_filter|prohibited_content)[\"']?(?![A-Za-z0-9_])|"
+    r"(?<![A-Za-z0-9_])[\"']?(?:code|type|error_code|error_type)[\"']?\s*[:=]\s*[\"']?content_policy_violation[\"']?(?![A-Za-z0-9_])|"
+    r"(?:触发|违反|命中)了?内容安全(?:过滤|拦截|策略|审核)|"
+    r"内容安全(?:过滤|拦截|审核)(?:未通过|拒绝|阻断)|"
+    r"被内容安全(?:过滤|拦截|策略)(?:器)?(?:拦截|阻断|拒绝)",
+    re.I,
+)
+
+
 def classify_error(message, code=1):
     msg = str(message or "")
     if code == 124:
         return "stall", "卡住超时"
     if re.search(r"no conversation found|session.{0,80}(?:corrupt|not found|invalid|does not exist)|会话损坏|会话失效", msg, re.I):
         return "session_expired", "会话失效"
-    if re.search(r"\b(?:disk|storage|filesystem|file system|inode|context|prompt length|token length)\b|disk_quota|context_length|context_window|file quota|retry quota|磁盘|存储空间|上下文", msg, re.I):
+    if re.search(r"\b(?:disk|storage|filesystem|file system|inode|prompt length|token length)\b|disk_quota|context_length|context_window|file quota|retry quota|磁盘|存储空间|上下文(?:超限|过长|窗口|长度|限制)", msg, re.I):
         return "unavailable", "本地或上下文限制"
     for reason, pat in (
         ("认证失败", r"^(?:401|403)$|\bHTTP(?:/[\d.]+)?\s+(?:401|403)\b|\b(?:unauthenticated|unauthorized)\b|authentication[ _-](?:failed|error|required)|not (?:logged|signed) in|(?:invalid|incorrect)[ _-]?api[ _-]?key|(?:api[ _-]?key|token)(?: is)? (?:expired|invalid)|鉴权失败|认证失败|未登录|密钥无效"),
@@ -154,6 +167,10 @@ def classify_error(message, code=1):
             if reason == "上游流连接中断" and _PERM_TLS_CERT_RE.search(msg):
                 continue
             return "unavailable", reason
+    if _CONTENT_SAFETY_RE.search(msg):
+        return "content_blocked", "内容安全过滤拦截"
+    if re.search(r"\bcontext\b|上下文", msg, re.I):
+        return "unavailable", "本地或上下文限制"
     return "unavailable", "进程异常退出"
 
 
