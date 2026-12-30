@@ -1738,6 +1738,72 @@ print(json.dumps(out))
             self.assertTrue(any("ask-owner" in r for r in soc_rules))
             self.assertFalse(any("social-memo" in r for r in soc_rules))
 
+            # 校验裸 dudu + 绝对 dudu、ls/rg/find 同时入 command 与 unsandboxed（依赖外层 agy_readonly_sbpl）、Go RE2 无非法转义及全部反例拦截
+            cmd_pats = [r[len("command(regex:"):-1] for r in captured_settings["data"]["permissions"]["allow"] if r.startswith("command(regex:")]
+            uns_pats = [r[len("unsandboxed(regex:"):-1] for r in captured_settings["data"]["permissions"]["allow"] if r.startswith("unsandboxed(regex:")]
+            for pat in (*cmd_pats, *uns_pats):
+                self.assertNotIn("\\u", pat, msg=pat)
+                self.assertNotIn("\\U", pat, msg=pat)
+                self.assertNotIn("\\ ", pat, msg=pat)
+                self.assertNotRegex(pat, r"\(\?=|\(\?!|\(\?<=|\(\?<!|\\[1-9]")
+            import re
+            from dudu_core.paths import BIN_DIR
+            from dudu_core.permissions import resolved
+            cmd_res = [re.compile(p) for p in cmd_pats]
+            uns_res = [re.compile(p) for p in uns_pats]
+            a_dir = str(resolved(self.allowed_dir))
+            abs_dudu = str(resolved(BIN_DIR / "dudu"))
+            # 正例：裸 dudu 与绝对 dudu 在 command 与 unsandboxed 均匹配
+            for dudu_cmd in (
+                'dudu tool feishu-doc-read --url "https://example.feishu.cn/wiki/abc" --scope full',
+                f'{abs_dudu} tool feishu-doc-read --url "https://example.feishu.cn/wiki/abc" --scope full',
+            ):
+                self.assertTrue(any(rx.search(dudu_cmd) for rx in cmd_res), msg=dudu_cmd)
+                self.assertTrue(any(rx.search(dudu_cmd) for rx in uns_res), msg=dudu_cmd)
+            # 正例：ls / rg / find 在 command 与 unsandboxed 均匹配（避免 macOS 嵌套 sandbox_apply exit 71，依赖外层 agy_readonly_sbpl）
+            for fs_cmd in (
+                f'ls -la "{a_dir}" "{a_dir}/sub"',
+                f'rg -n "声纹|VAD" "{a_dir}"',
+                f'rg --files "{a_dir}"',
+                f'rg -n -e "a" -e "b" "{a_dir}"',
+                f'find "{a_dir}" -maxdepth 2 -type f -name "*.md"',
+            ):
+                self.assertTrue(any(rx.search(fs_cmd) for rx in cmd_res), msg=fs_cmd)
+                self.assertTrue(any(rx.search(fs_cmd) for rx in uns_res), msg=fs_cmd)
+            # 反例：全部越界 / .. 穿越 / 危险参数 / 注入必须被 command 与 unsandboxed 双拒（使用 search 更严格）
+            for bad_cmd in (
+                'ls ~/.gemini/antigravity-cli',
+                f'ls "{a_dir}/../../../.gemini/antigravity-cli/antigravity-oauth-token"',
+                f'ls -la "{a_dir}" 2>/dev/null',
+                f'rg --pre=sh foo "{a_dir}"',
+                f'rg --pre=sh "{a_dir}"',
+                f'rg -f ~/.gemini/antigravity-cli/antigravity-oauth-token "{a_dir}"',
+                f'rg -L secret "{a_dir}"',
+                f'rg secret "{a_dir}/../secret.txt"',
+                f'rg -n "a" "/etc/hosts" "{a_dir}"',
+                f'rg --files "/etc/hosts" "{a_dir}"',
+                f'rg -e "a" -t py "/etc/hosts" "{a_dir}"',
+                f'rg -e "OUTSIDE" "/etc/hosts" "{a_dir}"',
+                f'rg -e "OUTSIDE" -- "/etc/hosts" "{a_dir}"',
+                f'rg -e "OUTSIDE" "{a_dir}/../secret.txt" "{a_dir}"',
+                f'rg -n -e "a" -g "*.md" "/etc/hosts" "{a_dir}"',
+                f'rg -e "a" -t py -- "/etc/hosts" "{a_dir}"',
+                f'rg -e "a" --files "{a_dir}"',
+                f'find "{a_dir}" -exec sh -c id \\;',
+                f'find "{a_dir}" -delete',
+                'dudu tool feishu-doc-read --url x; id',
+            ):
+                self.assertFalse(any(rx.search(bad_cmd) for rx in cmd_res), msg=bad_cmd)
+                self.assertFalse(any(rx.search(bad_cmd) for rx in uns_res), msg=bad_cmd)
+            # 含空格路径：_re2_escape 不产生 Go RE2 非法 \ ，且仅放行加引号形式
+            space_pats = agy._build_ro_fs_command_pats(["/tmp/dir with space"])
+            self.assertTrue(space_pats)
+            for sp_pat in space_pats:
+                self.assertNotIn("\\ ", sp_pat, msg=sp_pat)
+            sp_ls = re.compile(space_pats[0])
+            self.assertIsNotNone(sp_ls.search('ls -la "/tmp/dir with space"'))
+            self.assertIsNone(sp_ls.search("ls -la /tmp/dir with space"))
+
         # 无 sandbox-exec 环境 fail-closed
         with mock.patch.object(agy, "SANDBOX_EXEC", str(self.root / "missing-sandbox-exec")), \
              mock.patch.object(agy, "resolve_binary", return_value="/usr/bin/agy"):
@@ -1896,6 +1962,19 @@ print(json.dumps(out))
         self.assertNotIn("高冷", prompt_g)
         self.assertNotIn("显式要求切换人设", prompt_g)
         self.assertNotIn("切换人设与独立记忆", prompt_g)
+        self.assertIn("BypassSandbox=true", prompt_g)
+        self.assertIn("`ls` / `rg` / `find`", prompt_g)
+        self.assertNotIn("$TMPDIR/r1", prompt_g)
+
+        # deepseek 社交提示词保留原 bash 后台并发规则 8
+        from dudu_core.runner import build_prompt
+        p_dsh = build_prompt(
+            {"name": "交际花", "backend": "deepseek", "model": "deepseek-v4.1-flash-1214"},
+            {"id": "m-dsh", "is_social": True, "text": "测试", "social_policy": {"serious_mode": False, "meme_mode": "low"}},
+            (self.root / "ROLE.md", self.root / "MEMORY.md", self.root / "HANDOFF.md"),
+        )
+        self.assertIn("$TMPDIR/r1", p_dsh)
+        self.assertNotIn("BypassSandbox=true", p_dsh)
 
         replies = self.read_lark_store()["replied_messages"]
         self.assertEqual(len(replies), 2)

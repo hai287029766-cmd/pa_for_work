@@ -39,6 +39,82 @@ _DUDU_TOOL_ARG_RE = (
     f'|"[^"$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}]*"'
     f"|[A-Za-z0-9_./:@%+,{_DUDU_SAFE_NON_ASCII}-][A-Za-z0-9_./:@%+=,{_DUDU_SAFE_NON_ASCII}-]*)"
 )
+_RG_NON_FLAG_ARG_RE = (
+    f"(?:'[^-'\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}][^'\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}]*'"
+    f'|"[^-"$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}][^"$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}]*"'
+    f"|[A-Za-z0-9_./:@%+,{_DUDU_SAFE_NON_ASCII}][A-Za-z0-9_./:@%+=,{_DUDU_SAFE_NON_ASCII}-]*)"
+)
+_SAFE_UNQUOTED_ROOT_RE = re.compile(rf"^[A-Za-z0-9_./:@%+,{_DUDU_SAFE_NON_ASCII}-]+$")
+_BAD_RO_ROOT_CHARS = frozenset("\"'$`\\!\r\n\0")
+
+
+_RE2_META_RE = re.compile(r"([.^$*+?()[\]{}|\\])")
+
+
+def _re2_escape(text):
+    """仅转义 Go RE2 元字符，避免 re.escape 把空格转成非法 \\ 。"""
+    return _RE2_META_RE.sub(r"\\\1", str(text))
+
+
+def _build_ro_fs_command_pats(safe_ro_allows):
+    """为只读 agy 构造 Go RE2 兼容的 ls/rg/find 正则（仅限白名单目录内、禁 .. 穿越与危险参数）；因 macOS 禁嵌套 sandbox_apply，同时写入 command 与 unsandboxed，由外层 agy_readonly_sbpl 兜底。"""
+    roots = absolute([p for p in (safe_ro_allows or ()) if p])
+    if not roots:
+        return []
+    dq_no_slash = f'[^"$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}/]'
+    dq_no_dot_slash = f'[^."$`\\\\!\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}/]'
+    seg_dq = f"(?:{dq_no_dot_slash}{dq_no_slash}*|\\.(?:{dq_no_dot_slash}{dq_no_slash}*)?)"
+
+    sq_no_slash = f"[^'\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}/]"
+    sq_no_dot_slash = f"[^.'\\x00-\\x1f\\x7f{_DUDU_UNSAFE_QUOTED_CHARS}/]"
+    seg_sq = f"(?:{sq_no_dot_slash}{sq_no_slash}*|\\.(?:{sq_no_dot_slash}{sq_no_slash}*)?)"
+
+    uq_no_dot_slash = f"[A-Za-z0-9_:@%+=,{_DUDU_SAFE_NON_ASCII}-]"
+    uq_no_slash = f"[A-Za-z0-9_.:@%+=,{_DUDU_SAFE_NON_ASCII}-]"
+    seg_uq = f"(?:{uq_no_dot_slash}{uq_no_slash}*|\\.(?:{uq_no_dot_slash}{uq_no_slash}*)?)"
+
+    path_alts = []
+    for raw_r in roots:
+        r = str(raw_r).rstrip("/")
+        if not r or not r.startswith("/"):
+            continue
+        if has_forbidden_char(r) or any(ch in _BAD_RO_ROOT_CHARS for ch in r) or any(ch in _RULE_META_CHARS for ch in r):
+            continue
+        r_esc = _re2_escape(r)
+        is_file = False
+        try:
+            is_file = Path(r).is_file()
+        except OSError:
+            is_file = False
+        if is_file:
+            path_alts.append(f'"{r_esc}"')
+            path_alts.append(f"'{r_esc}'")
+            if _SAFE_UNQUOTED_ROOT_RE.fullmatch(r):
+                path_alts.append(r_esc)
+        else:
+            path_alts.append(f'"{r_esc}(?:/{seg_dq})*/?"')
+            path_alts.append(f"'{r_esc}(?:/{seg_sq})*/?'")
+            if _SAFE_UNQUOTED_ROOT_RE.fullmatch(r):
+                path_alts.append(f"{r_esc}(?:/{seg_uq})*/?")
+    if not path_alts:
+        return []
+    ro_path_re = "(?:" + "|".join(dict.fromkeys(path_alts)) + ")"
+    rg_opt_no_e = (
+        "(?:-[nilFSwcvHo]+"
+        "|--line-number|--no-heading|--with-filename|--files-with-matches"
+        "|--ignore-case|--smart-case|--fixed-strings|--word-regexp|--count|--hidden"
+        "|(?:-[CABm]|--max-count|--max-depth) [0-9]{1,4}"
+        "|(?:-t|--type) [A-Za-z0-9_-]{1,24}"
+        f"|(?:-g|--glob|--iglob) {_DUDU_TOOL_ARG_RE})"
+    )
+    rg_opt = f"(?:{rg_opt_no_e}|-e {_DUDU_TOOL_ARG_RE})"
+    return [
+        f"^ls(?: -[laR1htSnrFdp]+)*(?: {ro_path_re})+$",
+        f"^rg(?: {rg_opt_no_e})* (?:-- {_DUDU_TOOL_ARG_RE}|{_RG_NON_FLAG_ARG_RE})(?: {ro_path_re})+$",
+        f"^rg(?: {rg_opt_no_e})* --files(?: {rg_opt_no_e})*(?: {ro_path_re})+$",
+        f"^rg(?: {rg_opt})* -e {_DUDU_TOOL_ARG_RE}(?: {rg_opt})*(?: {ro_path_re})+$",
+        f"^find(?: {ro_path_re})+(?: (?:-(?:maxdepth|mindepth) [0-9]{{1,2}}|-type [fd]|-(?:name|iname|path) {_DUDU_TOOL_ARG_RE}|-not|-and|-or))*$",
+    ]
 
 NO_EFFORT_MODELS = frozenset({"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator"})
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
@@ -450,15 +526,19 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
             else ("tools list|tool [A-Za-z0-9_.:-]{1,64}|ask-owner" if is_soc else "tools list|tool [A-Za-z0-9_.:-]{1,64}")
         )
         dudu_ro_pats = [
-            f"^{re.escape(p)} (?:{ro_ops})(?: {_DUDU_TOOL_ARG_RE})*$"
+            f"^(?:{_re2_escape(p)}|dudu) (?:{ro_ops})(?: {_DUDU_TOOL_ARG_RE})*$"
             for p in absolute([BIN_DIR / "dudu"])
         ]
+        fs_ro_pats = _build_ro_fs_command_pats(safe_ro_allows)
         payload = agy_settings_payload(
             cfg, state_base=state_base, config_override=config_override,
             lead_state_readonly=False, agy_brain_session=None, extra_write_deny=extra_write_deny,
         )
         # 三层只读纵深：无 --dangerously-skip-permissions、无 proceed-in-sandbox、无 --add-dir，
-        # 叠加强制 --sandbox --no-server 与外层 sandbox-exec（agy_readonly_sbpl）。
+        # 叠加强制 --sandbox --no-server 与外层 macOS sandbox-exec（agy_readonly_sbpl）。
+        # macOS 禁止在已生效的外层 sandbox-exec 内嵌套调用 sandbox_apply（exit 71），
+        # 因此将严格正则白名单（dudu_ro_pats 与 fs_ro_pats）同时写入 command 与 unsandboxed：
+        # 仅命中白名单的单条命令可经 BypassSandbox=true 在外层只读沙箱内直跑，未命中命令仍由 agy --sandbox 自动拒绝。
         payload["agentMode"] = ""
         payload["enableTerminalSandbox"] = True
         payload["permissions"]["deny"] = list(dict.fromkeys([
@@ -468,7 +548,7 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         ]))
         payload["permissions"]["allow"] = list(dict.fromkeys([
             *ro_allow_rules,
-            *(f"{op}(regex:{pat})" for pat in dudu_ro_pats for op in ("command", "unsandboxed")),
+            *(f"{op}(regex:{pat})" for pat in (*dudu_ro_pats, *fs_ro_pats) for op in ("command", "unsandboxed")),
         ]))
         _safe_ro_env_keys = {
             "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG",

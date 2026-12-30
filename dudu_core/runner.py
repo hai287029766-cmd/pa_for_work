@@ -221,15 +221,24 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
             f"\n- `gitlab-read`（{_gl_scope}免扫码直读，遇这类链接优先调用本工具而非 `web-read`）："
             "`dudu tool gitlab-read --url \"<GitLab MR/文件或设计预览链接>\"` 或 `--repo <仓> --mr <iid>`"
         ) if "gitlab-read" in allowed_tools else ""
+        is_owner_watch = (str(policy.get("social_trigger") or "bot") == "owner")
+        allow_soc_memo_cmd = (not serious_mode) and (not is_owner_watch)
+        is_agy_ro_social = str(role.get("backend") or "").strip().lower() in ("gemini", "claude")
         cmd_lines = [
             f"本轮可用命令（路径：{BIN_DIR / 'dudu'}，已加入 PATH）：",
             f"- `dudu tool <工具名> [参数…]`（仅允许白名单只读工具：{tline}）{wline}{gl_line}{lbs_line}{mcp_line}{meego_line}{fdoc_line}",
-            *(() if serious_mode else ('- `dudu social-memo [--nickname "称呼"] [--persona "人设"] [--note "偏好要点"]`（记录当前提问群友的风格偏好或身份线索，仅影响该群友）',)),
+            *(('- `dudu social-memo [--nickname "称呼"] [--persona "人设"] [--note "偏好要点"]`（记录当前提问群友的风格偏好或身份线索，仅影响该群友）',) if allow_soc_memo_cmd else ()),
             '- `dudu ask-owner [--title "简短主题"] "需要老板确认的问题"`（仅在正经问题确需老板本人决策时发往老板私聊）',
+            *(
+                (
+                    f"- 调用约束：外层 OS 只读沙箱已生效，调用白名单单条命令（`dudu tool <工具名> …`、`dudu ask-owner …`" + ("、`dudu social-memo …`" if allow_soc_memo_cmd else "") + f"，或查白名单本地目录的 `ls` / `rg` / `find`）时，请**直接设置 `BypassSandbox=true`** 并作为单条独立命令执行（避免内层嵌套沙箱冲突）；严禁拼接 `&`、`|`、`;`、`&&`、`||`、`>`、`2>/dev/null`、`2>&1`、反引号或 `$(...)`，严禁调用白名单外的任何其他 shell 命令，`ls` / `rg` / `find` 目标路径必须写白名单绝对路径。",
+                    "- 查阅白名单具体文件优先直接用 `read_file`。",
+                )
+                if is_agy_ro_social else ()
+            ),
             "（外部普通群禁止调用其他工具、禁止写操作与对外发布。）",
         ]
         parts.append("\n".join(cmd_lines))
-        is_owner_watch = (str(policy.get("social_trigger") or "bot") == "owner")
         allow_meme = bool(policy.get("allow_meme", True)) and not is_owner_watch and not serious_mode
         meme_prompt_rule = (
             "   - **本轮为严肃技术群（已禁表情包）**：全程纯文字回复，严禁输出 emoji 或任何 `[MEME:...]` 标签。"
@@ -265,7 +274,11 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
             "5. 若正经问题确实需要老板本人拍板或超出只读授权：先用 `dudu ask-owner` 写明哪个群（中文群名）、谁问的（中文名）、背景与待决点（严禁夹带 `oc_` / `ou_` / `cli_` / `om_` 等内部 ID）发给老板私聊，再在群里简短说明已转给老板确认（或按需要只输出 `[NO_REPLY]`）。",
             "6. 【@ 群成员与同事机器人】需要提醒群内某位同事或同事机器人时，按【当前群内可 @ 名册】直接写 `[@姓名]`（例如 `[@张三]` 或 `[@同事机器人A]`），系统会自动转成真实飞书 `@` 提醒；**严禁任何情况下 `@所有人` 或 `@all`**。",
             rule_7,
-            "8. 【提速并发】同一条消息包含 2 个及以上独立查询时，优先在**单次 `bash` 调用中后台并发执行并 wait**（如 `(cmd1) > \"$TMPDIR/r1\" 2>&1 & (cmd2) > \"$TMPDIR/r2\" 2>&1 & wait; cat \"$TMPDIR/r1\" \"$TMPDIR/r2\"`），且常用 MCP 工具直接按上方参数签名调用、禁止无必要先跑 `--list`。",
+            (
+                "8. 【提速并发】同一条消息包含 2 个及以上独立查询时，请在**同一轮并发发出多个独立的工具调用**（禁止使用 `&`、`;`、`>`、`2>/dev/null` 或管道拼装命令）；常用 MCP 工具直接按上方参数签名调用、禁止无必要先跑 `--list`。"
+                if is_agy_ro_social else
+                "8. 【提速并发】同一条消息包含 2 个及以上独立查询时，优先在**单次 `bash` 调用中后台并发执行并 wait**（如 `(cmd1) > \"$TMPDIR/r1\" 2>&1 & (cmd2) > \"$TMPDIR/r2\" 2>&1 & wait; cat \"$TMPDIR/r1\" \"$TMPDIR/r2\"`），且常用 MCP 工具直接按上方参数签名调用、禁止无必要先跑 `--list`。"
+            ),
             *(
                 ("9. 【排版与风格】飞书消息不渲染 Markdown 管道表格（`| 列 | 列 |`），**严禁输出管道表格**；车次、航班、Meego 多条工单或结构化对比统一用 `- **条目** — 字段A：值｜字段B：值` 紧凑列表。",)
                 if serious_mode
@@ -444,6 +457,13 @@ def build_prompt(role, letter, role_paths, *, stalled_retry=False, project_overv
             f"本轮可用 dudu 命令（路径：{BIN_DIR / 'dudu'}，已加入 PATH）：",
             "- `dudu status` / `dudu roles|tools list`",
             "- `dudu tool <工具名> [参数…]`（仅可调用非对外受控工具；对外发消息等禁止）",
+            *(
+                (
+                    f"- 调用约束：外层 OS 只读沙箱已生效，调用白名单单条命令（`dudu tool <工具名> …`，或查只读目录的 `ls` / `rg` / `find`）时，请**直接设置 `BypassSandbox=true`** 并作为单条独立命令执行（避免内层嵌套沙箱冲突）；严禁拼接 `&`、`|`、`;`、`&&`、`||`、`>`、`2>/dev/null`、`2>&1`、反引号或 `$(...)`，严禁调用白名单外的任何其他 shell 命令，`ls` / `rg` / `find` 目标路径必须写白名单绝对路径。",
+                    "- 查阅只读具体文件优先直接用 `read_file`。",
+                )
+                if str(role.get("backend") or "").strip().lower() in ("gemini", "claude") else ()
+            ),
             "（只读角色不可写入本地文件、不可派发子任务、不可修改配置/授权/角色/例行，也不可自行对外发消息。）",
         ]
     else:
