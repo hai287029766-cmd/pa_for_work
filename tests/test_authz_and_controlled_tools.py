@@ -255,6 +255,8 @@ class TestControlledEntrypointPlugins(IsolatedDuduTestCase):
             elif args[:3] == ["api", "GET", "/open-apis/wiki/v2/spaces/get_node"]:
                 print(json.dumps({{"ok": False, "error": {{"code": 131005, "message": "not found"}}}}), file=sys.stderr)
                 sys.exit(1)
+            elif args[:3] == ["api", "GET", "/open-apis/authen/v1/user_info"]:
+                print(json.dumps({{"ok": True, "data": {{"open_id": "ou_owner_test"}}}}))
             elif args[:2] == ["docs", "+create"]:
                 print(json.dumps({{"ok": True, "data": {{"document": {{"document_id": "doc_new1", "revision_id": 1, "url": "https://example.feishu.cn/docx/doc_new1"}}}}}}))
             elif args[:2] == ["docs", "+update"]:
@@ -777,6 +779,17 @@ class TestControlledEntrypointPlugins(IsolatedDuduTestCase):
                 feishu_doc_write.run_feishu_doc_write(ns_em, cfg=cfg, cli_bin=str(fake_lark))
         with self.assertRaisesRegex(AuthError, "Wiki"):
             feishu_doc_write._assert_personal_doc({"token": "tok_12345678", "raw": {"type": "wiki", "owner_id": "ou_owner_bot"}}, cfg)
+
+        # drive +info 同时返回 obj_type 与文档应用侧 owner_id 时，必须回退跨应用 union_id 核验（正反例）
+        feishu_doc_write._assert_personal_doc(
+            {"token": "doc_bare_1234", "type": "docx", "space_id": "", "raw": {"obj_type": "docx", "owner_id": "ou_owner_docs"}},
+            cfg, cli_bin=str(fake_lark), profile="docs-profile-test",
+        )
+        with self.assertRaisesRegex(AuthError, "所有者并非本人"):
+            feishu_doc_write._assert_personal_doc(
+                {"token": "doc_bare_1234", "type": "docx", "space_id": "", "raw": {"obj_type": "docx", "owner_id": "ou_stranger_999"}},
+                cfg, cli_bin=str(fake_lark), profile="docs-profile-test",
+            )
 
         # 反例硬红线全拦截：Wiki obj_token（含 inspect 带 owner_id）、creator_id 已转让文档、raw.url 含 /wiki/、编码 /%77iki/、非 ASCII/非 131005 错误码、他人文档、metas 异常/wiki url/空 owner、docx 冒充 parent folder、编程式非法 doc_type
         for bad_argv in (

@@ -27,16 +27,16 @@ def _parse_bool_flag(v, field):
     raise RoleError(f"{field} 必须为布尔值（true/false）")
 
 
-_RO_BACKENDS = frozenset({"deepseek", "codex"})
+_RO_BACKENDS = frozenset({"deepseek", "codex", "gemini"})
 
 
 def _validate_read_only_role(*, lead, backend, fallback):
     if lead:
         raise RoleError("主理角色不能设为只读")
     if backend not in _RO_BACKENDS:
-        raise RoleError("只读角色仅支持 deepseek 或 codex 底座")
+        raise RoleError("只读角色仅支持 deepseek、codex 或 gemini 底座")
     if any(b not in _RO_BACKENDS for b in (fallback or ())):
-        raise RoleError("只读角色的备用底座仅支持 deepseek 或 codex")
+        raise RoleError("只读角色的备用底座仅支持 deepseek、codex 或 gemini")
 
 
 def normalize_role_name(value):
@@ -300,7 +300,7 @@ class RoleStore:
     def add_role(self, name, *, backend, duty, model="", effort="", fallback=None, projects=None, skills=None, files=None, aliases=None, lead=False, read_only=False):
         self.ensure_lead()
         cfg, cname, is_ro = self._cfg(), normalize_role_name(name), bool(read_only)
-        pool = ("codex", "deepseek") if is_ro else ("gemini", "codex", "claude")
+        pool = ("codex", "deepseek", "gemini") if is_ro else ("gemini", "codex", "claude")
         def_fb = [b for b in pool if b != str(backend).strip().lower()][:2]
         row = self._normalize_row({
             "name": cname, "aliases": aliases or [], "lead": bool(lead), "backend": backend, "model": model or "", "effort": effort, "duty": duty,

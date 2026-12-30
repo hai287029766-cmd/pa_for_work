@@ -910,8 +910,21 @@ class Kernel:
                     )
                 return
             ctx_limit = 15 if scfg.get("context_messages") is None else int(scfg.get("context_messages"))
-            ctx_text = self.feishu.fetch_recent_group_context(cid, limit=ctx_limit, exclude_message_id=mid) if ctx_limit > 0 else ""
             parent_id = str(msg.get("parent_id") or "").strip()
+            msg_thread_id = str(msg.get("thread_id") or "").strip()
+            msg_root_id = str(msg.get("root_id") or "").strip()
+            in_thread = bool(scfg["reply_in_thread"]) if scfg.get("reply_in_thread") is not None else bool(msg_thread_id)
+            reply_target = str(msg.get("reply_target_id") or mid).strip() if in_thread else mid
+            ctx_text = ""
+            if ctx_limit > 0:
+                if msg_thread_id or (in_thread and ((msg_root_id and msg_root_id != mid) or (parent_id and parent_id != mid))):
+                    ctx_text = self.feishu.fetch_thread_context(
+                        cid, thread_id=msg_thread_id,
+                        root_id=(msg_root_id if msg_root_id != mid else "") or (parent_id if parent_id != mid else "") or mid,
+                        limit=ctx_limit, exclude_message_id=mid,
+                    )
+                if not ctx_text:
+                    ctx_text = self.feishu.fetch_recent_group_context(cid, limit=ctx_limit, exclude_message_id=mid)
             quoted = self.feishu.fetch_quoted_message(parent_id, chat_id=cid) if (parent_id and parent_id != mid) else None
             quoted_block = _format_quoted_block(quoted)
             letter_atts = [*atts, *(quoted.get("attachments") or ())] if quoted else list(atts)
@@ -922,9 +935,11 @@ class Kernel:
                 recent_imgs = self.feishu.find_recent_chat_images(cid, exclude_message_id=mid, limit=5)
                 if recent_imgs:
                     letter_atts.append(recent_imgs[0])
-            user_prof_text = self.social_memory.format_for_prompt(sid)
             meme_mode = _normalize_meme_mode(scfg)
-            allow_meme = (social_trigger != "owner") and self._can_send_social_meme(
+            fun_guide_cfg = str(scfg.get("fun_guide") or "").strip()
+            serious_mode = (not fun_guide_cfg) and (meme_mode == "off")
+            user_prof_text = "" if serious_mode else self.social_memory.format_for_prompt(sid)
+            allow_meme = (social_trigger != "owner") and (not serious_mode) and self._can_send_social_meme(
                 cid, meme_mode=meme_mode, has_inbound_media=bool(atts), inbound_text=clean_body,
             )
             policy = {
@@ -934,6 +949,7 @@ class Kernel:
                 "sender_name": resolved_sender,
                 "sender_display": sender_display,
                 "meme_mode": meme_mode,
+                "serious_mode": serious_mode,
                 "has_inbound_media": bool(atts),
                 "inbound_text_raw": clean_body,
                 "allow_meme": allow_meme,
@@ -944,7 +960,12 @@ class Kernel:
                 "allowed_mcp_servers": [str(s).strip() for s in (scfg.get("allowed_mcp_servers") or ()) if str(s).strip()],
                 "allowed_wiki_spaces": [str(s).strip() for s in (scfg.get("allowed_wiki_spaces") or ()) if str(s).strip()],
                 "allow_all_feishu_docs": bool(scfg.get("allow_all_feishu_docs", False)),
-                "fun_guide": str(scfg.get("fun_guide") or "").strip(),
+                "fun_guide": fun_guide_cfg,
+                "slow_backend": str(scfg.get("slow_backend") or "").strip().lower(),
+                "slow_model": str(scfg.get("slow_model") or "").strip(),
+                "slow_effort": str(scfg.get("slow_effort") or "").strip().lower(),
+                "reply_in_thread": in_thread,
+                "reply_target": reply_target,
             }
             if bool(scfg.get("fast_reply", False)):
                 self._spawn_social_fast(role_obj=role_obj, mid=mid, cid=cid, sid=sid, clean_body=clean_body,
@@ -1940,9 +1961,11 @@ class Kernel:
             sections.append(img_block)
         msg_hdr = "【当前 @ 老板的消息（请严格按模式 A 决定是否代贴客观资料或静默转私聊）】" if trig == "owner" else "【当前 @ 你的消息】"
         sections.append(f"{msg_hdr}\n{clean_body or ('请查看收到的附件。' if atts else '（对方只 @ 了对象，未写文字）')}")
+        r_to = str(policy.get("reply_target") or mid).strip() or mid
+        in_thread = bool(policy.get("reply_in_thread", False))
         self.mailbox.enqueue(
             role_obj["name"], "\n\n".join(sections), sender="user", attachments=atts, source_message_id=mid,
-            kind="social", reply_chat_id=cid, reply_to=mid, reply_in_thread=False, is_team=False,
+            kind="social", reply_chat_id=cid, reply_to=r_to, reply_in_thread=in_thread, is_team=False,
             is_social=True, hide_signature=bool(scfg.get("hide_signature", True)), social_policy=policy,
         )
         self.wake()
@@ -1964,16 +1987,23 @@ class Kernel:
                 except OSError:
                     pass
             trig = str(policy.get("social_trigger") or "bot")
+            is_serious = (
+                bool(policy["serious_mode"]) if "serious_mode" in policy
+                else ((not str(policy.get("fun_guide") or "").strip()) and (str(policy.get("meme_mode") or "").strip().lower() == "off"))
+            )
             is_bot_sender = bool(policy.get("sender_is_bot", False))
+            fast_model = (role_obj.get("model") or "") if str(role_obj.get("backend") or "").strip().lower() == "deepseek" else ""
             res = fast_social_triage(
-                cfg=cfg, model=role_obj.get("model") or "", role_name=role_obj["name"],
+                cfg=cfg, model=fast_model, role_name=role_obj["name"],
                 message=clean_body or ("请结合我引用的原消息处理" if quoted_text else ("请查看附件" if eff_atts else "@了对象")),
-                context_text=ctx_text, user_profile_text=user_prof_text, fun_guide_excerpt=fun_excerpt,
+                context_text=ctx_text, user_profile_text=("" if is_serious else user_prof_text), fun_guide_excerpt=fun_excerpt,
                 has_tools=bool(policy.get("read_paths") or policy.get("allowed_tools")),
                 has_location=("life-lbs" in (policy.get("allowed_tools") or ())),
                 has_images=any(isinstance(a, dict) and str(a.get("type") or "").strip().lower() == "image" for a in (eff_atts or ())),
                 trigger_mode=trig, sender_is_bot=is_bot_sender,
                 allow_meme=bool(policy.get("allow_meme", True)),
+                meme_mode=str(policy.get("meme_mode") or "low"),
+                serious_mode=is_serious,
                 quoted_text=quoted_text,
             )
             if self.stop_event.is_set():
@@ -1987,7 +2017,7 @@ class Kernel:
                                             atts=enriched, ctx_text=ctx_text, user_prof_text=user_prof_text,
                                             policy=policy, scfg=scfg, quoted_text=quoted_text)
                 return
-            if trig != "owner" and (res.get("memo_note") or (res.get("switch_persona") and res.get("persona"))):
+            if trig != "owner" and (not is_serious) and (res.get("memo_note") or (res.get("switch_persona") and res.get("persona"))):
                 want_persona = res["persona"] if (res.get("switch_persona") and res.get("persona")) else None
                 try:
                     self.social_memory.update_profile(
@@ -2015,20 +2045,22 @@ class Kernel:
                     enriched = self._enrich_inbound_images(eff_atts, default_mid=mid, cfg=cfg)
                     self._enqueue_social_letter(
                         role_obj=role_obj, mid=mid, cid=cid, sid=sid, clean_body=clean_body, atts=enriched,
-                        ctx_text=ctx_text, user_prof_text=self.social_memory.format_for_prompt(sid) or user_prof_text,
+                        ctx_text=ctx_text, user_prof_text=("" if is_serious else (self.social_memory.format_for_prompt(sid) or user_prof_text)),
                         policy=next_policy, scfg=scfg, quoted_text=quoted_text,
                     )
                     return
                 sent_any = False
+                r_to = str(policy.get("reply_target") or mid).strip() or mid
+                in_thread = bool(policy.get("reply_in_thread", False))
                 if clean_txt:
                     out_txt = clean_txt if bool(scfg.get("hide_signature", True)) else f"{clean_txt}\n\n— {role_obj['name']}"
                     out_txt = render_feishu_mentions(out_txt, self.feishu.get_chat_member_map(cid))
-                    self.feishu.send_reply_md(f"social-fast-{mid}", cid, mid, out_txt, reply_in_thread=False)
+                    self.feishu.send_reply_md(f"social-fast-{mid}", cid, r_to, out_txt, reply_in_thread=in_thread)
                     sent_any = True
                     if not allow_img:
                         self._note_social_text_reply(cid)
                 if allow_img:
-                    self._dispatch_social_meme(key=f"social-fast-{mid}", cid=cid, mid=mid, meme_query=meme_q, role_name=role_obj["name"], cfg=cfg)
+                    self._dispatch_social_meme(key=f"social-fast-{mid}", cid=cid, mid=r_to, meme_query=meme_q, role_name=role_obj["name"], cfg=cfg, reply_in_thread=in_thread)
                     sent_any = True
                 if is_bot_sender and sent_any:
                     self._note_bot_reply_sent(cid, sid)
@@ -2036,11 +2068,15 @@ class Kernel:
             ack_sent = ""
             if act == "ack_and_think" and txt and trig != "owner":
                 if not (is_bot_sender and self._bot_loop_blocked(cid, sid)):
-                    ack_out = render_feishu_mentions(txt, self.feishu.get_chat_member_map(cid))
-                    self.feishu.send_reply_md(f"social-ack-{mid}", cid, mid, ack_out, reply_in_thread=False)
-                    ack_sent = txt
-                    if is_bot_sender:
-                        self._note_bot_reply_sent(cid, sid)
+                    r_to = str(policy.get("reply_target") or mid).strip() or mid
+                    in_thread = bool(policy.get("reply_in_thread", False))
+                    ack_clean, _ = _extract_social_meme(txt)
+                    if ack_clean:
+                        ack_out = render_feishu_mentions(ack_clean, self.feishu.get_chat_member_map(cid))
+                        self.feishu.send_reply_md(f"social-ack-{mid}", cid, r_to, ack_out, reply_in_thread=in_thread)
+                        ack_sent = ack_clean
+                        if is_bot_sender:
+                            self._note_bot_reply_sent(cid, sid)
             next_policy = dict(
                 policy,
                 allow_meme=(trig != "owner") and self._can_send_social_meme(
@@ -2051,7 +2087,7 @@ class Kernel:
             enriched = self._enrich_inbound_images(eff_atts, default_mid=mid, cfg=cfg)
             self._enqueue_social_letter(
                 role_obj=role_obj, mid=mid, cid=cid, sid=sid, clean_body=clean_body, atts=enriched,
-                ctx_text=ctx_text, user_prof_text=self.social_memory.format_for_prompt(sid) or user_prof_text,
+                ctx_text=ctx_text, user_prof_text=("" if is_serious else (self.social_memory.format_for_prompt(sid) or user_prof_text)),
                 policy=next_policy, scfg=scfg, fast_ack_text=ack_sent, chosen_persona=res.get("persona") or "",
                 quoted_text=quoted_text,
             )
@@ -2062,7 +2098,7 @@ class Kernel:
             self._outward_threads.append(t)
         t.start()
 
-    def _dispatch_social_meme(self, *, key, cid, mid, meme_query, role_name="交际花", cfg=None):
+    def _dispatch_social_meme(self, *, key, cid, mid, meme_query, role_name="交际花", cfg=None, reply_in_thread=False):
         def _send_meme():
             try:
                 raw_q = str(meme_query or "").strip()
@@ -2089,7 +2125,7 @@ class Kernel:
                     img_url = random.choice(items[:3])["url"]
                 if not img_url or self.stop_event.is_set():
                     return
-                self.feishu.send_reply_image(f"{key}-meme", cid, mid, img_url, reply_in_thread=False)
+                self.feishu.send_reply_image(f"{key}-meme", cid, mid, img_url, reply_in_thread=bool(reply_in_thread))
             except Exception as exc:
                 logging.warning("普通群表情包发送跳过（%s）：%s", meme_query, exc)
 
@@ -2102,7 +2138,14 @@ class Kernel:
     def _ipc_social_memo(self, body, auth):
         sender_id = str(((auth.get("social_policy") or {}).get("sender_id")) or body.get("open_id") or "").strip()
         if auth.get("is_social"):
-            sender_id = str(((auth.get("social_policy") or {}).get("sender_id")) or "").strip()
+            sp = auth.get("social_policy") or {}
+            sp_serious = (
+                bool(sp["serious_mode"]) if "serious_mode" in sp
+                else ((not str(sp.get("fun_guide") or "").strip()) and (str(sp.get("meme_mode") or "").strip().lower() == "off"))
+            )
+            if sp_serious or str(sp.get("social_trigger") or "bot") == "owner":
+                raise PermissionError("当前群聊为严肃模式或旁听模式，禁止写入群友偏好记忆")
+            sender_id = str(sp.get("sender_id") or "").strip()
             if not sender_id:
                 raise PermissionError("当前会话未绑定提问者 open_id，拒绝修改偏好记忆")
             rkey = str(auth.get("run_id") or auth.get("letter_id") or auth.get("role") or "unknown")
@@ -3306,7 +3349,7 @@ class Kernel:
                 return
             clean_txt, meme_q = _extract_social_meme(cleaned)
             allow_img = bool(
-                meme_q and cid and lt.get("reply_to") and spol.get("social_trigger") != "owner"
+                meme_q and cid and lt.get("reply_to") and spol.get("social_trigger") != "owner" and not spol.get("serious_mode")
             ) and self._consume_social_meme_quota(
                 cid, meme_mode=spol.get("meme_mode", "low"),
                 has_inbound_media=bool(spol.get("has_inbound_media")),
@@ -3324,6 +3367,7 @@ class Kernel:
                 self._dispatch_social_meme(
                     key=f"social-{lt['id']}", cid=cid, mid=lt["reply_to"],
                     meme_query=meme_q, role_name=rn, cfg=load_config(self.config_override),
+                    reply_in_thread=bool(lt.get("reply_in_thread", False)),
                 )
                 sent_any = True
             if is_bot_sender and cid and sid and sent_any:

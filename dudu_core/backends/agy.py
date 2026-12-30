@@ -14,7 +14,7 @@ from ..config import get_setting, knowledge_dir, projects_dir
 from ..paths import BIN_DIR, ROOT, has_forbidden_char, socket_path
 from ..permissions import (
     SANDBOX_EXEC, _RULE_META_CHARS, _SESSION_UUID_RE, _dir_has_symlink, _is_safe_owned_dir, absolute,
-    agy_extra_write_guard_sbpl, agy_settings_payload, filter_safe_tool_paths, is_ancestor,
+    agy_extra_write_guard_sbpl, agy_readonly_sbpl, agy_settings_payload, filter_safe_tool_paths, is_ancestor,
     is_under, protected_paths, resolved, safe_task_read_path, sandbox_wrap, task_read_boundary,
 )
 from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
@@ -321,13 +321,15 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
     return fail_result(reason, kind=kind, session=actual_s, model=model, usage=usage, code=returncode)
 
 
-def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(), settings_path=None, use_sandbox=False):
+def build_argv(binary, prompt, *, model, effort="high", session=None, add_dirs=(), settings_path=None, use_sandbox=False, no_server=False, log_file=None):
     eff = "" if is_no_effort_model(model) else (str(effort or "").strip().lower() or "high")
     inc_eff = bool(eff) and not is_no_effort_model(model) and not str(model or "").strip().lower().endswith(EFFORT_SUFFIXES)
     dir_args = [a for s in dict.fromkeys(str(resolved(Path(d).expanduser())) for d in add_dirs if d and Path(d).expanduser().is_dir()) for a in ("--add-dir", s)]
     return [
         binary, "--model", model, *(["--effort", eff] if inc_eff else []),
         "--sandbox" if use_sandbox else "--dangerously-skip-permissions",
+        *(["--no-server"] if no_server else []),
+        *(["--log-file", str(log_file)] if log_file else []),
         *(["--settings", str(settings_path)] if settings_path else []),
         "--output-format", "stream-json", "--input-format", "text", "--print-timeout", "0s",
         *dir_args, *(["-r", session] if session else []), f"-p={prompt}",
@@ -388,13 +390,119 @@ def run(prompt, *, backend="claude", model=None, effort="high", session=None, cw
         task_session=False, lead=False, tool_read_dirs=(), tool_state_dirs=(),
         extra_write_deny=(), state_base=None, config_override=None, clock=time.monotonic, stop_event=None,
         cancel_event=None, stdout_log=None, process_meta=None, on_spawn=None,
-        max_tool_steps=None, soft_timeout=None):
+        read_only=False, read_allow_roots=None, max_tool_steps=None, soft_timeout=None):
     eff_in = str(effort or "").strip().lower() or "high"
     rmodel, binary = resolve_model(backend, model=model, effort=eff_in, cfg=cfg), resolve_binary(cfg)
     eff = "" if is_no_effort_model(rmodel) else eff_in
     if not binary:
         return fail_result("CLI 不存在", session=session, model=rmodel, code=127)
     w_den, r_den = protected_paths(cfg, state_base=state_base, config_override=config_override)
+    if read_only:
+        if not Path(SANDBOX_EXEC).is_file():
+            return fail_result("Gemini 只读硬沙箱需要 macOS sandbox-exec，当前环境不可用", kind="permission_denied", session=None, model=rmodel, code=126)
+        raw_ro = list(read_allow_roots) if read_allow_roots is not None else []
+        safe_ro_allows = []
+        for rd in raw_ro:
+            if not isinstance(rd, (str, Path)):
+                continue
+            raw_s = str(rd)
+            if "\0" in raw_s or has_forbidden_char(raw_s) or any(ch in _RULE_META_CHARS for ch in raw_s):
+                continue
+            rd_s = raw_s.strip()
+            if not rd_s:
+                continue
+            p_cand = Path(rd_s).expanduser()
+            if not p_cand.is_absolute():
+                continue
+            try:
+                rp = resolved(p_cand)
+                if not (rp.is_dir() or rp.is_file()):
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            rp_s = str(rp)
+            if has_forbidden_char(rp_s) or any(ch in _RULE_META_CHARS for ch in rp_s):
+                continue
+            if is_under(rd_s, r_den) or is_under(rp, r_den) or is_ancestor(rd_s, r_den) or is_ancestor(rp, r_den):
+                continue
+            uid = os.getuid()
+            rt_blocks = [
+                f"/private/tmp/dudu-task-{uid}",
+                f"/private/tmp/dudu-worktrees-{uid}",
+                f"/private/tmp/dudu-core-{uid}",
+            ]
+            if (is_under(rd_s, rt_blocks) or is_under(rp, rt_blocks)
+                    or is_ancestor(rd_s, rt_blocks) or is_ancestor(rp, rt_blocks)
+                    or any(part.lower().startswith(("dudu-dsh-", "dudu-agy-cfg-", "dudu-rg-")) for part in (*p_cand.parts, *rp.parts))):
+                continue
+            safe_ro_allows.append(rp_s)
+        safe_ro_allows = filter_safe_tool_paths(safe_ro_allows, write_protected=w_den, read_protected=r_den)
+        ro_allow_rules = [f"read_file({p})" for p in absolute(safe_ro_allows)]
+        is_soc = bool((process_meta or {}).get("is_social"))
+        sp_meta = ((process_meta or {}).get("social_policy") or {}) if is_soc else {}
+        sp_serious = (
+            bool(sp_meta["serious_mode"]) if "serious_mode" in sp_meta
+            else ((not str(sp_meta.get("fun_guide") or "").strip()) and (str(sp_meta.get("meme_mode") or "").strip().lower() == "off"))
+        ) if is_soc else False
+        allow_soc_memo = is_soc and (not sp_serious) and (str(sp_meta.get("social_trigger") or "bot") != "owner")
+        ro_ops = (
+            "tools list|tool [A-Za-z0-9_.:-]{1,64}|ask-owner|social-memo" if allow_soc_memo
+            else ("tools list|tool [A-Za-z0-9_.:-]{1,64}|ask-owner" if is_soc else "tools list|tool [A-Za-z0-9_.:-]{1,64}")
+        )
+        dudu_ro_pats = [
+            f"^{re.escape(p)} (?:{ro_ops})(?: {_DUDU_TOOL_ARG_RE})*$"
+            for p in absolute([BIN_DIR / "dudu"])
+        ]
+        payload = agy_settings_payload(
+            cfg, state_base=state_base, config_override=config_override,
+            lead_state_readonly=False, agy_brain_session=None, extra_write_deny=extra_write_deny,
+        )
+        # 三层只读纵深：无 --dangerously-skip-permissions、无 proceed-in-sandbox、无 --add-dir，
+        # 叠加强制 --sandbox --no-server 与外层 sandbox-exec（agy_readonly_sbpl）。
+        payload["agentMode"] = ""
+        payload["enableTerminalSandbox"] = True
+        payload["permissions"]["deny"] = list(dict.fromkeys([
+            *(payload["permissions"].get("deny") or ()),
+            "write_file(/)", "edit_file(/)",
+            "write_file(/System/Volumes/Data)", "edit_file(/System/Volumes/Data)",
+        ]))
+        payload["permissions"]["allow"] = list(dict.fromkeys([
+            *ro_allow_rules,
+            *(f"{op}(regex:{pat})" for pat in dudu_ro_pats for op in ("command", "unsandboxed")),
+        ]))
+        _safe_ro_env_keys = {
+            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG",
+            "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+            "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+            "DUDU_ROLE", "DUDU_TOKEN", "DUDU_STATE", "DUDU_SOCKET", "DUDU_NO_LOCAL_TOOLS",
+            "TMPDIR", "TEMP", "TMP",
+        }
+        with tempfile.TemporaryDirectory(prefix="dudu-agy-cfg-") as cdir:
+            work_tmp = Path(cdir) / "tmp"
+            work_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sp = Path(cdir) / "settings.json"
+            sp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.chmod(sp, 0o600)
+            merged = {
+                "DUDU_SOCKET": str(socket_path(state_base)),
+                **(extra_env or {}),
+                "DUDU_NO_LOCAL_TOOLS": "1",
+                "TMPDIR": str(work_tmp), "TEMP": str(work_tmp), "TMP": str(work_tmp),
+            }
+            full_env = child_env(proxy=str(get_setting("proxy", "", config=cfg) or ""), extra=merged, include_dudu_bin=True)
+            env = {k: v for k, v in full_env.items() if k in _safe_ro_env_keys or k.startswith("LC_")}
+            argv = build_argv(binary, prompt, model=rmodel, effort=eff, session=None, add_dirs=(), settings_path=sp, use_sandbox=True, no_server=True, log_file=(work_tmp / "agy.log"))
+            ro_prof = agy_readonly_sbpl(
+                cfg, state_base=state_base, config_override=config_override,
+                read_allow_roots=safe_ro_allows, extra_writable=(work_tmp,),
+                allow_write_files=(), allow_read_files=(sp,),
+                allow_unix_sockets=(socket_path(state_base),), agy_binary=binary,
+            )
+            argv = sandbox_wrap(_resolve_exec(argv), ro_prof)
+            return exec_backend(argv, env=env, cwd=work_tmp, idle=idle, first_byte_idle=first_byte_idle, terminal=agy_terminal, frame_activity=agy_tool_activity(clock=clock),
+                                parse_fn=parse_output, session=None, model=rmodel, clock=clock, stop_event=stop_event,
+                                cancel_event=cancel_event, stdout_log=stdout_log, process_meta=process_meta, on_spawn=on_spawn,
+                                max_tool_steps=max_tool_steps, soft_timeout=soft_timeout)
     s_reads = filter_safe_tool_paths(tool_read_dirs, write_protected=w_den, read_protected=r_den)
     s_states = filter_safe_tool_paths(tool_state_dirs, write_protected=w_den, read_protected=r_den)
 

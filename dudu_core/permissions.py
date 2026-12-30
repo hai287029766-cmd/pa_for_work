@@ -464,6 +464,250 @@ def _protected_with_defaults(cfg, *, state_base=None, config_override=None):
     return eff_cfg, write, read
 
 
+_AGY_CLI_HISTORY_DENY = (
+    "conversations", "conversation_summaries.db", "conversation_summaries.db-wal",
+    "conversation_summaries.db-shm", "conversation_summaries.db-journal",
+    "brain", "daemon", "log", "cli.log", "implicit", "presence", "media_cas",
+    "plugin_data", "plugin_cli_shims", "jetbox_summaries_proto.pb", "jetski_state.pbtxt",
+    "persistent_terminals", "settings.json", "annotations", "cache", "crashes",
+)
+
+
+def _agy_config_non_project_denies(gem_dir):
+    cfg_dir = Path(gem_dir) / "config"
+    if not (cfg_dir.exists() or cfg_dir.is_symlink()):
+        return [cfg_dir / name for name in ("plugins", "settings.json", "mcp.json")], None, []
+    if cfg_dir.is_symlink() or not _is_safe_owned_dir(cfg_dir):
+        return [cfg_dir], None, []
+    denies = [cfg_dir / name for name in ("plugins", "settings.json", "mcp.json")]
+    try:
+        for entry in cfg_dir.iterdir():
+            if entry.name.casefold() != "projects":
+                denies.append(entry)
+    except OSError:
+        return [cfg_dir], None, []
+    proj_dir = cfg_dir / "projects"
+    proj_denies = []
+    if proj_dir.is_symlink():
+        denies.append(proj_dir)
+        return list(dict.fromkeys(denies)), None, []
+    if proj_dir.exists():
+        if not _is_safe_owned_dir(proj_dir):
+            denies.append(proj_dir)
+            return list(dict.fromkeys(denies)), None, []
+        try:
+            for pentry in proj_dir.iterdir():
+                cf = pentry.name.casefold()
+                if not (cf == "default-cli-project.json" or cf.startswith("default-cli-project.json.")):
+                    proj_denies.append(pentry)
+        except OSError:
+            denies.append(proj_dir)
+            return list(dict.fromkeys(denies)), None, []
+    return list(dict.fromkeys(denies)), proj_dir, proj_denies
+
+
+def agy_readonly_sbpl(cfg=None, *, state_base=None, config_override=None, read_allow_roots=None,
+                      extra_writable=(), allow_write_files=(), allow_read_files=(),
+                      allow_unix_sockets=(), agy_binary=None):
+    """为 agy（Gemini）只读角色/外部多人普通群构造 OS 级硬隔离 Seatbelt：全盘禁写 + 宿主机历史/凭证与临时目录隔离 + $HOME 读白名单 + 仅放行指定 Unix socket 与 macOS DNS。"""
+    _eff_cfg, write, read = _protected_with_defaults(cfg, state_base=state_base, config_override=config_override)
+    h = Path.home()
+    gem_dir = h / ".gemini"
+    gem_cli = gem_dir / "antigravity-cli"
+    gem_safe = (gem_dir.exists() and not gem_dir.is_symlink() and _is_safe_owned_dir(gem_dir))
+    gem_cli_safe = (gem_safe and gem_cli.exists() and not gem_cli.is_symlink() and _is_safe_owned_dir(gem_cli))
+    gem_norms = {norm_path_cmp(gem_dir), norm_path_cmp(resolved(gem_dir))}
+    non_proj_denies, gem_proj, proj_entry_denies = _agy_config_non_project_denies(gem_dir) if gem_safe else ([gem_dir], None, [])
+
+    # 严禁从 filtered_write 剔除受保护路径（防 allow_write_files/extra_writable 误传受保护路径导致写禁被绕过）
+    filtered_write = [
+        p for p in write
+        if not any(norm_path_cmp(p) == g or norm_path_cmp(p).startswith(g + "/") for g in gem_norms)
+    ]
+    gem_write_base = (
+        [
+            *[gem_dir / name for name in _AGY_GEMINI_WRITE_DENY if name.casefold() != "config"],
+            *non_proj_denies,
+            *proj_entry_denies,
+            *([gem_cli / name for name in dict.fromkeys((*_AGY_CLI_WRITE_DENY, *_AGY_CLI_HISTORY_DENY))] if gem_cli_safe else [gem_cli]),
+        ]
+        if gem_safe else [gem_dir]
+    )
+    gem_write_deny = absolute(gem_write_base)
+    gem_ancs = _ancestor_paths([str(gem_cli / "settings.json")]) if gem_cli_safe else []
+    gem_read_base = (
+        [
+            *[gem_dir / name for name in _AGY_GEMINI_WRITE_DENY if name.casefold() != "config"],
+            *non_proj_denies,
+            *proj_entry_denies,
+            *([gem_cli / name for name in _AGY_CLI_HISTORY_DENY] if gem_cli_safe else [gem_cli]),
+        ]
+        if gem_safe else [gem_dir]
+    )
+    gem_read_deny = absolute(gem_read_base)
+    read_base = sorted(set([
+        *(p for p in read if not any(norm_path_cmp(p) == g or norm_path_cmp(p).startswith(g + "/") for g in gem_norms)),
+        *gem_read_deny,
+    ]))
+
+    # 对 gem_proj 补充动态正则兜底，拦截运行期间并发创建的其他项目配置文件（仅放行 default-cli-project.json*）
+    # 若展开路径含双引号导致正则无法覆盖，fail-closed 不将 gem_proj 纳入白名单。
+    proj_regex_parts = []
+    gem_proj_ok = False
+    if gem_proj is not None:
+        gp_abs = absolute([gem_proj])
+        if gp_abs and all('"' not in gp for gp in gp_abs):
+            gem_proj_ok = True
+            for gp in gp_abs:
+                gp_esc = _sbpl_ci_escape(gp)
+                proj_regex_parts.append(
+                    f'(require-all (subpath {json.dumps(gp, ensure_ascii=False)}) '
+                    f'(require-not (regex #"^{gp_esc}/[Dd][Ee][Ff][Aa][Uu][Ll][Tt]-[Cc][Ll][Ii]-[Pp][Rr][Oo][Jj][Ee][Cc][Tt]\\.[Jj][Ss][Oo][Nn]($|\\.)")))'
+                )
+    proj_regex_expr = f"(require-any {' '.join(proj_regex_parts)})" if proj_regex_parts else ""
+
+    # 对 gem_cli 采用最小白名单动态正则（全路径聚合，无 break；阻断未列举的历史/缓存/凭据等未来新增兄弟文件）
+    # 若展开路径含双引号导致正则无法覆盖，fail-closed 不将 gem_cli 纳入白名单。
+    gem_cli_read_parts, gem_cli_write_parts = [], []
+    gem_cli_wl_ok = False
+    if gem_cli_safe:
+        gc_abs = absolute([gem_cli])
+        if gc_abs and all('"' not in gc for gc in gc_abs):
+            gem_cli_wl_ok = True
+            r_pats = [
+                f"{_sbpl_ci_escape('antigravity-oauth-token')}($|\\.)",
+                f"{_sbpl_ci_escape('bin')}($|/)",
+                f"{_sbpl_ci_escape('builtin')}($|/)",
+                f"{_sbpl_ci_escape('installation_id')}$",
+                f"{_sbpl_ci_escape('last_check.timestamp')}$",
+                f"{_sbpl_ci_escape('updater')}($|/)",
+            ]
+            w_pats = [
+                f"{_sbpl_ci_escape('antigravity-oauth-token')}($|\\.)",
+                f"{_sbpl_ci_escape('last_check.timestamp')}$",
+            ]
+            r_names = "|".join(r_pats)
+            w_names = "|".join(w_pats)
+            for gc in gc_abs:
+                gc_esc = _sbpl_ci_escape(gc)
+                gem_cli_read_parts.append(f'(require-all (subpath {json.dumps(gc, ensure_ascii=False)}) (require-not (regex #"^{gc_esc}/({r_names})")))')
+                gem_cli_write_parts.append(f'(require-all (subpath {json.dumps(gc, ensure_ascii=False)}) (require-not (regex #"^{gc_esc}/({w_names})")))')
+    gem_cli_read_expr = f"(require-any {' '.join(gem_cli_read_parts)})" if gem_cli_read_parts else ""
+    gem_cli_write_expr = f"(require-any {' '.join(gem_cli_write_parts)})" if gem_cli_write_parts else ""
+
+    uid = os.getuid()
+    runtime_deny_dirs = absolute([
+        Path(f"/private/tmp/dudu-task-{uid}"),
+        Path(f"/private/tmp/dudu-worktrees-{uid}"),
+        Path(f"/private/tmp/dudu-core-{uid}"),
+    ])
+    tmp_bases = absolute([temp_root(), Path(tempfile.gettempdir()), Path("/private/tmp"), Path("/tmp"), Path("/var/tmp"), Path("/private/var/tmp")])
+    tmp_prefix_re_parts = [
+        f'(regex #"^{_sbpl_ci_escape(tb)}/dudu-(dsh|agy-cfg|rg)-")'
+        for tb in tmp_bases
+        if '"' not in tb
+    ]
+    def _not_runtime_tmp(p):
+        ps = str(p)
+        rp = resolved(ps)
+        if (is_under(ps, runtime_deny_dirs) or is_under(rp, runtime_deny_dirs)
+                or is_ancestor(ps, runtime_deny_dirs) or is_ancestor(rp, runtime_deny_dirs)):
+            return False
+        if (any(norm_path_cmp(ps) == norm_path_cmp(tb) or norm_path_cmp(rp) == norm_path_cmp(tb) for tb in tmp_bases)
+                or is_ancestor(ps, tmp_bases) or is_ancestor(rp, tmp_bases)):
+            return False
+        for parts in (Path(ps).parts, rp.parts):
+            if any(part.lower().startswith(("dudu-dsh-", "dudu-rg-")) for part in parts):
+                return False
+        return True
+    safe_extra_w = filter_safe_tool_paths(extra_writable, write_protected=write, read_protected=read)
+    safe_read_files = filter_safe_tool_paths(allow_read_files, write_protected=write, read_protected=read)
+    safe_wfile_read = filter_safe_tool_paths(allow_write_files, write_protected=write, read_protected=read)
+    allow_read_back_subs = absolute([p for p in safe_extra_w if _not_runtime_tmp(p)])
+    allow_read_back_lits = [
+        "(literal " + json.dumps(p, ensure_ascii=False) + ")"
+        for p in absolute([p for p in (*safe_read_files, *safe_wfile_read) if _not_runtime_tmp(p)])
+    ]
+
+    # read_allow_roots=None 默认 fail-closed 视为空列表，避免直接调用时省略 $HOME 读白名单
+    eff_ro_roots = () if read_allow_roots is None else read_allow_roots
+    safe_reads = filter_safe_tool_paths(eff_ro_roots, write_protected=write, read_protected=read)
+    safe_files = [p for p in safe_reads if Path(p).is_file()]
+    safe_dirs = [p for p in safe_reads if Path(p).is_dir()]
+    allow_subs = absolute([
+        *safe_dirs,
+        *([gem_cli] if gem_cli_wl_ok else ()),
+        *([gem_proj] if gem_proj_ok else ()),
+        *safe_extra_w, BIN_DIR, ROOT, *_runtime_read_roots(h, read_protected=read, include_dsh=False),
+    ])
+    allow_lits = [
+        "(literal " + json.dumps(p, ensure_ascii=False) + ")"
+        for p in absolute([*safe_files, *safe_read_files, *safe_wfile_read, *allow_unix_sockets])
+    ]
+    home_subs = _sbpl_sub(absolute([h]))
+    allow_expr = " ".join(([_sbpl_sub(allow_subs)] if allow_subs else []) + allow_lits)
+    home_wl_deny = (
+        f"(deny file-read* (require-all (require-any {home_subs}) (require-not (require-any {allow_expr}))))"
+        if allow_expr else f"(deny file-read* (require-any {home_subs}))"
+    )
+    home_wl_meta = f"(allow file-read-metadata {home_subs})"
+
+    wfile_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_write_files)]
+    sock_lits = ["(literal " + json.dumps(p, ensure_ascii=False) + ")" for p in absolute(allow_unix_sockets)]
+    mdns_lits = ['(literal "/var/run/mDNSResponder")', '(literal "/private/var/run/mDNSResponder")']
+    meta_allow = wfile_lits + sock_lits + mdns_lits
+    write_allow_subs = absolute([
+        *([gem_cli] if gem_cli_wl_ok else ()),
+        *([gem_proj] if gem_proj_ok else ()),
+        *safe_extra_w,
+    ])
+    approved = (
+        ([_sbpl_sub(write_allow_subs)] if write_allow_subs else [])
+        + wfile_lits
+        + ['(literal "/dev/null") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (literal "/dev/dtracehelper") (subpath "/dev/fd")']
+    )
+    bin_re = _blocked_binary_sbpl_target(BLOCKED_BINARIES)
+    exc_lits = [
+        f"(require-not (literal {json.dumps(str(resolved(BIN_DIR / 'dudu')), ensure_ascii=False)}))",
+        f"(require-not (literal {json.dumps(str(resolved(BIN_DIR / 'pa')), ensure_ascii=False)}))",
+    ]
+    if agy_binary:
+        for ab in absolute([agy_binary]):
+            exc_lits.append(f"(require-not (literal {json.dumps(ab, ensure_ascii=False)}))")
+    bin_expr = f"(require-all {bin_re} {' '.join(exc_lits)})"
+    gr_ci = _sbpl_ci_subpath_regex(gem_read_deny) if gem_read_deny else ""
+    gw_ci = _sbpl_ci_subpath_regex(gem_write_deny) if gem_write_deny else ""
+    rt_ci = _sbpl_ci_subpath_regex(runtime_deny_dirs) if runtime_deny_dirs else ""
+    rb_expr = " ".join(([_sbpl_sub(allow_read_back_subs)] if allow_read_back_subs else []) + allow_read_back_lits)
+    return "\n".join(ln for ln in (
+        "(version 1)", "(allow default)",
+        home_wl_deny,
+        home_wl_meta,
+        f"(deny file-read* {_sbpl_sub(read_base)})" if read_base else "",
+        f"(deny file-read* (require-any {gr_ci}))" if gr_ci else "",
+        f"(deny file-read* {gem_cli_read_expr})" if gem_cli_read_expr else "",
+        f"(deny file-read* {proj_regex_expr})" if proj_regex_expr else "",
+        f"(deny file-read* {_sbpl_sub(runtime_deny_dirs)})" if runtime_deny_dirs else "",
+        f"(deny file-read* (require-any {rt_ci}))" if rt_ci else "",
+        f"(deny file-read* (require-any {' '.join(tmp_prefix_re_parts)}))" if tmp_prefix_re_parts else "",
+        f"(allow file-read* {rb_expr})" if rb_expr else "",
+        f"(allow file-read-metadata {' '.join(meta_allow)})" if meta_allow else "",
+        f"(deny file-write* (require-not (require-any {' '.join(approved)})))",
+        f"(deny file-write* {_sbpl_sub(filtered_write)})" if filtered_write else "",
+        f"(deny file-write* {_sbpl_sub(gem_write_deny)})" if gem_write_deny else "",
+        f"(deny file-write* (require-any {gw_ci}))" if gw_ci else "",
+        f"(deny file-write* {gem_cli_write_expr})" if gem_cli_write_expr else "",
+        f"(deny file-write* {proj_regex_expr})" if proj_regex_expr else "",
+        f"(deny file-write-unlink {_sbpl_lit(gem_ancs)})" if gem_ancs else "",
+        '(deny file-write* (regex #"/[.](git|claude)(/|$)"))',
+        f"(deny process-exec {bin_expr})",
+        f"(deny file-read-data {bin_expr})",
+        '(deny mach-lookup (global-name "com.apple.securityd") (global-name "com.apple.secd"))',
+        "(deny network-outbound (local unix))",
+        f"(allow network-outbound {' '.join(mdns_lits + sock_lits)})",
+    ) if ln)
+
+
 def agy_extra_write_guard_sbpl(cfg=None, *, state_base=None, config_override=None, extra_write_deny=(),
                                lead_state_readonly=False, full_workspace_sandbox=False,
                                writable_roots=(), allow_write_files=(), allow_unix_sockets=(),
@@ -940,7 +1184,7 @@ def _sbpl_sub(paths):
     return " ".join("(subpath " + json.dumps(p, ensure_ascii=False) + ")" for p in paths)
 
 
-def _runtime_read_roots(home_dir, *, read_protected):
+def _runtime_read_roots(home_dir, *, read_protected, include_dsh=True):
     h = Path(home_dir).expanduser()
     h_abs, h_res = h.absolute(), resolved(h)
     prot = [Path(x) for x in read_protected]
@@ -950,7 +1194,9 @@ def _runtime_read_roots(home_dir, *, read_protected):
         return not any(pr.is_relative_to(q) or q.is_relative_to(pr) for q in prot)
 
     static_rel = (
-        ".local/share/npm", ".local/bin", ".local/opt", ".dsh", ".nvm", ".volta",
+        ".local/share/npm", ".local/bin", ".local/opt",
+        *((".dsh",) if include_dsh else ()),
+        ".nvm", ".volta",
         ".local/share/uv/python", ".local/share/uv/tools", ".cache/uv",
         ".pyenv", ".local/share/mise", ".asdf", ".fnm", "Library/Application Support/fnm", ".bun",
     )

@@ -1128,7 +1128,7 @@ class FeishuChannel:
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 logging.warning("按根消息降级拉取话题上下文失败（%s/%s）：%s", chat_id, rid, exc)
                 return ""
-        return self._format_context_lines(items or (), limit=limit, exclude_message_id=exclude_message_id)
+        return self._format_context_lines(items or (), limit=limit, exclude_message_id=exclude_message_id, chat_id=chat_id, cfg=self._cfg())
 
     def get_team_roster(self):
         with file_lock(self.lock_path, exclusive=False):

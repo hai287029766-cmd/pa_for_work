@@ -165,12 +165,14 @@ class TestDmEscrowConfigAndRoleReadOnly(unittest.TestCase):
         with mock.patch("dudu_core.config.config_path", return_value=self.cfg_path):
             roles = RoleStore(self.state_dir, config_override=self.cfg_path)
             with self.assertRaises(RoleError):
-                roles.add_role("坏只读", backend="gemini", duty="test", read_only=True)
+                roles.add_role("坏只读", backend="claude", duty="test", read_only=True)
             with self.assertRaises(RoleError):
-                roles.add_role("坏备用", backend="deepseek", duty="test", fallback=["gemini"], read_only=True)
+                roles.add_role("坏备用", backend="deepseek", duty="test", fallback=["claude"], read_only=True)
+            gem_ro = roles.add_role("只读Gemini", backend="gemini", model="gemini-4-neon-high", duty="只读查证。", fallback=["deepseek"], read_only=True)
+            self.assertTrue(gem_ro["read_only"])
             ro = roles.add_role("私聊托管", backend="deepseek", model="deepseek-v4.1-flash-1214", duty="仅查证与提交回执。", read_only=True)
             self.assertTrue(ro["read_only"])
-            self.assertEqual(ro["fallback"], ["codex"])
+            self.assertEqual(ro["fallback"], ["codex", "gemini"])
 
             prompt = build_prompt(ro, {"id": "L1", "from": "routine", "text": "核实 PR"}, roles.role_files(ro))
             self.assertIn("只读角色", prompt)

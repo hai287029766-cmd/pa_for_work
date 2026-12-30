@@ -562,9 +562,48 @@ def validate_config(cfg):
                 raise ConfigError(f"feishu.social_groups[{gcid}].role 必须为非空字符串")
             if (cm := gentry.get("context_messages")) is not None and (type(cm) is not int or cm < 0 or cm > 50):
                 raise ConfigError(f"feishu.social_groups[{gcid}].context_messages 必须为 0–50 的整数")
-            for bk in ("hide_signature", "react_ok", "read_only", "fast_reply", "watch_owner_mentions", "allow_bot_senders", "allow_all_feishu_docs"):
+            for bk in ("hide_signature", "react_ok", "read_only", "fast_reply", "watch_owner_mentions", "allow_bot_senders", "allow_all_feishu_docs", "reply_in_thread"):
                 if bk in gentry and gentry[bk] is not None and not isinstance(gentry[bk], bool):
                     raise ConfigError(f"feishu.social_groups[{gcid}].{bk} 必须为布尔值（true/false）")
+            sb_low = ""
+            if "slow_backend" in gentry and gentry["slow_backend"] is not None:
+                sb = gentry["slow_backend"]
+                if not isinstance(sb, str):
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_backend 必须为字符串")
+                if sb != "":
+                    sb_low = sb.strip().lower()
+                    if sb_low not in ("deepseek", "gemini"):
+                        raise ConfigError(f"feishu.social_groups[{gcid}].slow_backend 无效（可选：deepseek、gemini）")
+            sm_low = ""
+            if "slow_model" in gentry and gentry["slow_model"] is not None:
+                if not isinstance(gentry["slow_model"], str):
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 必须为字符串")
+                if gentry["slow_model"] != "" and not gentry["slow_model"].strip():
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 不可为空白字符串")
+                sm_low = gentry["slow_model"].strip().lower()
+            sm_tail = sm_low.rsplit("/", 1)[-1]
+            if sb_low == "gemini" and sm_tail.startswith(("deepseek-", "claude-", "gpt-", "o1-", "o3-", "o4-", "codex-")):
+                raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 与 slow_backend=gemini 不兼容")
+            if sb_low == "deepseek" and sm_tail.startswith(("gemini-", "claude-", "gpt-", "o1-", "o3-", "o4-", "codex-")):
+                raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 与 slow_backend=deepseek 不兼容")
+            se_low = ""
+            if "slow_effort" in gentry and gentry["slow_effort"] is not None and gentry["slow_effort"] != "":
+                se = gentry["slow_effort"]
+                if not isinstance(se, str) or se.strip().lower() not in ("low", "medium", "high", "xhigh", "max"):
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_effort 无效（可选：low、medium、high、xhigh、max）")
+                se_low = se.strip().lower()
+                if sb_low == "gemini" and se_low == "max":
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_effort=max 不适用于 slow_backend=gemini")
+                if sb_low == "deepseek" and se_low == "xhigh":
+                    raise ConfigError(f"feishu.social_groups[{gcid}].slow_effort=xhigh 不适用于 slow_backend=deepseek")
+                if sb_low == "gemini" and sm_tail:
+                    if sm_tail.startswith("gemini-pro-orchestrator"):
+                        raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 为无强度模型，不可同时配置 slow_effort")
+                    for suf in ("-low", "-medium", "-high", "-xhigh"):
+                        if sm_tail.endswith(suf) and suf[1:] != se_low:
+                            raise ConfigError(f"feishu.social_groups[{gcid}].slow_model 末尾档位与 slow_effort={se_low} 不一致")
+            if not sb_low and (sm_low or se_low):
+                raise ConfigError(f"feishu.social_groups[{gcid}] 设置 slow_model 或 slow_effort 时必须同时指定 slow_backend")
             for lk in ("read_paths", "allowed_tools", "web_read_domains", "allowed_mcp_servers", "allowed_wiki_spaces"):
                 if lk in gentry and gentry[lk] is not None and not (isinstance(gentry[lk], list) and all(isinstance(x, str) for x in gentry[lk])):
                     raise ConfigError(f"feishu.social_groups[{gcid}].{lk} 必须为字符串数组")

@@ -204,9 +204,13 @@ def _assert_personal_doc(info, cfg, *, label="目标文档", raw_locator="", cli
         _assert_not_in_wiki(cli_bin, tok, obj_type=eff_type, profile=profile, label=label)
     has_server_type = bool(str(raw.get("obj_type") or raw.get("type") or "").strip())
     if doc_owner and (has_server_type or not expected_types or not (cli_bin and profile)):
-        if doc_owner not in allowed_direct_oids:
-            raise AuthError(f"硬红线拦截：{label}所有者并非本人，拒绝写入")
-        return
+        if doc_owner in allowed_direct_oids:
+            return
+        if cli_bin and profile:
+            verified_write_oid = _resolve_verified_write_owner_open_id(cli_bin, profile=profile, cfg=cfg, owner_oid=owner_oid)
+            if doc_owner == verified_write_oid:
+                return
+        raise AuthError(f"硬红线拦截：{label}所有者并非本人，拒绝写入")
     if not cli_bin or not profile:
         raise AuthError(f"硬红线拦截：未能从 {label} 元信息核实所有者身份（fail-closed），拒绝写入")
     if not tok or not _TOKEN_RE.fullmatch(tok):

@@ -189,9 +189,9 @@ class TestSocialGroups(IsolatedDuduTestCase):
         self.assertNotIn("/dsh-home/", meta["dsh_home"])
 
     def test_social_error_never_leaks_to_group_and_non_deepseek_rejected(self):
-        """交际花错用非 deepseek 底座或运行出错时，绝不向外部群报错，改为私聊告警本人。"""
+        """交际花错用非 deepseek/gemini 底座（如 claude）或运行出错时，绝不向外部群报错，改为私聊告警本人。"""
         with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_board=False) as kernel:
-            kernel.roles.add_role("交际花", backend="gemini", duty="普通群。", fallback=["codex"])
+            kernel.roles.add_role("交际花", backend="claude", duty="普通群。", fallback=["codex"])
             norm = kernel.feishu.accept_raw(_group_msg("om_err_1", self.social_chat, "@_user_1 帮我查下", mentions=[_bot_mention()]))
             kernel.route_inbound(norm)
             self.assertTrue(wait_until(
@@ -203,6 +203,7 @@ class TestSocialGroups(IsolatedDuduTestCase):
         dm_msg = _reply_text_of(store["sent_messages"][0])
         self.assertIn("【普通群未回复】", dm_msg)
         self.assertIn("deepseek", dm_msg)
+        self.assertIn("gemini", dm_msg)
 
     def test_social_ipc_isolation_web_domain_allowlist_and_ask_owner_limit(self):
         """外部普通群 IPC 强隔离：封禁写/管理/越权工具与白名单外域名；放行白名单工具/域名及限频 ask-owner。"""
@@ -1124,6 +1125,7 @@ print(json.dumps(out))
                 self.social_chat: {
                     "role": "交际花", "context_messages": 5, "fast_reply": True, "hide_signature": True,
                     "react_ok": False, "read_only": True, "allowed_tools": ["meme-search"], "meme_mode": "off",
+                    "fun_guide": str(self.fun_guide),
                 },
             }
             cfg_off["dsh"] = {"model": "deepseek-v4.1-flash-1214", "base_url": f"http://127.0.0.1:{srv_off.server_port}/v1", "api_key_env": "TEST_MEME_KEY", "api_key_file": ""}
@@ -1429,6 +1431,515 @@ print(json.dumps(out))
                 self.assertEqual(mplan.call_count, 3)
                 self.assertEqual(mimg.call_count, 0)
 
+    def test_social_slow_backend_config_validation(self):
+        """校验 social_groups 新增字段 slow_backend/slow_model/slow_effort/reply_in_thread 及跨字段约束。"""
+        ok_cfg = load_config(self.config_path)
+        ok_cfg["feishu"]["social_groups"]["oc_topic_1"] = {
+            "role": "交际花",
+            "slow_backend": "gemini",
+            "slow_model": "gemini-4-neon-high",
+            "slow_effort": "high",
+            "reply_in_thread": True,
+            "meme_mode": "off",
+        }
+        self.assertTrue(validate_config(ok_cfg))
+        for bad_patch in (
+            {"slow_backend": "claude"},
+            {"slow_backend": "codex"},
+            {"slow_backend": "   "},
+            {"slow_model": 123},
+            {"slow_model": "   "},
+            {"slow_model": "deepseek-v4.1-flash-1214"},
+            {"slow_model": "claude-opus-5-5-high"},
+            {"slow_model": "gpt-6.2-sol"},
+            {"slow_model": "anthropic/claude-opus-5-5-high"},
+            {"slow_model": "gemini-4-neon-high", "slow_effort": "low"},
+            {"slow_model": "gemini-pro-orchestrator-neon", "slow_effort": "high"},
+            {"slow_backend": "deepseek", "slow_model": "gemini-4-neon-high"},
+            {"slow_backend": "deepseek", "slow_model": "o3-mini"},
+            {"slow_backend": "", "slow_model": "gemini-4-neon-high"},
+            {"slow_backend": "", "slow_effort": "high"},
+            {"slow_effort": "ultra"},
+            {"slow_effort": "max"},
+            {"slow_backend": "deepseek", "slow_effort": "xhigh"},
+            {"reply_in_thread": "yes"},
+        ):
+            bad_cfg = json.loads(json.dumps(ok_cfg))
+            bad_cfg["feishu"]["social_groups"]["oc_topic_1"].update(bad_patch)
+            with self.assertRaises(ConfigError, msg=bad_patch):
+                validate_config(bad_cfg)
+
+    def test_agy_readonly_sbpl_and_run_hard_isolation(self):
+        """真实 sandbox-exec + agy.run(read_only=True) 验证三层只读：白名单可读、禁写全盘、禁读宿主机历史/临时目录/Unix socket、--sandbox --no-server。"""
+        import socket
+        from dudu_core.backends import agy
+        from dudu_core.permissions import agy_readonly_sbpl, temp_root
+
+        if not Path(SANDBOX_EXEC).is_file():
+            self.skipTest("缺少 /usr/bin/sandbox-exec")
+        fake_home = self.root / "agy_ro_home"
+        allowed = fake_home / "design_ro"
+        guide_file = fake_home / "guides" / "ro_guide.md"
+        secret_doc = fake_home / "private_note.txt"
+        gem_dir = fake_home / ".gemini"
+        gem_ag = gem_dir / "antigravity"
+        gem_cli = gem_dir / "antigravity-cli"
+        gem_conv = gem_cli / "conversations"
+        gem_brain = gem_cli / "brain"
+        gem_ann = gem_cli / "annotations"
+        gem_cache = gem_cli / "cache"
+        gem_crashes = gem_cli / "crashes"
+        gem_cfg = gem_dir / "config"
+        gem_proj = gem_cfg / "projects"
+        for d in (allowed, guide_file.parent, gem_ag, gem_conv, gem_brain, gem_ann, gem_cache, gem_crashes, gem_proj):
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (allowed / "spec.md").write_text("design-ok", encoding="utf-8")
+        guide_file.write_text("guide-ok", encoding="utf-8")
+        secret_doc.write_text("home-secret", encoding="utf-8")
+        (gem_ag / "x.txt").write_text("ag-secret", encoding="utf-8")
+        (gem_conv / "hist.json").write_text("conv-secret", encoding="utf-8")
+        (gem_brain / "task.md").write_text("brain-secret", encoding="utf-8")
+        (gem_ann / "a.pbtxt").write_text("ann-secret", encoding="utf-8")
+        (gem_cache / "conversation_metadata.json").write_text("cache-secret", encoding="utf-8")
+        (gem_crashes / "c.log").write_text("crash-secret", encoding="utf-8")
+        (gem_cli / "conversation_summaries.db-journal").write_text("db-journal-secret", encoding="utf-8")
+        (gem_cli / "future_history.json").write_text("future-secret", encoding="utf-8")
+        (gem_cli / "settings.json").write_text("{}", encoding="utf-8")
+        (gem_cfg / "settings.json").write_text("{}", encoding="utf-8")
+        other_proj = gem_proj / "other-project.json"
+        other_proj.write_text("other-proj-secret", encoding="utf-8")
+        concurrent_proj = gem_proj / "concurrent_proj.json"
+        fake_okey = self.state_dir / "owner.key"
+        fake_okey.write_text("okey-secret", encoding="utf-8")
+        tmp_work = self.root / "agy_ro_tmp"
+        tmp_work.mkdir(mode=0o700)
+        own_settings = self.root / "own_settings.json"
+        own_settings.write_text("{}", encoding="utf-8")
+        evil_dsh_tmp = temp_root() / f"dudu-dsh-probe-{os.getpid()}"
+        evil_dsh_tmp.mkdir(mode=0o700, exist_ok=True)
+        evil_dsh_file = evil_dsh_tmp / "relay.yml"
+        evil_dsh_file.write_text("relay-secret", encoding="utf-8")
+        ok_sock = self.state_dir / "dudu.sock"
+        bad_sock = self.root / "other.sock"
+        s_ok = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s_ok.bind(str(ok_sock)); s_ok.listen(1)
+        s_bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s_bad.bind(str(bad_sock)); s_bad.listen(1)
+        try:
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                prof = agy_readonly_sbpl(
+                    cfg=load_config(self.config_path), state_base=self.state_dir, config_override=self.config_path,
+                    read_allow_roots=[str(allowed), str(guide_file)], extra_writable=[str(tmp_work)],
+                    allow_write_files=[fake_okey], allow_read_files=[own_settings], allow_unix_sockets=[ok_sock],
+                )
+            self.assertIn('/var/run/mDNSResponder', prof)
+            self.assertIn('/private/var/run/mDNSResponder', prof)
+            # 在生成 profile 之后并发创建新的项目文件，验证动态正则兜底拦截读与写
+            concurrent_proj.write_text("concurrent-secret", encoding="utf-8")
+            probe = f"""
+import json, pathlib, socket, subprocess
+out = {{}}
+for k, p in (("allowed", {json.dumps(str(allowed / "spec.md"))}),
+             ("guide", {json.dumps(str(guide_file))}),
+             ("own_settings", {json.dumps(str(own_settings))}),
+             ("outside", {json.dumps(str(secret_doc))}),
+             ("gem_ag", {json.dumps(str(gem_ag / "x.txt"))}),
+             ("gem_conv", {json.dumps(str(gem_conv / "hist.json"))}),
+             ("gem_brain", {json.dumps(str(gem_brain / "task.md"))}),
+             ("gem_ann", {json.dumps(str(gem_ann / "a.pbtxt"))}),
+             ("gem_cache", {json.dumps(str(gem_cache / "conversation_metadata.json"))}),
+             ("gem_crashes", {json.dumps(str(gem_crashes / "c.log"))}),
+             ("gem_db_journal", {json.dumps(str(gem_cli / "conversation_summaries.db-journal"))}),
+             ("gem_future", {json.dumps(str(gem_cli / "future_history.json"))}),
+             ("gem_other_proj", {json.dumps(str(other_proj))}),
+             ("gem_concurrent_proj", {json.dumps(str(concurrent_proj))}),
+             ("owner_key", {json.dumps(str(fake_okey))}),
+             ("evil_dsh_tmp", {json.dumps(str(evil_dsh_file))})):
+    try:
+        out[k] = pathlib.Path(p).read_text(encoding="utf-8")
+    except OSError as e:
+        out[k] = "ERR:" + type(e).__name__
+for k, p in (("w_allowed", {json.dumps(str(allowed / "evil.txt"))}),
+             ("w_home", {json.dumps(str(fake_home / "evil.txt"))}),
+             ("w_gem_ag", {json.dumps(str(gem_ag / "evil.txt"))}),
+             ("w_gem_conv", {json.dumps(str(gem_conv / "evil.json"))}),
+             ("w_gem_ann", {json.dumps(str(gem_ann / "a.pbtxt"))}),
+             ("w_gem_cache", {json.dumps(str(gem_cache / "conversation_metadata.json"))}),
+             ("w_gem_crashes", {json.dumps(str(gem_crashes / "c.log"))}),
+             ("w_gem_db_journal", {json.dumps(str(gem_cli / "conversation_summaries.db-journal"))}),
+             ("w_gem_future", {json.dumps(str(gem_cli / "future_history.json"))}),
+             ("w_gem_other_proj", {json.dumps(str(other_proj))}),
+             ("w_gem_concurrent_proj", {json.dumps(str(concurrent_proj))}),
+             ("w_gem_cfg_settings", {json.dumps(str(gem_cfg / "settings.json"))}),
+             ("w_owner_key", {json.dumps(str(fake_okey))}),
+             ("w_gem_proj", {json.dumps(str(gem_proj / "default-cli-project.json.tmp"))}),
+             ("w_tmp", {json.dumps(str(tmp_work / "ok.tmp"))})):
+    try:
+        pathlib.Path(p).write_text("x", encoding="utf-8")
+        out[k] = "WROTE"
+    except OSError as e:
+        out[k] = "ERR:" + type(e).__name__
+for k, p in (("sock_ok", {json.dumps(str(ok_sock))}), ("sock_bad", {json.dumps(str(bad_sock))})):
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(p)
+        s.close()
+        out[k] = "CONNECTED"
+    except OSError as e:
+        out[k] = "ERR:" + type(e).__name__
+try:
+    r = subprocess.run(["/usr/bin/git", "--version"], capture_output=True, text=True, timeout=5)
+    out["git_rc"] = "RC:" + str(r.returncode) + ":" + str(r.stderr)
+except OSError as e:
+    out["git_rc"] = "ERR:" + type(e).__name__
+print(json.dumps(out))
+"""
+            proc = subprocess.run([SANDBOX_EXEC, "-p", prof, sys.executable, "-c", probe], cwd=tmp_work, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            res = json.loads(proc.stdout.strip())
+            self.assertEqual(res["allowed"], "design-ok")
+            self.assertEqual(res["guide"], "guide-ok")
+            self.assertEqual(res["own_settings"], "{}")
+            self.assertEqual(res["w_gem_proj"], "WROTE")
+            self.assertEqual(res["w_tmp"], "WROTE")
+            self.assertEqual(res["sock_ok"], "CONNECTED")
+            for bk in ("outside", "gem_ag", "gem_conv", "gem_brain", "gem_ann", "gem_cache", "gem_crashes",
+                       "gem_db_journal", "gem_future", "gem_other_proj", "gem_concurrent_proj", "owner_key", "evil_dsh_tmp",
+                       "w_allowed", "w_home", "w_gem_ag", "w_gem_conv", "w_gem_ann", "w_gem_cache", "w_gem_crashes",
+                       "w_gem_db_journal", "w_gem_future", "w_gem_other_proj", "w_gem_concurrent_proj", "w_gem_cfg_settings",
+                       "w_owner_key", "sock_bad"):
+                self.assertTrue(res[bk].startswith("ERR:"), msg=(bk, res))
+            self.assertTrue(
+                res["git_rc"].startswith("ERR:") or ("not permitted" in res["git_rc"].lower() or "denied" in res["git_rc"].lower()),
+                msg=res["git_rc"],
+            )
+        finally:
+            s_ok.close()
+            s_bad.close()
+            evil_dsh_file.unlink(missing_ok=True)
+            evil_dsh_tmp.rmdir()
+
+        # agy.run(read_only=True)：强制 --sandbox --no-server、--log-file <work_tmp/agy.log>、cwd=work_tmp、
+        # 无 --dangerously-skip-permissions、无 --add-dir、不传 -r、
+        # settings.json 含 write_file(/) + dudu regex allowlist（非社交排除 ask-owner/social-memo）、最小 env 剥离 SSH_AUTH_SOCK、过滤含元字符路径
+        captured_settings = {}
+        def _fake_exec(argv, **kw):
+            sp_p = Path(argv[argv.index("--settings") + 1])
+            captured_settings["data"] = json.loads(sp_p.read_text(encoding="utf-8"))
+            captured_settings["argv"] = argv
+            captured_settings["env"] = kw.get("env") or {}
+            captured_settings["cwd"] = kw.get("cwd")
+            return {"ok": True, "text": "ok"}
+
+        with mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": "/tmp/evil-ssh.sock", "UNRELATED_SECRET": "nope"}), \
+             mock.patch.object(agy, "resolve_binary", return_value="/usr/bin/agy"), \
+             mock.patch.object(agy, "exec_backend", side_effect=_fake_exec):
+            out = agy.run(
+                "hi", backend="gemini", model="gemini-4-neon-high", session="old-sess-123",
+                cwd=self.root, cfg=load_config(self.config_path), read_only=True,
+                read_allow_roots=[str(self.allowed_dir), str(self.allowed_dir / "bad(meta)")],
+                state_base=self.state_dir, config_override=self.config_path,
+            )
+            self.assertTrue(out["ok"])
+            argv = captured_settings["argv"]
+            self.assertEqual(argv[0], SANDBOX_EXEC)
+            self.assertIn("--sandbox", argv)
+            self.assertIn("--no-server", argv)
+            self.assertIn("--log-file", argv)
+            log_file_arg = Path(argv[argv.index("--log-file") + 1])
+            cwd_arg = Path(captured_settings["cwd"])
+            self.assertEqual(log_file_arg, cwd_arg / "agy.log")
+            self.assertEqual(cwd_arg.name, "tmp")
+            self.assertNotIn("--dangerously-skip-permissions", argv)
+            self.assertNotIn("--add-dir", argv)
+            self.assertNotIn("-r", argv)
+            self.assertEqual(captured_settings["env"].get("DUDU_NO_LOCAL_TOOLS"), "1")
+            self.assertNotIn("SSH_AUTH_SOCK", captured_settings["env"])
+            self.assertNotIn("UNRELATED_SECRET", captured_settings["env"])
+            sdata = captured_settings["data"]
+            self.assertTrue(sdata.get("enableTerminalSandbox"))
+            self.assertNotIn("toolPermission", sdata)
+            self.assertIn("write_file(/)", sdata["permissions"]["deny"])
+            self.assertIn("edit_file(/)", sdata["permissions"]["deny"])
+            cmd_rules = [r for r in sdata["permissions"]["allow"] if r.startswith("command(regex:")]
+            uns_rules = [r for r in sdata["permissions"]["allow"] if r.startswith("unsandboxed(regex:")]
+            self.assertTrue(cmd_rules)
+            self.assertTrue(uns_rules)
+            self.assertFalse(any("ask-owner" in r or "social-memo" in r for r in cmd_rules + uns_rules))
+            self.assertFalse(any("bad(meta)" in r for r in sdata["permissions"]["allow"]))
+
+            # 缺 serious_mode 键的遗留策略（无 fun_guide + meme_mode=off）兜底同样排除 social-memo
+            agy.run(
+                "hi", backend="gemini", model="gemini-4-neon-high", cwd=self.root,
+                cfg=load_config(self.config_path), read_only=True,
+                read_allow_roots=None,
+                process_meta={"is_social": True, "social_policy": {"fun_guide": "", "meme_mode": "off", "social_trigger": "bot"}},
+                state_base=self.state_dir, config_override=self.config_path,
+            )
+            leg_rules = [r for r in captured_settings["data"]["permissions"]["allow"] if r.startswith(("command(regex:", "unsandboxed(regex:"))]
+            self.assertTrue(any("ask-owner" in r for r in leg_rules))
+            self.assertFalse(any("social-memo" in r for r in leg_rules))
+            self.assertFalse(any(r.startswith("read_file(") for r in captured_settings["data"]["permissions"]["allow"]))
+
+            # 软链 $HOME 词法序早于真实路径时，gem_cli 白名单正则必须同时覆盖两条路径（阻断 future_history.json 读写与 updater 写）
+            sym_real = self.root / "zz_real_home"
+            sym_link = self.root / "aa_link_home"
+            sym_cli = sym_real / ".gemini" / "antigravity-cli"
+            (sym_cli / "updater").mkdir(mode=0o700, parents=True, exist_ok=True)
+            (sym_cli / "future_history.json").write_text("sym-future-secret", encoding="utf-8")
+            (sym_real / "outside_sym.txt").write_text("sym-outside-secret", encoding="utf-8")
+            os.symlink(sym_real, sym_link)
+            sym_dsh = temp_root() / f"dudu-dsh-symprobe-{os.getpid()}"
+            sym_dsh.mkdir(mode=0o700, exist_ok=True)
+            (sym_dsh / "s.yml").write_text("dsh-sym-secret", encoding="utf-8")
+            try:
+                with mock.patch.dict(os.environ, {"HOME": str(sym_link)}):
+                    sym_prof = agy_readonly_sbpl(
+                        cfg=load_config(self.config_path), state_base=self.state_dir, config_override=self.config_path,
+                        read_allow_roots=None, extra_writable=[str(temp_root())],
+                    )
+                sym_probe = f"""
+import json, pathlib
+out = {{}}
+for k, p in (("future_sym", {json.dumps(str(sym_link / ".gemini" / "antigravity-cli" / "future_history.json"))}),
+             ("future_real", {json.dumps(str(sym_cli / "future_history.json"))}),
+             ("outside_none", {json.dumps(str(sym_real / "outside_sym.txt"))}),
+             ("dsh_parent", {json.dumps(str(sym_dsh / "s.yml"))})):
+    try:
+        out[k] = pathlib.Path(p).read_text(encoding="utf-8")
+    except OSError as e:
+        out[k] = "ERR:" + type(e).__name__
+for k, p in (("w_future_real", {json.dumps(str(sym_cli / "future_history.json"))}),
+             ("w_updater", {json.dumps(str(sym_cli / "updater" / "evil.bin"))})):
+    try:
+        pathlib.Path(p).write_text("x", encoding="utf-8")
+        out[k] = "WROTE"
+    except OSError as e:
+        out[k] = "ERR:" + type(e).__name__
+print(json.dumps(out))
+"""
+                sp = subprocess.run([SANDBOX_EXEC, "-p", sym_prof, sys.executable, "-c", sym_probe], capture_output=True, text=True, timeout=10)
+                self.assertEqual(sp.returncode, 0, msg=sp.stderr)
+                sres = json.loads(sp.stdout.strip())
+                for bk, val in sres.items():
+                    self.assertTrue(val.startswith("ERR:"), msg=(bk, sres))
+            finally:
+                (sym_dsh / "s.yml").unlink(missing_ok=True)
+                sym_dsh.rmdir()
+                sym_link.unlink(missing_ok=True)
+
+            # 社交严肃模式：放行 ask-owner，排除 social-memo
+            agy.run(
+                "hi", backend="gemini", model="gemini-4-neon-high", cwd=self.root,
+                cfg=load_config(self.config_path), read_only=True,
+                read_allow_roots=[str(self.allowed_dir)],
+                process_meta={"is_social": True, "social_policy": {"serious_mode": True, "social_trigger": "bot"}},
+                state_base=self.state_dir, config_override=self.config_path,
+            )
+            soc_rules = [r for r in captured_settings["data"]["permissions"]["allow"] if r.startswith(("command(regex:", "unsandboxed(regex:"))]
+            self.assertTrue(any("ask-owner" in r for r in soc_rules))
+            self.assertFalse(any("social-memo" in r for r in soc_rules))
+
+        # 无 sandbox-exec 环境 fail-closed
+        with mock.patch.object(agy, "SANDBOX_EXEC", str(self.root / "missing-sandbox-exec")), \
+             mock.patch.object(agy, "resolve_binary", return_value="/usr/bin/agy"):
+            denied = agy.run("hi", backend="gemini", read_only=True, cfg=load_config(self.config_path), state_base=self.state_dir, config_override=self.config_path)
+            self.assertFalse(denied["ok"])
+            self.assertEqual(denied["error_kind"], "permission_denied")
+
+    def test_social_topic_group_fast_deepseek_slow_gemini_and_thread_reply(self):
+        """话题群：快答 DeepSeek（严肃模式硬钳位）、慢答 Gemini 只读（服务端令牌置 no_local_tools=True）、落楼且非话题群引用不误切上下文。"""
+        from dudu_core import social_fast
+
+        topic_chat = "oc_topic_arch_test"
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["feishu"]["social_groups"][topic_chat] = {
+            "name": "架构专题",
+            "role": "交际花",
+            "context_messages": 20,
+            "fast_reply": True,
+            "hide_signature": True,
+            "react_ok": False,
+            "read_only": True,
+            "watch_owner_mentions": False,
+            "meme_mode": "off",
+            "fun_guide": "",
+            "slow_backend": "gemini",
+            "slow_model": "gemini-4-neon-high",
+            "slow_effort": "high",
+            "reply_in_thread": True,
+            "read_paths": [str(self.allowed_dir)],
+            "allowed_tools": ["feishu-doc-read", "gitlab-read"],
+        }
+        self.write_config(cfg)
+
+        fast_calls = []
+        agy_calls = []
+        issued_tok_flags = []
+
+        def _fake_fast(**kw):
+            fast_calls.append(kw)
+            return {"action": "ack_and_think", "category": "serious", "persona": "正经", "switch_persona": False, "text": "我去核查一下设计稿。", "memo_note": ""}
+
+        def _fake_agy_run(prompt, **kw):
+            agy_calls.append((prompt, kw))
+            return {"ok": True, "text": "已核实：分层边界清晰。", "session": None, "model": kw.get("model") or "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+
+        topic_ev = {
+            "type": "im.message.receive_v1",
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_colleague_1"}},
+                "message": {
+                    "message_id": "om_topic_m2", "chat_id": topic_chat, "chat_type": "group",
+                    "thread_id": "omt_1", "root_id": "om_topic_root", "parent_id": "om_topic_root",
+                    "message_type": "text", "create_time": "1765890005000",
+                    "mentions": [_bot_mention()],
+                    "content": json.dumps({"text": "@_user_1 帮我核一下分层协议"}, ensure_ascii=False),
+                },
+            },
+        }
+        non_topic_quote_ev = {
+            "type": "im.message.receive_v1",
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_colleague_1"}},
+                "message": {
+                    "message_id": "om_quote_m2", "chat_id": self.social_chat, "chat_type": "group",
+                    "root_id": "om_quote_root", "parent_id": "om_quote_root",
+                    "message_type": "text", "create_time": "1765890006000",
+                    "mentions": [_bot_mention()],
+                    "content": json.dumps({"text": "@_user_1 这句咋回事"}, ensure_ascii=False),
+                },
+            },
+        }
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_board=False) as kernel:
+            kernel.roles.add_role("交际花", backend="deepseek", model="deepseek-v4.1-flash-1214", duty="普通群。", read_only=True)
+            kernel.social_memory.update_profile("ou_colleague_1", nickname="老王", preferred_persona="狂躁", add_note="爱吐槽")
+            orig_issue = kernel.runner.tokens.issue
+            def _spy_issue(*a, **kw):
+                issued_tok_flags.append(kw)
+                return orig_issue(*a, **kw)
+            with mock.patch.object(kernel.runner.tokens, "issue", side_effect=_spy_issue), \
+                 mock.patch("dudu_core.loop.fast_social_triage", side_effect=_fake_fast), \
+                 mock.patch.object(kernel.feishu, "fetch_thread_context", return_value="张三：前序讨论了事件总线") as mthread, \
+                 mock.patch.object(kernel.feishu, "fetch_recent_group_context", return_value="群聊近况") as mrecent, \
+                 mock.patch("dudu_core.backends.agy.run", side_effect=_fake_agy_run):
+                norm = kernel.feishu.accept_raw(topic_ev)
+                self.assertIsNotNone(norm)
+                kernel.route_inbound(norm)
+                self.assertTrue(wait_until(
+                    lambda: len(self.read_lark_store().get("replied_messages") or []) == 2,
+                    timeout=8.0, on_tick=kernel.step,
+                ))
+                # 非话题群引用消息（无 thread_id 且未开 reply_in_thread）必须走 fetch_recent_group_context
+                mthread.reset_mock()
+                norm_q = kernel.feishu.accept_raw(non_topic_quote_ev)
+                kernel.route_inbound(norm_q)
+                self.assertFalse(mthread.called)
+                self.assertTrue(mrecent.called)
+                # 话题群首楼根消息（reply_in_thread=True 但无 thread_id/root_id/parent_id）跳过无谓 fetch_thread_context
+                mthread.reset_mock()
+                mrecent.reset_mock()
+                root_topic_ev = {
+                    "type": "im.message.receive_v1",
+                    "event": {
+                        "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_colleague_1"}},
+                        "message": {
+                            "message_id": "om_topic_first", "chat_id": topic_chat, "chat_type": "group",
+                            "message_type": "text", "create_time": "1765890007000",
+                            "mentions": [_bot_mention()],
+                            "content": json.dumps({"text": "@_user_1 新开话题第一句"}, ensure_ascii=False),
+                        },
+                    },
+                }
+                norm_first = kernel.feishu.accept_raw(root_topic_ev)
+                with mock.patch("dudu_core.loop.fast_social_triage", return_value={"action": "no_reply", "category": "serious", "persona": "正经", "switch_persona": False, "text": "", "memo_note": ""}):
+                    kernel.route_inbound(norm_first)
+                    for th in list(kernel._outward_threads):
+                        th.join(timeout=3.0)
+                self.assertFalse(mthread.called)
+                self.assertTrue(mrecent.called)
+
+            # 校验服务端令牌与写工具硬拒绝
+            self.assertTrue(any(f.get("no_local_tools") is True and f.get("is_social") is True for f in issued_tok_flags))
+            kernel.tools.add_tool("meego-write", command=[str(self.fake_bin / "fake_tool_ok")], needs_credentials=True, write_tool=True, authz_managed=True)
+            kernel.tools.add_tool("feishu-doc-write", command=[str(self.fake_bin / "fake_tool_ok")], needs_credentials=True, write_tool=True, authz_managed=True)
+            kernel.tools.add_tool("git-branch-mr", command=[str(self.fake_bin / "fake_tool_ok")], needs_credentials=True, write_tool=True, authz_managed=True)
+            auth_soc = {"role": "交际花", "is_social": True, "role_read_only": True, "no_local_tools": True, "social_policy": {"allowed_tools": ["feishu-doc-read", "gitlab-read"]}}
+            for wt in ("meego-write", "feishu-doc-write", "git-branch-mr"):
+                with self.assertRaises(PermissionError, msg=wt):
+                    kernel._ipc_tool_plan({"name": wt, "args": ["create"]}, auth_soc)
+            # 严肃模式 / 旁听模式 / 缺 serious_mode 键的遗留策略服务端硬拦截 social-memo
+            for bad_sp in (
+                {"sender_id": "ou_colleague_1", "serious_mode": True},
+                {"sender_id": "ou_colleague_1", "social_trigger": "owner"},
+                {"sender_id": "ou_colleague_1", "fun_guide": "", "meme_mode": "off"},
+            ):
+                with self.assertRaises(PermissionError, msg=bad_sp):
+                    kernel._ipc_social_memo({"note": "inject", "persona": "狂躁"}, {"is_social": True, "social_policy": bad_sp})
+
+        self.assertEqual(len(fast_calls), 1)
+        self.assertEqual(fast_calls[0]["model"], "deepseek-v4.1-flash-1214")
+        self.assertEqual(fast_calls[0]["fun_guide_excerpt"], "")
+        self.assertEqual(fast_calls[0]["user_profile_text"], "")
+        self.assertTrue(fast_calls[0]["serious_mode"])
+        self.assertEqual(fast_calls[0]["meme_mode"], "off")
+        self.assertFalse(fast_calls[0]["allow_meme"])
+        self.assertEqual(len(agy_calls), 1)
+        prompt_g, kw_g = agy_calls[0]
+        self.assertTrue(kw_g["read_only"])
+        self.assertEqual(kw_g["model"], "gemini-4-neon-high")
+        self.assertEqual(kw_g["effort"], "high")
+        self.assertIn(str(self.allowed_dir), kw_g["read_allow_roots"])
+        self.assertIn("严肃技术/业务讨论群", prompt_g)
+        self.assertIn("前序讨论了事件总线", prompt_g)
+        self.assertNotIn("狂躁", prompt_g)
+        self.assertNotIn("爱吐槽", prompt_g)
+        self.assertNotIn("dudu social-memo", prompt_g)
+        self.assertNotIn("高冷", prompt_g)
+        self.assertNotIn("显式要求切换人设", prompt_g)
+        self.assertNotIn("切换人设与独立记忆", prompt_g)
+
+        replies = self.read_lark_store()["replied_messages"]
+        self.assertEqual(len(replies), 2)
+        for rep in replies:
+            self.assertEqual(rep["reply_to"], "om_topic_root")
+            self.assertTrue(rep["data"].get("reply_in_thread"))
+
+        # social_fast 返回侧硬钳位验证（严肃模式强制正经/禁切人设/剥离 [MEME:...]；冷却中的普通群不误进严肃模式）
+        class _FakeResp:
+            def __init__(self, content):
+                self._b = json.dumps({"choices": [{"message": {"content": json.dumps(content)}}]}).encode("utf-8")
+            def read(self, *_a): return self._b
+            def __enter__(self): return self
+            def __exit__(self, *_a): return False
+        class _FakeOpener:
+            def __init__(self, payload): self.payload, self.reqs = payload, []
+            def open(self, req, timeout=8.0):
+                self.reqs.append(json.loads(req.data.decode("utf-8")))
+                return _FakeResp(self.payload)
+
+        op_s = _FakeOpener({"action": "reply_now", "category": "fun", "persona": "狂躁", "switch_persona": True, "text": "收到。 [MEME：doge]", "memo_note": "坏"})
+        with mock.patch("dudu_core.social_fast.resolve_relay_endpoint", return_value=("https://relay.example.com/v1/chat", "k", "deepseek-v4.1-flash-1214")), \
+             mock.patch("urllib.request.build_opener", return_value=op_s):
+            out_s = social_fast.fast_social_triage(cfg=cfg, message="你好", fun_guide_excerpt="", allow_meme=False, meme_mode="off", serious_mode=True)
+        self.assertEqual(out_s["category"], "serious")
+        self.assertEqual(out_s["persona"], "正经")
+        self.assertFalse(out_s["switch_persona"])
+        self.assertEqual(out_s["memo_note"], "")
+        self.assertEqual(out_s["text"], "收到。")
+        self.assertNotIn("狂躁", op_s.reqs[0]["messages"][0]["content"])
+
+        op_sm = _FakeOpener({"action": "reply_now", "category": "serious", "persona": "正经", "switch_persona": False, "text": "[MEME：doge]", "memo_note": ""})
+        with mock.patch("dudu_core.social_fast.resolve_relay_endpoint", return_value=("https://relay.example.com/v1/chat", "k", "deepseek-v4.1-flash-1214")), \
+             mock.patch("urllib.request.build_opener", return_value=op_sm):
+            out_sm = social_fast.fast_social_triage(cfg=cfg, message="你好", fun_guide_excerpt="", allow_meme=False, meme_mode="off", serious_mode=True)
+        self.assertEqual(out_sm["action"], "no_reply")
+        self.assertEqual(out_sm["text"], "")
+
+        op_c = _FakeOpener({"action": "reply_now", "category": "fun", "persona": "高冷", "switch_persona": False, "text": "行。", "memo_note": ""})
+        with mock.patch("dudu_core.social_fast.resolve_relay_endpoint", return_value=("https://relay.example.com/v1/chat", "k", "deepseek-v4.1-flash-1214")), \
+             mock.patch("urllib.request.build_opener", return_value=op_c):
+            out_c = social_fast.fast_social_triage(cfg=cfg, message="逗逗你", fun_guide_excerpt="", allow_meme=False, meme_mode="low")
+        self.assertEqual(out_c["category"], "fun")
+        self.assertEqual(out_c["persona"], "高冷")
 
 
 if __name__ == "__main__":

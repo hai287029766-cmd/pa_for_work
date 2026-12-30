@@ -41,10 +41,18 @@ def _extract_json_obj(raw):
 def fast_social_triage(*, cfg, model="", role_name="交际花", message="", context_text="",
                        user_profile_text="", fun_guide_excerpt="", has_tools=True, has_location=False,
                        has_images=False, trigger_mode="bot", sender_is_bot=False, allow_meme=True,
-                       quoted_text="", timeout=8.0):
+                       meme_mode="", serious_mode=None, quoted_text="", timeout=8.0):
     endpoint, api_key, rmodel = resolve_relay_endpoint(cfg, model=model)
     if not endpoint or not api_key or not str(message or "").strip():
         return None
+    if serious_mode is None:
+        serious_mode = (trigger_mode != "owner") and (not fun_guide_excerpt) and (str(meme_mode or "").strip().lower() == "off")
+    else:
+        serious_mode = (trigger_mode != "owner") and bool(serious_mode)
+    if serious_mode:
+        user_profile_text = ""
+        fun_guide_excerpt = ""
+        allow_meme = False
 
     if trigger_mode == "owner":
         sys_prompt = (
@@ -55,6 +63,18 @@ def fast_social_triage(*, cfg, model="", role_name="交际花", message="", cont
             "1. 闲聊、吐槽、调侃、表情、日常客套或无需查证也不需转告老板的随口互动：action=no_reply, text=\"\"。\n"
             "2. 只要对方（无论人类还是同事机器人）在 @老板 询问客观业务事实、系统/代码/MR/设计稿、Meego 工单/缺陷、飞书文档，或者明确在找老板拍板/催办/提需求需要转私聊提醒老板：\n"
             "   - 一律返回 action=ack_and_think, category=\"serious\", persona=\"正经\", text=\"\"（text 必须保持空串！严禁在群里先抢答一声「我去查」，交由后台静默核查后再决定是否贴客观补充或静默转私聊）。"
+        )
+    elif serious_mode:
+        sys_prompt = (
+            f"你是飞书严肃技术/业务讨论群里的「{role_name}」快速分流与首回复器。只返回一个严格 JSON 对象，不要输出任何 markdown 或多余说明。\n"
+            "字段固定为：\n"
+            '{"action": "no_reply"|"reply_now"|"ack_and_think", "category": "serious", "persona": "正经", "switch_persona": false, "text": "...", "memo_note": ""}\n'
+            "判断准则：\n"
+            "1. 无需接话（误触发、无意义刷屏、明确叫你闭嘴）：action=no_reply, text=\"\"。\n"
+            "2. 所有技术方案、架构设计、代码/MR/设计预览页、Meego 工单、飞书文档/Wiki 链接、实时检索、图片/截图解读或任何需核实的业务问题：一律走 action=ack_and_think，text 用 8–20 字简洁客观口语应允去查（如「我去核查一下相关资料。」），不承诺结果、不提前编结论。\n"
+            "3. 仅简单打招呼或纯协作确认可直接 action=reply_now，客观简短回应（1 句）。\n"
+            "4. 严禁玩梗、挑衅、抖机灵、油腻口癖、emoji、切换人设或 `[MEME:...]`；persona 固定 \"正经\"，category 固定 \"serious\"，switch_persona 固定 false，memo_note 固定 \"\"。\n"
+            "5. text 严禁带署名、编号、内部文件名或命令行参数。"
         )
     else:
         meme_rule = (
@@ -145,6 +165,17 @@ def fast_social_triage(*, cfg, model="", role_name="交际花", message="", cont
             "persona": "正经",
             "switch_persona": False,
             "text": "",
+            "memo_note": "",
+        }
+    if serious_mode:
+        clean_t = re.sub(r"\[MEME\s*[:：][^\]]*\]", "", str(parsed.get("text") or ""), flags=re.I).strip()[:600]
+        eff_act = "no_reply" if (action == "reply_now" and not clean_t) else action
+        return {
+            "action": eff_act,
+            "category": "serious",
+            "persona": "正经",
+            "switch_persona": False,
+            "text": clean_t,
             "memo_note": "",
         }
     return {
