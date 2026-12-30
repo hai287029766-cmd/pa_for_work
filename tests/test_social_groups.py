@@ -2020,6 +2020,142 @@ print(json.dumps(out))
         self.assertEqual(out_c["category"], "fun")
         self.assertEqual(out_c["persona"], "高冷")
 
+    def test_social_gemini_transient_catalog_retry_and_deepseek_borrow_fallback(self):
+        """已知模型目录瞬时拉取失败：单测分类、同底座重试恢复、双败安全借用只读 deepseek、permission_denied 永不降级。"""
+        from dudu_core.backends import agy
+
+        def _cat_err_pair(m_name, *, prefix="", usage_override=None):
+            err_msg = f'invalid model selection (--model "{m_name}" --effort ""): model {m_name} is not recognized as a known model or custom model in settings'
+            out_s = json.dumps({
+                "event": "result",
+                "result": {
+                    "conversation_id": "", "status": "ERROR", "response": "",
+                    "error": err_msg,
+                    "usage": usage_override or {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0},
+                },
+            })
+            return out_s, f"{prefix}error: {err_msg}"
+
+        err_stdout, err_stderr = _cat_err_pair("gemini-4-neon-high")
+        p_known = agy.parse_output(err_stdout, err_stderr, 1, model="gemini-4-neon-high")
+        self.assertEqual((p_known["error_kind"], p_known["error_reason"]), ("unavailable", "上游模型目录瞬时拉取失败"))
+        # 每个非法/未知模型名的报错文本均包含自身模型名，避免被模型名不匹配掩盖
+        for bad_m in ("gemini-bogus-999", "gemini-4-neon-invalid", "gemini-pro-orchestrator-invalid"):
+            bs, be = _cat_err_pair(bad_m)
+            self.assertNotEqual(agy.parse_output(bs, be, 1, model=bad_m)["error_reason"], "上游模型目录瞬时拉取失败", msg=bad_m)
+        self.assertNotEqual(agy.parse_output(err_stdout, err_stderr, 1, model="gemini-4-neon-medium")["error_reason"], "上游模型目录瞬时拉取失败")
+        for extra_prefix in ("HTTP 401 unauthorized\n", "x509: certificate signed by unknown authority\n", "permission check failed for read_file\n", "invalid_grant: oauth failure\n", "open settings.json: permission denied\n"):
+            self.assertNotEqual(agy.parse_output(err_stdout, extra_prefix + err_stderr, 1, model="gemini-4-neon-high")["error_reason"], "上游模型目录瞬时拉取失败", msg=extra_prefix)
+        nz_s, nz_e = _cat_err_pair("gemini-4-neon-high", usage_override={"input_tokens": 12, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0})
+        self.assertNotEqual(agy.parse_output(nz_s, nz_e, 1, model="gemini-4-neon-high")["error_reason"], "上游模型目录瞬时拉取失败")
+        for bad_flag in (
+            'error: invalid model selection (--model "gemini-bogus-999"): model gemini-4-neon-high is not recognized as a known model',
+            'error: invalid model selection (--model="gemini-bogus-999" --model "gemini-4-neon-high"): model gemini-4-neon-high is not recognized as a known model',
+        ):
+            self.assertNotEqual(agy.parse_output("", bad_flag, 1, model="gemini-4-neon-high")["error_reason"], "上游模型目录瞬时拉取失败", msg=bad_flag)
+
+        topic_chat = "oc_topic_retry_test"
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["feishu"]["social_groups"][topic_chat] = {
+            "name": "架构专题重试测试", "role": "交际花", "context_messages": 10,
+            "fast_reply": False, "hide_signature": True, "react_ok": False, "read_only": True,
+            "watch_owner_mentions": False, "meme_mode": "off", "fun_guide": "",
+            "slow_backend": "gemini", "slow_model": "gemini-4-neon-high", "slow_effort": "high",
+            "reply_in_thread": True, "read_paths": [str(self.allowed_dir)], "allowed_tools": [],
+        }
+        self.write_config(cfg)
+
+        def _make_ev(mid):
+            return _group_msg(mid, topic_chat, "@_user_1 核查架构", mentions=[_bot_mention()])
+
+        # 1) 首次拉取目录失败、二次同底座重试成功 -> gemini 正常回复，不切 deepseek，不告警私聊
+        with Kernel(self.state_dir, config_override=self.config_path, enable_feishu_listener=False, enable_board=False) as kernel:
+            kernel.roles.add_role("交际花", backend="deepseek", model="deepseek-v4.1-flash-1214", duty="普通群。", read_only=True)
+            agy_seq = [
+                {"ok": False, "text": "", "session": None, "model": "gemini-4-neon-high", "usage": {}, "error_kind": "unavailable", "error_reason": "上游模型目录瞬时拉取失败", "returncode": 1},
+                {"ok": True, "text": "Gemini 重试成功", "session": None, "model": "gemini-4-neon-high", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0},
+            ]
+            with mock.patch("dudu_core.backends.agy.run", side_effect=agy_seq) as magy, \
+                 mock.patch("dudu_core.backends.dsh.run") as mdsh:
+                kernel.route_inbound(kernel.feishu.accept_raw(_make_ev("om_tr_1")))
+                self.assertTrue(wait_until(lambda: any(r["reply_to"] == "om_tr_1" for r in (self.read_lark_store().get("replied_messages") or [])), timeout=6.0, on_tick=kernel.step))
+            self.assertEqual(magy.call_count, 2)
+            self.assertEqual(mdsh.call_count, 0)
+            self.assertEqual(self.read_lark_store().get("sent_messages") or [], [])
+            rep1 = [r for r in self.read_lark_store()["replied_messages"] if r["reply_to"] == "om_tr_1"]
+            self.assertEqual(_reply_text_of(rep1[0]), "Gemini 重试成功")
+
+            # 2) gemini 重试仍失败 -> 本轮安全借用只读 deepseek（沿用原配置 model、不改写 roles.json、不发错误私聊）
+            dsh_kw_seen = []
+            def _fake_dsh(prompt, **kw):
+                dsh_kw_seen.append((prompt, kw))
+                return {"ok": True, "text": "DeepSeek 兜底回复", "session": None, "model": kw.get("model") or "", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            agy_fail2 = [
+                {"ok": False, "text": "", "session": None, "model": "gemini-4-neon-high", "usage": {}, "error_kind": "unavailable", "error_reason": "上游模型目录瞬时拉取失败", "returncode": 1},
+                {"ok": False, "text": "", "session": None, "model": "gemini-4-neon-high", "usage": {}, "error_kind": "unavailable", "error_reason": "上游模型目录瞬时拉取失败", "returncode": 1},
+            ]
+            role_before = kernel.roles.get_role("交际花")
+            with mock.patch.object(kernel.roles, "switch_fallback") as msw, \
+                 mock.patch("dudu_core.backends.agy.run", side_effect=agy_fail2) as magy2, \
+                 mock.patch("dudu_core.backends.dsh.run", side_effect=_fake_dsh) as mdsh2:
+                kernel.route_inbound(kernel.feishu.accept_raw(_make_ev("om_tr_2")))
+                self.assertTrue(wait_until(lambda: any(r["reply_to"] == "om_tr_2" for r in (self.read_lark_store().get("replied_messages") or [])), timeout=6.0, on_tick=kernel.step))
+            self.assertEqual(magy2.call_count, 2)
+            self.assertEqual(mdsh2.call_count, 1)
+            self.assertEqual(msw.call_count, 0)
+            self.assertTrue(dsh_kw_seen[0][1]["read_only"])
+            self.assertEqual(dsh_kw_seen[0][1]["model"], "deepseek-v4.1-flash-1214")
+            self.assertNotIn("BypassSandbox=true", dsh_kw_seen[0][0])
+            role_after = kernel.roles.get_role("交际花")
+            self.assertEqual(role_after["backend"], role_before["backend"])
+            self.assertEqual(role_after["model"], role_before["model"])
+            self.assertEqual(role_after["generation"], role_before["generation"])
+            self.assertEqual(self.read_lark_store().get("sent_messages") or [], [])
+            rep2 = [r for r in self.read_lark_store()["replied_messages"] if r["reply_to"] == "om_tr_2"]
+            self.assertEqual(_reply_text_of(rep2[0]), "DeepSeek 兜底回复")
+
+            # 3) permission_denied 绝不重试也不降级 deepseek，拦截不外发并私聊告警本人
+            perm_res = {"ok": False, "text": "", "session": None, "model": "gemini-4-neon-high", "usage": {}, "error_kind": "permission_denied", "error_reason": "工具权限被沙箱拦截（command）", "returncode": 0}
+            with mock.patch("dudu_core.backends.agy.run", return_value=perm_res) as magy3, \
+                 mock.patch("dudu_core.backends.dsh.run") as mdsh3:
+                kernel.route_inbound(kernel.feishu.accept_raw(_make_ev("om_tr_3")))
+                self.assertTrue(wait_until(lambda: len(self.read_lark_store().get("sent_messages") or []) >= 1, timeout=6.0, on_tick=kernel.step))
+            self.assertEqual(magy3.call_count, 1)
+            self.assertEqual(mdsh3.call_count, 0)
+            self.assertFalse(any(r["reply_to"] == "om_tr_3" for r in (self.read_lark_store().get("replied_messages") or [])))
+            self.assertIn("沙箱拦截", _reply_text_of(self.read_lark_store()["sent_messages"][0]))
+
+            # 4) 即使角色与群配置均为 read_only=False，从 gemini 借用降级 deepseek 时仍强锁 read_only=True
+            kernel.roles.add_role("交际花RW", backend="deepseek", model="deepseek-v4.1-flash-1214", duty="普通群。", read_only=False)
+            dsh_kw_ro = []
+            def _fake_dsh_ro(prompt, **kw):
+                dsh_kw_ro.append(kw)
+                return {"ok": True, "text": "强只读兜底", "session": None, "model": kw.get("model") or "", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0}
+            ro_letter = kernel.mailbox.enqueue(
+                "交际花RW", "测试", sender="user", is_social=True,
+                social_policy={"read_only": False, "slow_backend": "gemini", "slow_model": "gemini-4-neon-high", "slow_effort": "high", "serious_mode": True, "meme_mode": "off"},
+            )
+            with mock.patch("dudu_core.backends.agy.run", side_effect=agy_fail2) as magy_ro, \
+                 mock.patch("dudu_core.backends.dsh.run", side_effect=_fake_dsh_ro):
+                res_rf = kernel.runner.run_letter("交际花RW", ro_letter)
+            self.assertTrue(res_rf["ok"])
+            self.assertEqual(magy_ro.call_count, 2)
+            self.assertEqual(len(dsh_kw_ro), 1)
+            self.assertTrue(dsh_kw_ro[0]["read_only"])
+            # 接管路径 takeover_meta.borrowed=True 遇瞬时错误重试时仍强锁 read_only=True
+            dsh_kw_tk = []
+            ro_takeover_letter = kernel.mailbox.enqueue(
+                "交际花RW", "接管测试", sender="user", is_social=True,
+                social_policy={"read_only": False, "serious_mode": True, "meme_mode": "off"},
+            )
+            tk_fail = {"ok": False, "text": "", "session": None, "model": "", "usage": {}, "error_kind": "unavailable", "error_reason": "上游流连接中断", "returncode": 1}
+            with mock.patch.object(kernel.runner, "_takeover_existing_run", return_value=tk_fail), \
+                 mock.patch("dudu_core.backends.dsh.run", side_effect=lambda p, **kw: (dsh_kw_tk.append(kw) or {"ok": True, "text": "接管强只读", "session": None, "model": "", "usage": {}, "error_kind": None, "error_reason": None, "returncode": 0})):
+                res_tk = kernel.runner.run_letter("交际花RW", ro_takeover_letter, takeover_meta={"run_id": "run-tk-test-1", "backend": "deepseek", "borrowed": True})
+            self.assertTrue(res_tk["ok"])
+            self.assertEqual(len(dsh_kw_tk), 1)
+            self.assertTrue(dsh_kw_tk[0]["read_only"])
+
 
 if __name__ == "__main__":
     unittest.main()

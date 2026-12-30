@@ -890,7 +890,7 @@ class Runner:
                 if on_budget_exceeded_fn is not None:
                     return on_budget_exceeded_fn(cur_b, res, rid)
                 return on_exhausted_fn(cur_b, er, rid, ek)
-            if allow_transient_retry and er == "上游流连接中断" and not trans_retried:
+            if allow_transient_retry and er in ("上游流连接中断", "上游模型目录瞬时拉取失败") and not trans_retried:
                 trans_retried = True
                 if on_transient_retry_fn is not None:
                     try:
@@ -939,7 +939,7 @@ class Runner:
         role_view_init = _lead_role_view(role, eff_lane)
         rel_projs = () if is_social else self._related_projects_for(role, letter)
         card_snap = snapshot_card_files([p["card_path"] for p in rel_projs]) if (not is_stateless and not role.get("lead") and rel_projs) else {}
-        state = {"role": role, "letter": letter, "gen": role_view_init.get("generation", 0), "borrowed": False, "orig_effort": str(role.get("effort") or "").strip().lower()}
+        state = {"role": role, "letter": letter, "gen": role_view_init.get("generation", 0), "borrowed": bool((takeover_meta or {}).get("borrowed")), "orig_effort": str(role.get("effort") or "").strip().lower()}
         init_b = init_backend
         init_s = None if is_stateless else ((takeover_meta or {}).get("session") if takeover_meta is not None else role_view_init.get("session"))
         self._set_live(live_key, "running", backend=init_b)
@@ -984,7 +984,7 @@ class Runner:
             if is_social:
                 fg = str(policy.get("fun_guide") or "").strip()
                 allow_reads = [str(rfolder), *(str(p).strip() for p in (policy.get("read_paths") or ()) if str(p).strip()), *([fg] if fg else ())]
-                add_dirs_arg, read_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), (), (True if cb == "gemini" else bool(policy.get("read_only", True))), allow_reads, None
+                add_dirs_arg, read_dirs_arg, ro_arg, rar_arg, dsh_sub_arg = (), (), (True if (cb == "gemini" or slow_b == "gemini" or state.get("borrowed") or r.get("read_only") or ((self.roles.get_role(r["name"]) or {}).get("backend") == "gemini")) else bool(policy.get("read_only", True))), allow_reads, None
             elif is_ro_role:
                 sdirs = self.skills.dirs_for_role(r.get("skills")) if self.skills else []
                 pdirs = [p["card_dir"] for p in rel_projs if p.get("card_dir")]
@@ -1017,7 +1017,8 @@ class Runner:
                     model=r.get("model") or "", effort=r.get("effort") or "",
                     extra_env={"DUDU_ROLE": r["name"], "DUDU_TOKEN": tok, "DUDU_STATE": str(self.base)},
                     meta_obj={"kind": "letter", "letter_id": lt["id"], "role": r["name"], "lead": bool(r.get("lead")),
-                              "lane": eff_lane, "generation": state["gen"], **({"is_social": True} if is_social else {}),
+                              "lane": eff_lane, "generation": state["gen"], **({"borrowed": True} if state.get("borrowed") else {}),
+                              **({"is_social": True} if is_social else {}),
                               **({"role_read_only": True} if is_ro_role else {})},
                     process_meta=pmeta, dsh_sub=dsh_sub_arg, lead=bool(r.get("lead")), add_dirs=add_dirs_arg,
                     read_dirs=read_dirs_arg,
@@ -1084,13 +1085,18 @@ class Runner:
         def _on_switch(old_b, nxt_b, reason, rid, ek=""):
             r, lt, og = state["role"], state["letter"], state["gen"]
             self._set_live(live_key, "switching", backend=nxt_b)
-            borrow_only = bool(is_ro_role or is_bg_lead or ek == "content_blocked" or state.get("borrowed"))
+            borrow_only = bool(is_social or is_ro_role or is_bg_lead or ek == "content_blocked" or state.get("borrowed"))
             if borrow_only:
                 if ek == "content_blocked":
                     _clear_blocked_session(old_b, og)
                 state["borrowed"] = True
                 if is_bg_lead:
                     state["role"] = dict(r, backend=nxt_b, model="", bg_session=None, bg_session_rounds=0, bg_context_ratio=None, bg_session_cache_tokens=0, bg_session_doc_fingerprints={})
+                elif is_social and nxt_b == "deepseek":
+                    base_r = self.roles.get_role(r["name"]) or {}
+                    fb_model = (base_r.get("model") or "") if base_r.get("backend") == "deepseek" else ""
+                    fb_effort = (base_r.get("effort") or "") if base_r.get("backend") == "deepseek" else ""
+                    state["role"] = dict(r, backend=nxt_b, model=fb_model, effort=fb_effort, session=None, session_rounds=0, context_ratio=None, session_cache_tokens=0, session_doc_fingerprints={})
                 else:
                     raw_eff_fb = str(state.get("orig_effort") or r.get("effort") or "").strip().lower()
                     allowed_fb_effs = ("low", "medium", "high", "xhigh") if nxt_b in ("gemini", "codex") else ("low", "medium", "high", "max")
@@ -1149,18 +1155,18 @@ class Runner:
                     record_health_event(self.base, role=state["role"]["name"], project=state["letter"].get("project"), kind="stall_retry", level="alert",
                                         message=f"{b} 无输出卡住，同会话重试一次", run_id=rid, letter_id=state["letter"]["id"], timestamp=float(self.wall_clock())),
                 ),
-                get_candidates_fn=(lambda: []) if is_social else (
+                get_candidates_fn=(lambda: ["deepseek"] if init_b == "gemini" else []) if is_social else (
                     (lambda: [b for b in ((self.roles.get_role(state["role"]["name"]) or state["role"]).get("fallback") or []) if b in ("deepseek", "codex", "gemini")])
                     if is_ro_role else (lambda: (self.roles.get_role(state["role"]["name"]) or state["role"]).get("fallback") or [])
                 ),
                 on_switch_fn=_on_switch, on_exhausted_fn=_on_exhausted, on_success_fn=_on_success,
                 on_cancelled_fn=lambda: {"ok": False, "kind": "letter", "cancelled": True, "role": state["role"]["name"], "lead": bool(state["role"].get("lead")), "lane": eff_lane, "letter": state["letter"]},
                 on_aborted_fn=lambda: {"ok": False, "kind": "letter", "aborted": True, "role": state["role"]["name"], "lead": bool(state["role"].get("lead")), "lane": eff_lane, "letter": state["letter"]},
-                cancel_event=cancel_event, allow_transient_retry=(not is_social),
+                cancel_event=cancel_event, allow_transient_retry=True,
                 on_transient_retry_fn=lambda b, rid: (
                     self._set_live(live_key, "retrying", backend=b),
                     record_health_event(self.base, role=state["role"]["name"], project=state["letter"].get("project"), kind="transient_retry", level="warning",
-                                        message=f"{b} 上游流连接中断，同底座重试一次", run_id=rid, letter_id=state["letter"]["id"], timestamp=float(self.wall_clock())),
+                                        message=f"{b} 上游瞬时异常，同底座重试一次", run_id=rid, letter_id=state["letter"]["id"], timestamp=float(self.wall_clock())),
                 ),
             )
         finally:
@@ -1312,7 +1318,7 @@ class Runner:
             on_transient_retry_fn=lambda b, rid: record_health_event(
                 self.base, role=state["task"]["owner_role"], project=state["task"].get("project"),
                 kind="transient_retry", level="warning",
-                message=f"任务会话 {state['task']['id']}（{b}）上游流连接中断，同底座重试一次",
+                message=f"任务会话 {state['task']['id']}（{b}）上游瞬时异常，同底座重试一次",
                 run_id=rid, letter_id=state["task"]["id"], timestamp=float(self.wall_clock()),
             ),
         )

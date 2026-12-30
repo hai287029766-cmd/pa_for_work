@@ -17,9 +17,12 @@ from ..permissions import (
     agy_extra_write_guard_sbpl, agy_readonly_sbpl, agy_settings_payload, filter_safe_tool_paths, is_ancestor,
     is_under, protected_paths, resolved, safe_task_read_path, sandbox_wrap, task_read_boundary,
 )
-from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
+from . import EMPTY_REPLY_TEXT, SOFT_TIMEOUT_EXIT_CODE, STEP_BUDGET_EXIT_CODE, _PERM_TLS_CERT_RE, _resolve_exec, budget_exceeded_result, child_env, classify_error, exec_backend, extract_usage, fail_result, ok_result, resolve_cli_binary, resolve_cli_model, stream_objects
 
 _PERMISSION_DENIED_RE = re.compile(r"auto-denied|required the .* permission|permission check failed", re.I)
+_TRANSIENT_MODEL_CATALOG_RE = re.compile(r"invalid model selection[^\r\n]*model[ \t]+(\S+)[ \t]+is not recognized as a known model", re.I)
+_MODEL_FLAG_RE = re.compile(r"--model(?:[ \t]+|=)(?:\"([^\r\n\"]+)\"|'([^\r\n']+)'|([^\s)\"'\r\n]+))", re.I)
+_PERM_AUTH_REVOKED_RE = re.compile(r"invalid_grant|token has been revoked|certificate revoked|permission denied|operation not permitted", re.I)
 _DUDU_UNSAFE_QUOTED_CHARS = "\u0080-\u009f\u2028\u2029"
 _DUDU_SAFE_NON_ASCII = (
     "\u00a1-\u00ac"
@@ -139,6 +142,15 @@ def is_no_effort_model(model):
         return False
     tail = m.rsplit("/", 1)[-1]
     return tail in NO_EFFORT_MODELS or tail.startswith("gemini-pro-orchestrator")
+
+
+def _is_known_agy_model(model):
+    tail = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if not tail:
+        return False
+    if tail in NO_EFFORT_MODELS:
+        return True
+    return any(tail.startswith(pref) and tail[len(pref):] in supported for pref, supported in _MODEL_FAMILY_EFFORTS)
 
 
 def adapt_model_effort(backend, base_model, effort, *, cfg=None):
@@ -393,7 +405,37 @@ def parse_output(stdout, stderr, returncode, *, session=None, model=""):
     ]
     parsed_errs = _extract_top_obj_err_texts(parsed) if isinstance(parsed, dict) else []
     err_only = "\n".join(p for p in ((stderr or "").strip(), *parsed_errs, *frame_errs) if p)
+    has_tool_step = any(
+        f.get("event") == "step_update"
+        and isinstance(f.get("step_update"), dict)
+        and f["step_update"].get("step_type") == "tool"
+        for f in frames
+    )
+    has_resp_text = bool(isinstance(parsed, dict) and isinstance(parsed.get("response"), str) and parsed["response"].strip())
     kind, reason = classify_error(err_only, returncode)
+    if (
+        returncode != 0
+        and kind == "unavailable"
+        and reason == "进程异常退出"
+        and not has_tool_step
+        and not has_resp_text
+        and not perm_notes
+        and all((usage.get(k) or 0) == 0 for k in ("input_tokens", "output_tokens", "cache_tokens", "thinking_tokens", "step_cache_tokens", "step_window_tokens"))
+        and _is_known_agy_model(model)
+        and not _PERM_TLS_CERT_RE.search(err_only)
+        and not _PERMISSION_DENIED_RE.search(err_only)
+        and not _PERM_AUTH_REVOKED_RE.search(err_only)
+    ):
+        m_cat = _TRANSIENT_MODEL_CATALOG_RE.search(err_only)
+        model_tail = str(model or "").strip().lower().rsplit("/", 1)[-1]
+        if m_cat:
+            msg_m = m_cat.group(1).strip().strip("\"'").lower().rsplit("/", 1)[-1]
+            flag_matches = [
+                next(g for g in fm.groups() if g).strip().lower().rsplit("/", 1)[-1]
+                for fm in _MODEL_FLAG_RE.finditer(m_cat.group(0))
+            ]
+            if msg_m == model_tail and all(fm == model_tail for fm in flag_matches):
+                kind, reason = "unavailable", "上游模型目录瞬时拉取失败"
     return fail_result(reason, kind=kind, session=actual_s, model=model, usage=usage, code=returncode)
 
 
